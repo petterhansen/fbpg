@@ -5,13 +5,16 @@ Reads JSON lines from check.exe (stdin), decodes each blueprint and checks:
   * following the belts (incl. undergrounds and splitters) from each item's
     source reaches exactly that item's consumer belts, and no other item's
   * every inserter picks up from / drops into the right thing, with the right item
+  * fluids: every pipe network carries one fluid, every used machine port is
+    on a network with a source of its fluid (producer port or external input),
+    and no unused port is connected (needs fluid-ports.json next to data.json)
 Usage: python validate.py data.json [--verbose] < lines
 """
 import base64, json, sys, zlib, math
 from collections import deque
 
 DIRS = {0: (0, -1), 4: (1, 0), 8: (0, 1), 12: (-1, 0)}
-UG_MAX = 5  # yellow underground: up to 4 tiles between ends
+UG_MAX = 5  # default; per-tier maxima from fluid-ports.json
 
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 verbose = "--verbose" in sys.argv
@@ -20,6 +23,32 @@ for it in data["items"]:
     if "machine" in it and "size" in it["machine"]:
         sizes[it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]] = it["machine"]["size"]
 recipes = {r["id"]: r for r in data["recipes"]}
+import os
+_fp = os.path.join(os.path.dirname(sys.argv[1]), "fluid-ports.json")
+fports = json.load(open(_fp, encoding="utf-8")) if os.path.exists(_fp) else {"machines": {}, "recipes": {}}
+PTG_MAX = fports.get("pipe_to_ground_max", 10)
+UG_MAXES = fports.get("underground_max", {})
+
+def box_fluids(machine, recipe_id):
+    """fluid per box index (None if unused), as the game assigns them."""
+    m = fports["machines"].get(machine)
+    if not m: return None
+    rp = fports["recipes"].get(recipe_id) or fports["recipes"].get(recipe_id[:-4] if recipe_id.endswith("-alt") else "")
+    if rp is None:
+        r = recipes.get(recipe_id, {})
+        rp = {"in": [strip(k) for k in r.get("in", {}) if k.startswith("fluid-")],
+              "out": [strip(k) for k in r.get("out", {}) if k.startswith("fluid-")]}
+    boxes = m["boxes"]; res = [None] * len(boxes)
+    for lst, types in ((rp["in"], ("input", "input-output")), (rp["out"], ("output", "input-output"))):
+        for f in lst:
+            done = False
+            for pas in (0, 1):
+                for i, b in enumerate(boxes):
+                    if done or res[i] is not None or b["type"] not in types: continue
+                    flt = b.get("filter")
+                    if (pas == 0 and flt == f) or (pas == 1 and not flt):
+                        res[i] = ("in" if lst is rp["in"] else "out", f); done = True
+    return res
 
 def strip(i):
     for p in ("item-", "entity-", "fluid-"):
@@ -28,6 +57,9 @@ def strip(i):
     return i
 
 def kind(name):
+    if name == "display-panel": return "label"
+    if "pipe-to-ground" in name: return "ptg"
+    if name.endswith("pipe") or name == "pipe": return "pipe"
     if "underground-belt" in name: return "ug"
     if "splitter" in name: return "splitter"
     if "transport-belt" in name: return "belt"
@@ -50,6 +82,7 @@ def validate(line):
                   [(math.floor(x) - 1, math.floor(y)), (math.floor(x), math.floor(y))]
         elif k == "machine":
             w, h = sizes.get(e["name"], [3, 3])
+            if d in (4, 12): w, h = h, w
             occ = [(math.floor(x - w / 2) + i, math.floor(y - h / 2) + j) for i in range(w) for j in range(h)]
         else:
             occ = [(math.floor(x), math.floor(y))]
@@ -81,7 +114,7 @@ def validate(line):
                 if accepts(n, d): q.append(n)
             elif e["_k"] == "ug" and e.get("type") == "input":
                 cur = t
-                for _ in range(UG_MAX):
+                for _ in range(UG_MAXES.get(e["name"], UG_MAX)):
                     cur = step(cur, d); o = tiles.get(cur)
                     if o and o["_k"] == "ug" and o["_d"] == d:
                         if o.get("type") == "output": q.append(cur)
@@ -98,6 +131,8 @@ def validate(line):
 
     item_at = {}   # tile -> set of items
     all_targets = {}  # tile -> set of items meant to arrive there
+    fluid_conns = [c for c in rec["connections"] if c["item"].startswith("fluid-")]
+    rec["connections"] = [c for c in rec["connections"] if not c["item"].startswith("fluid-")]
     for c in rec["connections"]:
         for to in c["to"]: all_targets.setdefault(tuple(to), set()).add(c["item"])
     for c in rec["connections"]:
@@ -130,8 +165,87 @@ def validate(line):
             problems.append(f"belts mix {sorted(its)} at {t}")
     # Output columns of the final product (not in any connection): label from inserters below.
 
+    # ---- fluids
+    parent = {}
+    def find(a):
+        while parent.setdefault(a, a) != a:
+            parent[a] = parent[parent[a]]; a = parent[a]
+        return a
+    def union(a, b): parent[find(a)] = find(b)
+    def pipe_side(t, d):  # does the pipe-like at t connect above ground on side d?
+        e = tiles.get(t)
+        if not e: return False
+        if e["_k"] == "pipe": return True
+        if e["_k"] == "ptg": return e["_d"] == d
+        return False
+    for t, e in tiles.items():
+        if e["_k"] not in ("pipe", "ptg"): continue
+        find(("t", t))
+        for d in (0, 4, 8, 12):
+            if pipe_side(t, d) and pipe_side(step(t, d), (d + 8) % 16): union(("t", t), ("t", step(t, d)))
+        if e["_k"] == "ptg":
+            ud = (e["_d"] + 8) % 16; cur = t
+            for _ in range(PTG_MAX):
+                cur = step(cur, ud); o = tiles.get(cur)
+                if o and o["_k"] == "ptg":
+                    if o["_d"] == ud: union(("t", t), ("t", cur))
+                    break
+    ports = []  # (node, kind, fluid, machine tile)
     for e in ents:
-        if e["_k"] != "inserter": continue
+        if e["_k"] != "machine" or "recipe" not in e: continue
+        if e["recipe"] in rec.get("unpiped", []): continue  # declared manual
+        bf = box_fluids(e["name"], e["recipe"])
+        r = recipes.get(e["recipe"], {})
+        uses_fluid = any(k.startswith("fluid-") for k in list(r.get("in", {})) + list(r.get("out", {})))
+        if bf is None or not uses_fluid: continue
+        m = fports["machines"][e["name"]]
+        x, y = e["position"]["x"], e["position"]["y"]
+        for i, b in enumerate(m["boxes"]):
+            node = ("box", e["entity_number"], i)
+            find(node)
+            for cx, cy, cd in b["conns"]:
+                for _ in range(e["_d"] // 4): cx, cy, cd = -cy, cx, (cd + 4) % 16
+                tile = (math.floor(x + cx), math.floor(y + cy))
+                tgt = step(tile, cd)
+                if pipe_side(tgt, (cd + 8) % 16): union(node, ("t", tgt))
+                o = tiles.get(tgt)
+                if o and o["_k"] == "machine" and o is not e and "_ports" in o:
+                    for (otile, od, onode) in o["_ports"]:
+                        if otile == tgt and od == (cd + 8) % 16: union(node, onode)
+                e.setdefault("_ports", []).append((tile, cd, node))
+            ports.append((node, bf[i], e))
+    fluids_of = {}
+    for node, f, e in ports:
+        if f: fluids_of.setdefault(find(node), set()).add(f[1])
+    for c in fluid_conns:
+        if c["external"]:
+            if tuple(c["from"]) not in tiles: problems.append(f"external {c['item']} starts at an empty tile {c['from']}"); continue
+            fluids_of.setdefault(find(("t", tuple(c["from"]))), set()).add(strip(c["item"]))
+    sources = {}
+    for node, f, e in ports:
+        if f and f[0] == "out": sources.setdefault(find(node), set()).add(f[1])
+    for c in fluid_conns:
+        if c["external"] and tuple(c["from"]) in tiles: sources.setdefault(find(("t", tuple(c["from"]))), set()).add(strip(c["item"]))
+    for root, fl in fluids_of.items():
+        if len(fl) > 1: problems.append(f"pipes mix fluids {sorted(fl)}")
+    piped = set(t for t, e in tiles.items() if e["_k"] in ("pipe", "ptg"))
+    for node, f, e in ports:
+        root = find(node)
+        if f is None:
+            # unused box: must not touch a network carrying fluid
+            if root in fluids_of: problems.append(f"unused fluid box of {e['name']} at {e['_occ'][0]} is connected to {sorted(fluids_of[root])}")
+            continue
+        if f[0] == "in" and f[1] not in sources.get(root, set()):
+            problems.append(f"{e['name']} ({e['recipe']}) at {e['_occ'][0]}: input {f[1]} has no source")
+    # an output port alone on its network counts as 'goes nowhere'
+    net_size = {}
+    for t in piped: net_size[find(("t", t))] = net_size.get(find(("t", t)), 0) + 1
+    for node, f, e in ports:
+        if f and f[0] == "out" and net_size.get(find(node), 0) == 0:
+            problems.append(f"{e['name']} ({e['recipe']}) at {e['_occ'][0]}: output {f[1]} not piped")
+
+    for e in ents:
+        if e["_k"] not in ("inserter",): continue
         reach = 2 if "long" in e["name"] else 1
         dx, dy = DIRS[e["_d"]]
         t = e["_occ"][0]

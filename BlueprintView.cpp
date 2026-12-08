@@ -111,6 +111,30 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
                     m_scene->addItem(pix2);
                 }
             }
+        } else if (ent.name.find("pipe") != std::string::npos) {
+            bool toGround = ent.name.find("to-ground") != std::string::npos;
+            QGraphicsRectItem* pipe = new QGraphicsRectItem((ent.x - 0.3) * tileSize, (ent.y - 0.3) * tileSize, tileSize * 0.6, tileSize * 0.6);
+            pipe->setBrush(QBrush(QColor(toGround ? "#1E5E8C" : "#3D8FD1")));
+            pipe->setPen(QPen(QColor("#163B57")));
+            pipe->setZValue(1);
+            m_scene->addItem(pipe);
+            if (toGround) addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#BFE3FF"));
+        } else if (ent.name == "display-panel") {
+            QGraphicsRectItem* panel = new QGraphicsRectItem((ent.x - 0.5) * tileSize, (ent.y - 0.5) * tileSize, tileSize, tileSize);
+            panel->setBrush(QBrush(QColor("#1F3A5A")));
+            panel->setPen(QPen(QColor("#6FA8DC")));
+            panel->setZValue(2);
+            panel->setToolTip(QString::fromStdString(ent.text));
+            m_scene->addItem(panel);
+            if (!ent.beltIcons.empty()) {
+                QPixmap iconPix = m_spriteSheet.copy(ent.beltIcons[0].x * 64, ent.beltIcons[0].y * 64, 64, 64)
+                                      .scaled(tileSize * 3 / 4, tileSize * 3 / 4, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                QGraphicsPixmapItem* pixItem = new QGraphicsPixmapItem(iconPix);
+                pixItem->setPos((ent.x - 0.375) * tileSize, (ent.y - 0.375) * tileSize);
+                pixItem->setZValue(3);
+                pixItem->setToolTip(QString::fromStdString(ent.text));
+                m_scene->addItem(pixItem);
+            }
         } else if (ent.name == "constant-combinator") {
             QGraphicsRectItem* combItem = new QGraphicsRectItem(
                 (ent.x - 0.5) * tileSize,

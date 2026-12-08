@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
             j["to"] = json::array(); for (auto& tt : c.to) j["to"].push_back({tt.first, tt.second});
             out["connections"].push_back(j);
         }
+        out["unpiped"] = info.unpipedRecipes;
         out["merges"] = json::array();
         for (auto& m : info.merges) out["merges"].push_back({{"tile", {m.tile.first, m.tile.second}}, {"a", m.itemA}, {"b", m.itemB}});
         std::cout << out.dump() << "\n";

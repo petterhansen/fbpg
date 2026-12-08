@@ -1,0 +1,62 @@
+"""Extract machine pipe connections from a Factorio prototype dump.
+
+FactorioLab's data.json has no fluid connection points, so the layout reads
+them from this smaller file instead. Make the dump with the same mods enabled
+(Factorio may stay running if you point it at a separate write-data folder):
+
+    factorio.exe --config <ini with write-data=<dir>> --mod-directory %APPDATA%/Factorio/mods --dump-data
+    python tools/extract_fluid_ports.py <dir>/script-output/data-raw-dump.json game-json/fluid-ports.json
+
+Output:
+  machines: name -> {boxes: [{type, filter?, conns: [[x, y, dir], ...]}], off_when_no_fluid}
+            (normal connections only; x/y relative to the entity centre, facing North;
+             dir in the 16-way scheme, pointing out of the machine)
+  recipes:  name -> {in: [fluid, ...], out: [fluid, ...]} in recipe order (fluid recipes only)
+  pipe, pipe_to_ground, pipe_to_ground_max: entities used for routing
+  underground_max: underground belt name -> max_distance
+"""
+import json, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+d = json.load(open(src, encoding="utf-8"))
+
+machines = {}
+for kind in ("assembling-machine", "furnace"):
+    for name, e in d.get(kind, {}).items():
+        boxes = []
+        for fb in e.get("fluid_boxes", []) or []:
+            conns = []
+            for pc in fb.get("pipe_connections", []) or []:
+                if pc.get("connection_type", "normal") != "normal" or "position" not in pc:
+                    continue
+                conns.append([pc["position"][0], pc["position"][1], pc.get("direction", 0)])
+            box = {"type": fb.get("production_type", "input"), "conns": conns}
+            if fb.get("filter"):
+                box["filter"] = fb["filter"]
+            boxes.append(box)
+        if boxes:
+            machines[name] = {"boxes": boxes, "off_when_no_fluid": bool(e.get("fluid_boxes_off_when_no_fluid_recipe", False))}
+
+recipes = {}
+for name, r in d.get("recipe", {}).items():
+    ins = [i["name"] for i in r.get("ingredients", []) or [] if i.get("type") == "fluid"]
+    outs = [p["name"] for p in r.get("results", []) or [] if p.get("type") == "fluid"]
+    if ins or outs:
+        recipes[name] = {"in": ins, "out": outs}
+
+ptg = d.get("pipe-to-ground", {}).get("pipe-to-ground", {})
+ptg_max = 10
+for pc in ptg.get("fluid_box", {}).get("pipe_connections", []):
+    if pc.get("connection_type") == "underground":
+        ptg_max = pc.get("max_underground_distance", 10)
+
+out = {
+    "machines": machines,
+    "recipes": recipes,
+    "pipe": "pipe",
+    "pipe_to_ground": "pipe-to-ground",
+    "pipe_to_ground_max": ptg_max,
+    "underground_max": {n: e.get("max_distance", 5) for n, e in d.get("underground-belt", {}).items()},
+}
+json.dump(out, open(dst, "w", encoding="utf-8"), separators=(",", ":"))
+print(f"{len(machines)} machines with fluid boxes, {len(recipes)} fluid recipes, pipe-to-ground max {ptg_max}")

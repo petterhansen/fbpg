@@ -34,6 +34,11 @@ struct BlueprintEntity {
     int direction = 0; // A Direction:: value (Factorio 2.0 16-way scheme)
     std::string recipe; // For assemblers
     std::string undergroundType; // "input" / "output" for underground belts
+
+    // Display panels (input labels): shown text and icon signal
+    std::string text;
+    std::string iconName;
+    std::string iconType; // "item" or "fluid"
     
     // For adjustable inserters
     double pickup_x = 0;
@@ -166,6 +171,7 @@ struct LayoutInfo {
     std::vector<std::string> warnings; // things the layout could not connect
     std::vector<LayoutConnection> connections;
     std::vector<LayoutMerge> merges;
+    std::vector<std::string> unpipedRecipes; // stages whose fluids were left for the player
     int overlaps = 0; // tiles claimed twice (should always be 0)
 };
 
@@ -217,6 +223,7 @@ public:
 
 private:
     nlohmann::json m_data;
+    nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     
     // Quick lookup maps
     std::unordered_map<std::string, nlohmann::json> m_recipes;

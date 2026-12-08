@@ -24,13 +24,19 @@
 // above the row, down taps via the spare tile below it. Where a vertical belt
 // crosses a row, the row goes underground (always <= 2 tiles).
 //
-// Fluids are not routed: the data has no pipe connection points.
+// Fluids: machines with fluid ports are rotated so the ports they use face
+// left or right (into the inserter columns). Each port gets a pipe-to-ground
+// pair that runs under the belts to a vertical pipe line beside the stage
+// (left: x0-3-3k, right: outX+3+3k). The lines run down into fluid rows at the
+// bottom of the bus, which cross other lines underground. Pipe connection
+// points come from game-json/fluid-ports.json (tools/extract_fluid_ports.py).
 #include "DataProcessor.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <map>
 #include <set>
+#include <functional>
 
 using json = nlohmann::json;
 
@@ -46,8 +52,21 @@ struct Tier {
     double speed = 15.0; // items/s, both lanes
 };
 
+struct FluidPort {
+    std::string fluid;
+    bool input = true;
+    int side = 1;        // -1 left of the machine, +1 right of it, 0 below the column
+    int localRow = 0;    // tile row within the machine (side 0: tile column)
+    double rate = 0.0;   // whole stage
+    int lineX = 0;       // x of the vertical pipe line
+    int row = -1;        // bus row
+};
+
 struct Block {
     const ProductionStage* stage = nullptr;
+    const nlohmann::json* recipe = nullptr;
+    int direction = 0;                       // machine rotation (16-way)
+    std::vector<FluidPort> fluidPorts;
     MachineInfo machine;
     int count = 0;
     int w = 3, h = 3;
@@ -66,9 +85,16 @@ struct Block {
         for (const auto& g : groups) n += (g.size() == 2);
         return n;
     }
-    int width() const { // incl. mixer zones, excl. gap
+    int portsOn(int side) const {
+        int n = 0;
+        for (const auto& p : fluidPorts) n += (p.side == side);
+        return n;
+    }
+    int leftPad() const { int n = portsOn(-1); return n ? 3 * n + 1 : 0; }
+    int rightPad() const { int n = portsOn(1); return n ? 3 * n + 1 : 0; }
+    int width() const { // incl. mixer zones and pipe lines, excl. gap
         int nz = mixedCount();
-        return 3 * nz + (nz > 0 ? 1 : 0) + w + 6;
+        return 3 * nz + (nz > 0 ? 1 : 0) + leftPad() + w + 6 + rightPad();
     }
     int outX() const { return x0 + 5 + w; }
 };
@@ -82,6 +108,9 @@ struct Tap {
 
 struct Row {
     bool mixed = false;
+    bool fluid = false;        // pipe row
+    bool drain = false;        // fluid nobody in the line uses: runs to the right edge
+    int lineTop = 0;           // producer rows: top of the producer's pipe line
     std::string item;          // item rows
     std::string itemX, itemY;  // mixed rows (X from above, Y from below)
     int start = INT_MIN;       // x of the first tile
@@ -89,6 +118,7 @@ struct Row {
     bool fromProducer = false;
     std::vector<Tap> taps;
     double needSpeed = 0.0;    // belt speed this row needs (both-lane equivalent)
+    double rate = 0.0;         // items/s consumed from this row
     Tier tier;
 };
 
@@ -190,6 +220,150 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         return info;
     }
 
+    // ---- Fluid ports --------------------------------------------------------------
+    // Assign the recipe's fluids to the machine's fluid boxes (in recipe order,
+    // filtered boxes first), then pick a rotation where every used box has a
+    // connection facing left or right, no box links to a different box of the
+    // machine stacked above, and enough inserter slots stay free.
+    struct PortPlan {
+        bool ok = false;
+        std::string why;
+        int direction = 0, w = 0, h = 0;
+        std::vector<FluidPort> ports;
+    };
+    auto planPorts = [&](const std::string& machine, const std::string& recipeId, const json& recipe,
+                         int w, int h, int leftNeed, int rightNeed) -> PortPlan {
+        PortPlan plan;
+        if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(machine)) {
+            plan.why = m_fluidPorts.contains("machines") ? "no pipe connection data for " + machine
+                                                         : "game-json/fluid-ports.json missing";
+            return plan;
+        }
+        const json& boxes = m_fluidPorts["machines"][machine]["boxes"];
+        std::vector<std::string> fin, fout;
+        const json* rp = nullptr;
+        if (m_fluidPorts.contains("recipes")) {
+            const json& R = m_fluidPorts["recipes"];
+            std::string id = recipeId;
+            if (!R.contains(id) && id.size() > 4 && id.compare(id.size() - 4, 4, "-alt") == 0) id = id.substr(0, id.size() - 4);
+            if (R.contains(id)) rp = &R[id];
+        }
+        if (rp) {
+            for (const auto& f : (*rp)["in"]) fin.push_back("fluid-" + f.get<std::string>());
+            for (const auto& f : (*rp)["out"]) fout.push_back("fluid-" + f.get<std::string>());
+        } else {
+            if (recipe.contains("in")) for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) if (isFluid(el.key())) fin.push_back(el.key());
+            if (recipe.contains("out")) for (auto el = recipe["out"].begin(); el != recipe["out"].end(); ++el) if (isFluid(el.key())) fout.push_back(el.key());
+        }
+        std::vector<std::string> boxFluid(boxes.size());
+        std::vector<char> boxIn(boxes.size(), 0);
+        auto assign = [&](const std::string& fluid, bool input) {
+            std::string raw = stripPrefix(fluid);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t i = 0; i < boxes.size(); ++i) {
+                    std::string type = boxes[i].value("type", "input");
+                    bool fits = input ? (type == "input" || type == "input-output") : (type == "output" || type == "input-output");
+                    if (!fits || !boxFluid[i].empty()) continue;
+                    std::string filter = boxes[i].value("filter", "");
+                    if ((pass == 0 && filter == raw) || (pass == 1 && filter.empty())) {
+                        boxFluid[i] = fluid;
+                        boxIn[i] = input;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        for (const auto& f : fin) if (!assign(f, true)) { plan.why = "no free input pipe for " + getItemName(f) + " on " + machine; return plan; }
+        for (const auto& f : fout) if (!assign(f, false)) { plan.why = "no free output pipe for " + getItemName(f) + " on " + machine; return plan; }
+
+        int bestScore = INT_MIN;
+        for (int rot : {0, 4, 8, 12}) {
+            int rw = (rot == 4 || rot == 12) ? h : w;
+            int rh = (rot == 4 || rot == 12) ? w : h;
+            struct C { int col, row, dir; };
+            std::vector<std::vector<C>> conns(boxes.size());
+            for (size_t i = 0; i < boxes.size(); ++i) {
+                for (const auto& c : boxes[i]["conns"]) {
+                    double x = c[0].get<double>(), y = c[1].get<double>();
+                    int d = c[2].get<int>();
+                    for (int k = 0; k < rot / 4; ++k) { double t = x; x = -y; y = t; d = (d + 4) % 16; }
+                    conns[i].push_back({static_cast<int>(std::floor(rw / 2.0 + x)), static_cast<int>(std::floor(rh / 2.0 + y)), d});
+                }
+            }
+            bool clash = false; // stacked machines: a top port meeting the machine above's bottom port
+            for (size_t i = 0; i < boxes.size() && !clash; ++i)
+                for (const auto& a : conns[i]) {
+                    if (a.dir != Direction::North || a.row != 0) continue;
+                    for (size_t j = 0; j < boxes.size(); ++j)
+                        for (const auto& b2 : conns[j])
+                            if (b2.dir == Direction::South && b2.row == rh - 1 && b2.col == a.col && i != j &&
+                                (!boxFluid[i].empty() || !boxFluid[j].empty()))
+                                clash = true;
+                }
+            if (clash) continue;
+            std::vector<int> active;
+            for (size_t i = 0; i < boxes.size(); ++i) if (!boxFluid[i].empty()) active.push_back(static_cast<int>(i));
+            std::vector<std::vector<std::pair<int, int>>> cands(active.size()); // (side, row)
+            bool missing = false;
+            for (size_t a = 0; a < active.size(); ++a) {
+                for (const auto& c : conns[active[a]]) {
+                    if (c.dir == Direction::East && c.col == rw - 1) cands[a].push_back({1, c.row});
+                    if (c.dir == Direction::West && c.col == 0) cands[a].push_back({-1, c.row});
+                    // A box with ports straight through top and bottom chains the
+                    // whole column; it is fed from below the last machine.
+                    if (c.dir == Direction::South && c.row == rh - 1 && c.col >= 1 && c.col <= rw - 2)
+                        for (const auto& c2 : conns[active[a]])
+                            if (c2.dir == Direction::North && c2.row == 0 && c2.col == c.col) cands[a].push_back({0, c.col});
+                }
+                if (cands[a].empty()) missing = true;
+            }
+            if (missing) continue;
+            std::vector<int> pick(active.size(), 0), bestPick;
+            int localBest = INT_MIN;
+            std::function<void(size_t)> walk = [&](size_t a) {
+                if (a == active.size()) {
+                    std::set<int> L, R, B;
+                    int nL = 0, nR = 0, nB = 0;
+                    for (size_t k = 0; k < active.size(); ++k) {
+                        int side = cands[k][pick[k]].first, pos = cands[k][pick[k]].second;
+                        if (side < 0) { L.insert(pos); ++nL; }
+                        else if (side > 0) { R.insert(pos); ++nR; }
+                        else {
+                            for (int q : B) if (std::abs(q - pos) < 2) return; // lines below must not touch
+                            B.insert(pos); ++nB;
+                        }
+                    }
+                    if (nL != static_cast<int>(L.size()) || nR != static_cast<int>(R.size()) || nL > 3 || nR > 3) return;
+                    int slackL = rh - nL - leftNeed, slackR = rh - nR - rightNeed;
+                    if (slackL < 0 || slackR < 0) return;
+                    int score = std::min(slackL, slackR) * 4 - (rot ? 1 : 0);
+                    if (score > localBest) { localBest = score; bestPick = pick; }
+                    return;
+                }
+                for (size_t c = 0; c < cands[a].size(); ++c) { pick[a] = static_cast<int>(c); walk(a + 1); }
+            };
+            walk(0);
+            if (bestPick.empty() || localBest <= bestScore) continue;
+            bestScore = localBest;
+            plan.ok = true;
+            plan.direction = rot;
+            plan.w = rw;
+            plan.h = rh;
+            plan.ports.clear();
+            for (size_t k = 0; k < active.size(); ++k) {
+                FluidPort port;
+                port.fluid = boxFluid[active[k]];
+                port.input = boxIn[active[k]];
+                port.side = cands[k][bestPick[k]].first;
+                port.localRow = cands[k][bestPick[k]].second;
+                plan.ports.push_back(port);
+            }
+        }
+        if (!plan.ok) plan.why = "no rotation of " + machine + " puts its pipes beside the inserters";
+        return plan;
+    };
+
     // ---- Blocks -----------------------------------------------------------------
     std::vector<Block> blocks;
     std::set<std::string> warned;
@@ -216,11 +390,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
                 double consumed = -netYield(recipe, el.key());
                 if (consumed <= 0) continue;
-                if (isFluid(el.key())) {
-                    warnOnce(getItemName(stage.itemId) + ": fluid input " + getItemName(el.key()) +
-                             " is not piped (connect it by hand)");
-                    continue;
-                }
+                if (isFluid(el.key())) continue;
                 double rate = b.craftsPerSecond * consumed;
                 b.ingredientRate[el.key()] = rate;
                 solids.push_back({rate, el.key()});
@@ -243,7 +413,31 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         for (int i = singles; i < n; i += 2) b.groups.push_back({solids[i].second, solids[i + 1].second});
 
         b.solidOutput = !isFluid(stage.itemId);
-        if (!b.solidOutput) warnOnce(getItemName(stage.itemId) + ": fluid output is not piped (connect it by hand)");
+        b.recipe = &recipe;
+
+        bool hasFluid = false;
+        for (const char* side : {"in", "out"})
+            if (recipe.contains(side))
+                for (auto el = recipe[side].begin(); el != recipe[side].end(); ++el) hasFluid |= isFluid(el.key());
+        if (hasFluid) {
+            int groups = static_cast<int>(b.groups.size());
+            int leftNeed = std::min(groups, 2), rightNeed = (groups == 3 ? 1 : 0) + (b.solidOutput ? 1 : 0);
+            PortPlan pp = planPorts(b.machine.blueprintName, stage.recipeId, recipe, b.w, b.h, leftNeed, rightNeed);
+            if (!pp.ok) {
+                info.unpipedRecipes.push_back(stage.recipeId);
+                warnOnce(getItemName(stage.itemId) + ": fluids not piped, connect them by hand (" + pp.why + ")");
+            } else {
+                b.direction = pp.direction;
+                b.w = pp.w;
+                b.h = pp.h;
+                b.fluidPorts = pp.ports;
+                for (auto& port : b.fluidPorts) {
+                    const char* side = port.input ? "in" : "out";
+                    double amount = recipe[side].contains(port.fluid) ? recipe[side][port.fluid].get<double>() : 0.0;
+                    port.rate = b.craftsPerSecond * amount;
+                }
+            }
+        }
         blocks.push_back(std::move(b));
     }
     if (blocks.empty()) {
@@ -258,6 +452,8 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         for (const auto& g : consumer.groups)
             for (const auto& i : g)
                 if (i == item) return true;
+        for (const auto& p : consumer.fluidPorts)
+            if (p.input && p.fluid == item) return true;
         return false;
     };
     auto estimate = [&](const std::vector<Block>& order) {
@@ -267,6 +463,8 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         for (const auto& b : order) {
             for (const auto& g : b.groups)
                 for (const auto& i : g) lastUse[i] = x;
+            for (const auto& p : b.fluidPorts)
+                if (p.input) lastUse[p.fluid] = x;
             producerX[b.stage->itemId] = x + b.width();
             x += b.width() + 1 + kStageGap;
         }
@@ -337,13 +535,45 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
     }
 
+    // Fluid rows go below all belt rows, so belt branches never cross them.
+    std::unordered_map<std::string, int> fluidRow;
+    auto newFluidRow = [&](const std::string& fluid, bool drain) {
+        Row r;
+        r.fluid = true;
+        r.drain = drain;
+        r.item = fluid;
+        rows.push_back(r);
+        return static_cast<int>(rows.size()) - 1;
+    };
+    for (auto& b : blocks)
+        for (auto& p : b.fluidPorts)
+            if (p.input) {
+                if (!fluidRow.count(p.fluid)) fluidRow[p.fluid] = newFluidRow(p.fluid, false);
+                p.row = fluidRow[p.fluid];
+            }
+    for (auto& b : blocks)
+        for (auto& p : b.fluidPorts)
+            if (!p.input) {
+                auto it = fluidRow.find(p.fluid);
+                bool mainProduct = (p.fluid == b.stage->itemId);
+                if (mainProduct && it != fluidRow.end() && rows[it->second].start == INT_MIN) {
+                    p.row = it->second;
+                    rows[p.row].start = 0; // marks "has a producer"; set to the line below
+                } else {
+                    p.row = newFluidRow(p.fluid, true);
+                }
+            }
+
     // ---- Horizontal placement ---------------------------------------------------
     int cursor = 0;
     for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
         Block& b = blocks[bi];
         b.zoneStart = cursor;
         int nz = b.mixedCount();
-        b.x0 = cursor + 3 * nz + (nz > 0 ? 1 : 0);
+        b.x0 = cursor + 3 * nz + (nz > 0 ? 1 : 0) + b.leftPad();
+        int kL = 0, kR = 0;
+        for (auto& p : b.fluidPorts)
+            p.lineX = p.side < 0 ? b.x0 - 3 - 3 * kL++ : p.side > 0 ? b.outX() + 3 + 3 * kR++ : b.x0 + 3 + p.localRow;
 
         b.groupRow.assign(b.groups.size(), -1);
         b.zoneT.assign(b.groups.size(), -1);
@@ -370,8 +600,9 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             b.groupColumn[order[1]] = b.x0 + 1;
             if (order.size() == 3) b.groupColumn[order[2]] = b.x0 + 4 + b.w;
         }
-        cursor = b.outX() + 1 + kStageGap;
+        cursor = b.outX() + 1 + b.rightPad() + kStageGap;
     }
+    const int rightEdge = cursor;
 
     int maxHeight = 0;
     for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.count * b.h);
@@ -413,13 +644,65 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 rows[itemRow[m.itemY]].taps.push_back(fromY);
                 info.merges.push_back({{m.start, rowY(r)}, m.itemX, m.itemY});
             }
-            for (const auto& item : b.groups[gi]) rows[itemRow[item]].needSpeed += b.ingredientRate.at(item);
+            for (const auto& item : b.groups[gi]) {
+                rows[itemRow[item]].needSpeed += b.ingredientRate.at(item);
+                rows[itemRow[item]].rate += b.ingredientRate.at(item);
+            }
         }
+    }
+
+    for (auto& r : rows)
+        if (r.fluid) r.start = INT_MIN;
+    for (auto& b : blocks) {
+        for (auto& p : b.fluidPorts) {
+            int lineTop = p.side == 0 ? b.top + b.count * b.h : b.top + p.localRow;
+            if (p.input) {
+                Tap tap;
+                tap.x = p.lineX;
+                tap.columnTop = lineTop;
+                rows[p.row].taps.push_back(tap);
+                rows[p.row].rate += p.rate;
+            } else {
+                rows[p.row].start = p.lineX;
+                rows[p.row].lineTop = lineTop;
+                rows[p.row].fromProducer = true;
+                rows[p.row].rate = p.rate;
+            }
+        }
+    }
+    // A fluid used before (left of) its producer: feed it from the left edge and
+    // give the producer a drain row of its own.
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        if (!rows[r].fluid || rows[r].drain) continue;
+        auto& taps = rows[r].taps;
+        std::sort(taps.begin(), taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+        if (rows[r].fromProducer && !taps.empty() && rows[r].start < taps.front().x) continue;
+        if (rows[r].fromProducer) {
+            warnOnce(getItemName(rows[r].item) + ": produced after a step that needs it (loop); fed from the left edge instead");
+            int start = rows[r].start, lineTop = rows[r].lineTop;
+            double rate = rows[r].rate;
+            int d = newFluidRow(rows[r].item, true);
+            rows[d].start = start;
+            rows[d].lineTop = lineTop;
+            rows[d].fromProducer = true;
+            rows[d].rate = rate;
+            for (auto& b : blocks)
+                for (auto& p : b.fluidPorts)
+                    if (!p.input && p.row == r) p.row = d;
+            rows[r].rate = 0.0;
+            for (auto& b : blocks)
+                for (auto& p : b.fluidPorts)
+                    if (p.input && p.row == r) rows[r].rate += p.rate;
+        }
+        rows[r].fromProducer = false;
+        rows[r].external = true;
+        rows[r].start = kLeftEdge;
     }
 
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         Row& row = rows[r];
         std::sort(row.taps.begin(), row.taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+        if (row.fluid) continue;
         if (row.mixed) {
             row.tier = pickTier(row.needSpeed);
             continue;
@@ -448,6 +731,11 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     std::vector<Span> verticals;
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
+        if (row.fluid) {
+            if (row.fromProducer) verticals.push_back({row.start, row.lineTop, spareY(r)});
+            for (const auto& t : row.taps) verticals.push_back({t.x, t.columnTop, spareY(r)});
+            continue;
+        }
         if (row.fromProducer) verticals.push_back({row.start, 0, spareY(r)}); // y0 refined later, conservative
         for (const auto& t : row.taps) {
             if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
@@ -465,6 +753,19 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             if (a <= y && y <= c) return true;
         return false;
     };
+    // Underground runs: a single free tile between two crossings joins the run
+    // (no room for two underground ends there), unless the row needs that tile.
+    auto blockedRun = [&](int x, int r, const std::set<int>& keep) {
+        if (blocked(x, r)) return true;
+        return !keep.count(x) && blocked(x - 1, r) && blocked(x + 1, r);
+    };
+    std::map<std::string, int> undergroundMax;
+    if (m_fluidPorts.contains("underground_max"))
+        for (auto el = m_fluidPorts["underground_max"].begin(); el != m_fluidPorts["underground_max"].end(); ++el)
+            undergroundMax[el.key()] = el.value().get<int>();
+    const std::string pipeName = m_fluidPorts.value("pipe", std::string("pipe"));
+    const std::string pipeToGround = m_fluidPorts.value("pipe_to_ground", std::string("pipe-to-ground"));
+    const int pipeToGroundMax = m_fluidPorts.value("pipe_to_ground_max", 10);
 
     // ---- Entities -------------------------------------------------------------
     std::vector<BlueprintEntity> entities;
@@ -485,6 +786,17 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     };
     auto column = [&](const std::string& belt, int x, int y0, int y1, int dir) {
         for (int y = y0; y <= y1; ++y) add1(belt, x, y, dir);
+    };
+
+    // Input labels: a display panel naming the item and rate, left of where it enters.
+    auto addLabel = [&](const std::string& itemId, double rate, int tx, int ty, const std::string& suffix) {
+        BlueprintEntity& e = add1("display-panel", tx, ty, Direction::North);
+        e.text = getItemName(itemId) + " " + fmt(rate) + "/s" + suffix;
+        e.iconType = isFluid(itemId) ? "fluid" : "item";
+        e.iconName = stripPrefix(itemId);
+        auto ic = m_icons.find(e.iconName);
+        if (ic == m_icons.end()) ic = m_icons.find(itemId);
+        if (ic != m_icons.end()) e.beltIcons.push_back(ic->second);
     };
 
     // Machines and inserters. Each side of a machine has h inserter slots; the
@@ -511,10 +823,18 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             right.push_back({b.outX(), longInserterName, perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
                              longRate, Direction::West, getItemName(b.stage->itemId) + " (output)"});
         }
-        auto allocate = [&](std::vector<Feed>& feeds) {
+        std::vector<int> freeL, freeR; // inserter rows not taken by pipes
+        for (int y = 0; y < b.h; ++y) {
+            bool l = true, rr = true;
+            for (const auto& p : b.fluidPorts)
+                if (p.side != 0 && p.localRow == y) (p.side < 0 ? l : rr) = false;
+            if (l) freeL.push_back(y);
+            if (rr) freeR.push_back(y);
+        }
+        auto allocate = [&](std::vector<Feed>& feeds, int slots) {
             std::vector<int> n(feeds.size(), 1);
             int used = static_cast<int>(feeds.size());
-            while (used < b.h) { // give a free slot to the feed that is shortest of capacity
+            while (used < slots) { // give a free slot to the feed that is shortest of capacity
                 int worst = -1;
                 double worstRatio = 1.0;
                 for (size_t i = 0; i < feeds.size(); ++i) {
@@ -534,26 +854,80 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             }
             return n;
         };
-        std::vector<int> nLeft = allocate(left), nRight = allocate(right);
+        std::vector<int> nLeft = allocate(left, static_cast<int>(freeL.size()));
+        std::vector<int> nRight = allocate(right, static_cast<int>(freeR.size()));
 
         for (int i = 0; i < b.count; ++i) {
             int top = b.top + i * b.h;
-            BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.h / 2.0, Direction::North,
+            BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.h / 2.0, b.direction,
                                      b.x0 + 3, top, b.w, b.h);
             m.recipe = b.stage->recipeId;
             // An inserter's direction points at its pickup side.
-            int slot = 0;
+            size_t slot = 0;
             for (size_t f = 0; f < left.size(); ++f)
-                for (int k = 0; k < nLeft[f]; ++k) add1(left[f].name, b.x0 + 2, top + slot++, left[f].dir);
+                for (int k = 0; k < nLeft[f] && slot < freeL.size(); ++k) add1(left[f].name, b.x0 + 2, top + freeL[slot++], left[f].dir);
             slot = 0;
             for (size_t f = 0; f < right.size(); ++f)
-                for (int k = 0; k < nRight[f]; ++k) add1(right[f].name, b.x0 + 3 + b.w, top + slot++, right[f].dir);
+                for (int k = 0; k < nRight[f] && slot < freeR.size(); ++k) add1(right[f].name, b.x0 + 3 + b.w, top + freeR[slot++], right[f].dir);
+            // Pipes: a pipe-to-ground pair from the port, under the belts, to the line.
+            // A pipe-to-ground's direction is the side of its above-ground connection.
+            for (const auto& p : b.fluidPorts) {
+                int y = top + p.localRow;
+                if (p.side == 0) continue; // chained through the column
+                if (p.side > 0) {
+                    add1(pipeToGround, b.x0 + 3 + b.w, y, Direction::West);
+                    add1(pipeToGround, p.lineX - 1, y, Direction::East);
+                } else {
+                    add1(pipeToGround, b.x0 + 2, y, Direction::East);
+                    add1(pipeToGround, p.lineX + 1, y, Direction::West);
+                }
+            }
+        }
+        for (const auto& p : b.fluidPorts) {
+            if (p.row < 0) continue;
+            column(pipeName, p.lineX, p.side == 0 ? b.top + b.count * b.h : b.top + p.localRow, spareY(p.row), Direction::North);
+            if (p.side == 0) continue;
+            if (std::abs((p.side > 0 ? p.lineX - 1 : p.lineX + 1) - (p.side > 0 ? b.x0 + 3 + b.w : b.x0 + 2)) > pipeToGroundMax)
+                info.warnings.push_back("internal: pipe-to-ground too long at x=" + std::to_string(p.lineX));
         }
     }
 
     // Rows, their taps and the vertical belts.
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
+        if (!row.fluid) continue;
+        if (row.start == INT_MIN || (row.taps.empty() && !row.drain)) continue;
+        int end = row.drain ? rightEdge : row.taps.back().x;
+        std::set<int> keep;
+        for (const auto& t : row.taps) keep.insert(t.x);
+        keep.insert(end);
+        LayoutConnection conn;
+        conn.itemId = row.item;
+        conn.external = row.external;
+        conn.from = row.fromProducer ? std::make_pair(row.start, row.lineTop) : std::make_pair(row.start, rowY(r));
+        for (const auto& t : row.taps) conn.to.push_back({t.x, t.columnTop});
+        add1(pipeName, row.start, rowY(r), Direction::North);
+        if (row.external) addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
+        int runStart = INT_MIN;
+        for (int x = row.start + 1; x <= end; ++x) {
+            if (blockedRun(x, r, keep)) {
+                if (runStart == INT_MIN) runStart = x;
+                continue;
+            }
+            if (runStart != INT_MIN && x - runStart + 1 > pipeToGroundMax)
+                info.warnings.push_back("internal: pipe underground too long at x=" + std::to_string(x));
+            runStart = INT_MIN;
+            if (x < end && blockedRun(x + 1, r, keep)) add1(pipeToGround, x, rowY(r), Direction::West);
+            else if (blockedRun(x - 1, r, keep)) add1(pipeToGround, x, rowY(r), Direction::East);
+            else add1(pipeName, x, rowY(r), Direction::North);
+        }
+        if (row.drain) addLabel(row.item, row.rate, end + 1, rowY(r), " out");
+        info.connections.push_back(conn);
+    }
+
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        const Row& row = rows[r];
+        if (row.fluid) continue;
         if (row.taps.empty() || row.start == INT_MIN) continue;
         const Tier& tier = row.tier;
 
@@ -574,6 +948,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             // External rows start at the left edge; mixed rows start at their merge tile.
             add1(tier.belt, row.start, rowY(r), Direction::East);
             conn.from = {row.start, rowY(r)};
+            if (row.external) addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
         }
 
         // Taps: branch verticals.
@@ -595,12 +970,21 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             }
         }
         // The row: from the source to the last tap.
+        std::set<int> keep(splitterAt);
+        for (const auto& t : row.taps) keep.insert(t.x);
+        auto blocked = [&](int x, int rr) { return blockedRun(x, rr, keep); };
+        int ugMax = undergroundMax.count(tier.underground) ? undergroundMax[tier.underground] : 5;
+        int runStart = INT_MIN;
         for (int x = row.start + 1; x < row.taps.back().x; ++x) {
             bool isSplitter = splitterAt.count(x) > 0;
             if (blocked(x, r)) {
                 if (isSplitter) info.warnings.push_back("internal: splitter position blocked at x=" + std::to_string(x));
+                if (runStart == INT_MIN) runStart = x;
                 continue;
             }
+            if (runStart != INT_MIN && x - runStart + 1 > ugMax)
+                info.warnings.push_back("internal: underground belt too long at x=" + std::to_string(x));
+            runStart = INT_MIN;
             if (isSplitter) {
                 const Tap* t = nullptr;
                 for (const auto& tt : row.taps)
@@ -663,6 +1047,12 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         if (ent.direction != 0) e["direction"] = ent.direction;
         if (!ent.recipe.empty()) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
+        if (!ent.text.empty()) {
+            e["text"] = ent.text;
+            e["icon"] = {{"type", ent.iconType}, {"name", ent.iconName}};
+            e["always_show"] = true;
+            e["show_in_chart"] = true;
+        }
         bp["blueprint"]["entities"].push_back(e);
     }
 

@@ -23,6 +23,17 @@ bool DataProcessor::loadData(const std::string& filePath) {
         if (!file.is_open()) return false;
         
         m_data = json::parse(file);
+
+        // Pipe connection points come from a separate file next to data.json
+        // (made by tools/extract_fluid_ports.py); without it fluids stay manual.
+        m_fluidPorts = json::object();
+        {
+            std::string dir = filePath.substr(0, filePath.find_last_of("/\\") + 1);
+            std::ifstream ports(dir + "fluid-ports.json");
+            if (ports.is_open()) {
+                try { m_fluidPorts = json::parse(ports); } catch (...) { m_fluidPorts = json::object(); }
+            }
+        }
         
         m_recipes.clear();
         m_machines.clear();
