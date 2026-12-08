@@ -14,6 +14,9 @@ MainWindow::MainWindow(QWidget *parent)
     // Load actual data
     if (m_processor.loadData("e:/Projects/FBPG/game-json/data.json")) {
         m_view->loadSpritesheet("e:/Projects/FBPG/game-json/icons.png");
+        // Settings must be filled before recipes are added: adding the first
+        // recipe triggers a generate, which reads these combos.
+        populateSettings();
         auto recipes = m_processor.getAllRecipeIds();
         // Sort recipes alphabetically for convenience
         std::sort(recipes.begin(), recipes.end());
@@ -27,6 +30,25 @@ MainWindow::MainWindow(QWidget *parent)
 }
 
 MainWindow::~MainWindow() {
+}
+
+void MainWindow::populateSettings() {
+    // Fill a combo and pre-select the vanilla default if the data has it.
+    auto fill = [](QComboBox* combo, const std::vector<std::string>& values, const char* preferred) {
+        QSignalBlocker blocker(combo);
+        combo->clear();
+        for (const auto& v : values) combo->addItem(QString::fromStdString(v));
+        int idx = combo->findText(preferred);
+        if (idx >= 0) combo->setCurrentIndex(idx);
+    };
+    fill(m_settingsBeltCombo, m_processor.getAvailableBelts(), "transport-belt");
+    fill(m_settingsInserterCombo, m_processor.getAvailableInserters(), "inserter");
+    fill(m_settingsAssemblerCombo, m_processor.getAvailableAssemblers(), "assembling-machine-3");
+}
+
+void MainWindow::onSettingsChanged() {
+    // The default assembler decides the per-stage machine combos, so rebuild them.
+    QMetaObject::invokeMethod(this, "buildStagesUI", Qt::QueuedConnection);
 }
 
 void MainWindow::setupUi() {
@@ -77,18 +99,19 @@ void MainWindow::setupUi() {
     QVBoxLayout* settingsLayout = new QVBoxLayout(settingsTab);
     
     settingsLayout->addWidget(new QLabel("Default Belt:"));
+    // Filled by populateSettings() once data.json has loaded.
     m_settingsBeltCombo = new QComboBox();
-    for (const auto& b : m_processor.getAvailableBelts()) m_settingsBeltCombo->addItem(QString::fromStdString(b));
+    connect(m_settingsBeltCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSettingsChanged);
     settingsLayout->addWidget(m_settingsBeltCombo);
-    
+
     settingsLayout->addWidget(new QLabel("Default Inserter:"));
     m_settingsInserterCombo = new QComboBox();
-    for (const auto& i : m_processor.getAvailableInserters()) m_settingsInserterCombo->addItem(QString::fromStdString(i));
+    connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSettingsChanged);
     settingsLayout->addWidget(m_settingsInserterCombo);
-    
+
     settingsLayout->addWidget(new QLabel("Default Assembler:"));
     m_settingsAssemblerCombo = new QComboBox();
-    for (const auto& a : m_processor.getAvailableAssemblers()) m_settingsAssemblerCombo->addItem(QString::fromStdString(a));
+    connect(m_settingsAssemblerCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSettingsChanged);
     settingsLayout->addWidget(m_settingsAssemblerCombo);
     
     settingsLayout->addStretch();
@@ -163,6 +186,17 @@ void MainWindow::buildStagesUI() {
         auto machIt = m_userMachineOverrides.find(stage.recipeId);
         if (machIt != m_userMachineOverrides.end()) {
             machineCombo->setCurrentText(QString::fromStdString(machIt->second));
+        } else {
+            // No user choice: use the default assembler from Settings if it can
+            // make this recipe. Machine ids carry an "item-"/"entity-" prefix.
+            QString def = m_settingsAssemblerCombo->currentText();
+            for (const char* prefix : {"item-", "entity-"}) {
+                int idx = machineCombo->findText(QString(prefix) + def);
+                if (!def.isEmpty() && idx >= 0) {
+                    machineCombo->setCurrentIndex(idx);
+                    break;
+                }
+            }
         }
         connect(machineCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onStageMachineChanged);
         

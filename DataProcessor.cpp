@@ -5,6 +5,7 @@
 #include <iostream>
 #include <fstream>
 #include <algorithm>
+#include <cstring>
 
 using json = nlohmann::json;
 
@@ -392,7 +393,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 inIns.name = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
                 inIns.x = inInsX;
                 inIns.y = rowY;
-                inIns.direction = 2; // East (pulling from left to right)
+                inIns.direction = Direction::East; // pulling from left to right
                 
                 // If it needs to reach further than 1 tile, set pickup_position
                 // Distance to the belt is `(inInsX) - (beltsStartX + b + 0.5)`.
@@ -412,7 +413,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             outIns.name = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
             outIns.x = outInsX;
             outIns.y = rowY;
-            outIns.direction = 2; // East (pulling from left to right)
+            outIns.direction = Direction::East; // pulling from left to right
             entities.push_back(outIns);
             
             maxY = std::max(maxY, rowY + (machine.height / 2.0));
@@ -430,7 +431,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             comb.name = "constant-combinator";
             comb.x = bX;
             comb.y = 0.5;
-            comb.direction = 2;
+            comb.direction = Direction::East;
             
             // Determine the 1 or 2 ingredients for this belt
             int ing1Idx = b * 2;
@@ -458,7 +459,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 belt.name = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
                 belt.x = bX;
                 belt.y = y + 0.5;
-                belt.direction = 4; // South
+                belt.direction = Direction::South;
                 if (y == 1) {
                     belt.beltIngredients = comb.beltIngredients; // For viewport rendering
                     belt.beltIcons = comb.beltIcons;
@@ -476,7 +477,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             comb.name = "constant-combinator";
             comb.x = bX;
             comb.y = 0.5;
-            comb.direction = 2;
+            comb.direction = Direction::East;
             comb.filters.push_back({stripPrefix(stage.itemId), 1, 1});
             comb.beltIngredients.push_back(stripPrefix(stage.itemId));
             auto it = m_icons.find(stripPrefix(stage.itemId));
@@ -489,7 +490,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 belt.name = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
                 belt.x = bX;
                 belt.y = y + 0.5;
-                belt.direction = 4; // South
+                belt.direction = Direction::South;
                 if (y == 1) {
                     belt.beltIngredients = comb.beltIngredients; // For viewport rendering
                     belt.beltIcons = comb.beltIcons;
@@ -504,6 +505,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     json bp;
     bp["blueprint"]["item"] = "blueprint";
     bp["blueprint"]["label"] = "Multi-Stage Layout";
+    bp["blueprint"]["version"] = kBlueprintVersion;
     bp["blueprint"]["entities"] = json::array();
     
     for (const auto& ent : entities) {

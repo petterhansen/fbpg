@@ -26,9 +26,11 @@ private slots:
     void onStageRecipeChanged();
     void onStageMachineChanged();
     void buildStagesUI();
+    void onSettingsChanged();
 
 private:
     void setupUi();
+    void populateSettings();
     
     BlueprintView* m_view;
     QComboBox* m_recipeCombo;

@@ -41,7 +41,9 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
     int tileSize = 32;
 
     for (const auto& ent : layoutInfo.entities) {
-        if (ent.name == "inserter" || ent.name == "long-handed-inserter") {
+        // Match by substring so belts/inserters chosen in Settings
+        // (fast-transport-belt, bulk-inserter, ...) are drawn too.
+        if (ent.name.find("inserter") != std::string::npos) {
             // Draw a simple 1x1 inserter
             QGraphicsRectItem* insItem = new QGraphicsRectItem(
                 (ent.x - 0.5) * tileSize,
@@ -59,7 +61,7 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
             insItem->setPen(borderPen);
             insItem->setZValue(2); // Layer 2 (Logistics/Inserters)
             m_scene->addItem(insItem);
-        } else if (ent.name == "transport-belt") {
+        } else if (ent.name.find("transport-belt") != std::string::npos) {
             QGraphicsRectItem* beltItem = new QGraphicsRectItem(
                 (ent.x - 0.5) * tileSize,
                 (ent.y - 0.5) * tileSize,

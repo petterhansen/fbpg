@@ -11,12 +11,26 @@ struct IconCoords {
     int y = 0;
 };
 
+// Factorio 2.0 uses a 16-way direction scheme (1.x used 8-way: E=2, S=4, W=6).
+namespace Direction {
+    constexpr int North = 0;
+    constexpr int East  = 4;
+    constexpr int South = 8;
+    constexpr int West  = 12;
+}
+
+// Blueprint "version": four 16-bit fields major.minor.patch.dev packed into
+// one 64-bit integer. Matches the 2.0.77 data.json, so the game reads the
+// directions above as 2.0 values rather than migrating them from 1.x.
+constexpr long long kBlueprintVersion =
+    (2LL << 48) | (0LL << 32) | (77LL << 16) | 0LL;
+
 struct BlueprintEntity {
     int entity_number;
     std::string name;
     double x;
     double y;
-    int direction = 0; // 0=North, 2=East, 4=South, 6=West
+    int direction = 0; // A Direction:: value (Factorio 2.0 16-way scheme)
     std::string recipe; // For assemblers
     
     // For adjustable inserters
