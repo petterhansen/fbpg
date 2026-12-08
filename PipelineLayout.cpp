@@ -1442,7 +1442,15 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 return r.x + 0.2 < cx + supply && r.x + r.w - 0.2 > cx - supply &&
                        r.y + 0.2 < cy + supply && r.y + r.h - 0.2 > cy - supply;
             };
+            // Poles stay inside the layout's bounding box unless there is no room.
+            int bx0 = INT_MAX, by0 = INT_MAX, bx1 = INT_MIN, by1 = INT_MIN;
+            for (const Rect& r : rects) {
+                bx0 = std::min(bx0, r.x); by0 = std::min(by0, r.y);
+                bx1 = std::max(bx1, r.x + r.w - 1); by1 = std::max(by1, r.y + r.h - 1);
+            }
+            bool inside = true;
             auto freeAt = [&](int px, int py) {
+                if (inside && (px < bx0 || py < by0 || px + ps - 1 > bx1 || py + ps - 1 > by1)) return false;
                 for (int dx = 0; dx < ps; ++dx)
                     for (int dy = 0; dy < ps; ++dy)
                         if (grid.tiles.count({px + dx, py + dy})) return false;
@@ -1465,7 +1473,8 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             };
             int unpowered = 0;
             const int R = static_cast<int>(std::ceil(supply)) + ps;
-            for (int i : needs) {
+            for (size_t n = 0; n < needs.size(); ++n) {
+                const int i = needs[n];
                 if (powered[i]) continue;
                 const Rect& r = rects[i];
                 int bestScore = 0, bestX = 0, bestY = 0;
@@ -1484,6 +1493,8 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                         if (score > bestScore) { bestScore = score; bestX = px; bestY = py; }
                     }
                 }
+                if (bestScore == 0 && inside) { inside = false; --n; continue; }
+                inside = true;
                 if (bestScore == 0) { ++unpowered; powered[i] = 1; continue; }
                 placePole(bestX, bestY);
             }
@@ -1553,7 +1564,11 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             for (const auto& [d, i, j] : nearPairs(2.0 * reach)) {
                 if (find(i) == find(j)) continue;
                 if (d <= reach) unite(i, j);
-                else if (!bridge(i, j)) joined = false;
+                else if (!bridge(i, j)) {
+                    inside = false;
+                    if (!bridge(i, j)) joined = false;
+                    inside = true;
+                }
             }
             // Groups further apart than two cells: closest pair between groups.
             for (int guard = 0; guard < 1000 && joined && !poleIdx.empty(); ++guard) {
@@ -1569,7 +1584,11 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                     }
                 }
                 if (a < 0) break;
-                if (!bridge(a, b)) joined = false;
+                if (!bridge(a, b)) {
+                    inside = false;
+                    if (!bridge(a, b)) joined = false;
+                    inside = true;
+                }
             }
             if (!joined) info.warnings.push_back("Power: could not connect all poles; join the networks by hand");
 
