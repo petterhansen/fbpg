@@ -41,6 +41,7 @@ add_executable(FactorioBlueprintGenerator
     MachineGraphicsItem.h
     NoWheelComboBox.h
     ProductionPlanner.cpp
+    PipelineLayout.cpp
 )
 
 target_link_libraries(FactorioBlueprintGenerator PRIVATE
@@ -69,3 +70,15 @@ if(WIN32)
         message(WARNING "windeployqt not found; Qt DLLs will not be copied next to the exe")
     endif()
 endif()
+
+# Layout test driver (not built by default):
+#   cmake --build build --config Release --target layout_check
+#   build\Release\layout_check.exe all | python tools/validate_layout.py game-json/data.json
+add_executable(layout_check EXCLUDE_FROM_ALL
+    tools/layout_check.cpp
+    DataProcessor.cpp
+    ProductionPlanner.cpp
+    PipelineLayout.cpp
+)
+target_include_directories(layout_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(layout_check PRIVATE Qt6::Core nlohmann_json::nlohmann_json zlibstatic)

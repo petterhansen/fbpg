@@ -33,6 +33,8 @@ bool isHiddenRecipe(const std::string& id, const json& recipe) {
     for (const char* kw : kKeywords) {
         if (id.find(kw) != std::string::npos) return true;
     }
+    // Rocket launches ("launch-..."): a silo mechanic, not a belt-fed production step.
+    if (id.rfind("launch-", 0) == 0) return true;
     // Barrel filling/emptying and reprocessing (but not making barrels).
     if (id != "barrel" && (touchesItem(recipe, "in", "item-barrel") || touchesItem(recipe, "out", "item-barrel"))) {
         return true;

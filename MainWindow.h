@@ -62,6 +62,7 @@ private:
     QSpinBox* m_maxDepthSpin = nullptr;
     QCheckBox* m_hiddenRecipesCheck = nullptr;
     QLabel* m_summaryLabel = nullptr;
+    QLabel* m_warningsLabel = nullptr; // what the layout could not connect
     QListWidget* m_alternativesList = nullptr;
     QWidget* m_stepsWidget = nullptr;
     QVBoxLayout* m_stepsLayout = nullptr;

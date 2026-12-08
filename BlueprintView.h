@@ -25,4 +25,5 @@ private:
     QPoint m_lastMousePos;
     
     void drawGrid();
+    void addDirectionArrow(double cx, double cy, int direction, int tileSize, const QColor& color);
 };

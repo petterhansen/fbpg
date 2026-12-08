@@ -33,6 +33,7 @@ struct BlueprintEntity {
     double y;
     int direction = 0; // A Direction:: value (Factorio 2.0 16-way scheme)
     std::string recipe; // For assemblers
+    std::string undergroundType; // "input" / "output" for underground belts
     
     // For adjustable inserters
     double pickup_x = 0;
@@ -142,11 +143,23 @@ struct StageLayoutInfo {
 // LayoutInfo::error instead (layouts grow to millions of entities otherwise).
 constexpr int kMaxLayoutMachines = 2000;
 
+// One item's belt path in the layout: from its source tile to the top tile of
+// every input belt that consumes it. Used for checks and tests.
+struct LayoutConnection {
+    std::string itemId;
+    bool external = false; // raw / supplied: fed by the player at the left edge
+    std::pair<int, int> from;
+    std::vector<std::pair<int, int>> to;
+};
+
 struct LayoutInfo {
     std::string error; // Non-empty when no layout was generated
     std::string blueprintString;
     std::vector<StageLayoutInfo> stages;
     std::vector<BlueprintEntity> entities;
+    std::vector<std::string> warnings; // things the layout could not connect
+    std::vector<LayoutConnection> connections;
+    int overlaps = 0; // tiles claimed twice (should always be 0)
 };
 
 struct GlobalSettings {

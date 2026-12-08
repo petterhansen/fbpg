@@ -61,6 +61,20 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
             insItem->setPen(borderPen);
             insItem->setZValue(2); // Layer 2 (Logistics/Inserters)
             m_scene->addItem(insItem);
+        } else if (ent.name.find("splitter") != std::string::npos) {
+            // 1 tile along the flow, 2 tiles across it.
+            bool horizontal = (ent.direction == Direction::East || ent.direction == Direction::West);
+            double w = horizontal ? 1.0 : 2.0, h = horizontal ? 2.0 : 1.0;
+            auto* item = m_scene->addRect((ent.x - w / 2) * tileSize, (ent.y - h / 2) * tileSize, w * tileSize, h * tileSize,
+                                          QPen(QColor("#222222")), QBrush(QColor("#2F7D9A")));
+            item->setZValue(1);
+            addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#E0F4FF"));
+        } else if (ent.name.find("underground-belt") != std::string::npos) {
+            bool entrance = (ent.undergroundType == "input");
+            auto* item = m_scene->addRect((ent.x - 0.5) * tileSize, (ent.y - 0.5) * tileSize, tileSize, tileSize,
+                                          QPen(QColor("#222222")), QBrush(QColor(entrance ? "#6B4F2A" : "#8A6A3A")));
+            item->setZValue(1);
+            addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#FFD27F"));
         } else if (ent.name.find("transport-belt") != std::string::npos) {
             QGraphicsRectItem* beltItem = new QGraphicsRectItem(
                 (ent.x - 0.5) * tileSize,
@@ -71,6 +85,7 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
             beltItem->setBrush(QBrush(QColor("#333333"))); // Dark grey for belt
             beltItem->setZValue(1); // Layer 1 (belts)
             m_scene->addItem(beltItem);
+            addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#C9A227"));
             
             // Draw ingredient icons if present
             if (!ent.beltIcons.empty()) {
@@ -130,6 +145,18 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
             m_scene->addItem(item);
         }
     }
+}
+
+void BlueprintView::addDirectionArrow(double cx, double cy, int direction, int tileSize, const QColor& color) {
+    // Small chevron pointing the way items move (16-way direction scheme).
+    QPolygonF arrow;
+    arrow << QPointF(-0.22, 0.12) << QPointF(0.0, -0.16) << QPointF(0.22, 0.12);
+    QTransform t;
+    t.translate(cx * tileSize, cy * tileSize);
+    t.rotate(direction * 22.5);
+    t.scale(tileSize, tileSize);
+    auto* item = m_scene->addPolygon(t.map(arrow), QPen(color, 2), QBrush(Qt::NoBrush));
+    item->setZValue(2);
 }
 
 void BlueprintView::wheelEvent(QWheelEvent *event) {

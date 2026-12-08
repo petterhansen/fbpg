@@ -112,6 +112,12 @@ void MainWindow::setupUi() {
     summaryRow->addWidget(resetBtn);
     plannerLayout->addLayout(summaryRow);
 
+    m_warningsLabel = new QLabel();
+    m_warningsLabel->setWordWrap(true);
+    m_warningsLabel->setStyleSheet("color: #E0A030;");
+    m_warningsLabel->hide();
+    plannerLayout->addWidget(m_warningsLabel);
+
     // Resizable sections; the production steps get most of the height.
     auto section = [](const QString& title, QWidget* body) {
         QWidget* w = new QWidget();
@@ -446,6 +452,7 @@ void MainWindow::generateLayout() {
     if (!m_plan.valid) {
         m_blueprintOutput->setPlainText(QString::fromStdString(m_plan.error));
         m_view->setGridAndEntities(LayoutInfo{});
+        m_warningsLabel->hide();
         return;
     }
 
@@ -460,6 +467,25 @@ void MainWindow::generateLayout() {
     LayoutInfo info = m_processor.generateBlueprint(m_plan.stages, selections, settings);
     m_blueprintOutput->setPlainText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
     m_view->setGridAndEntities(info);
+
+    // Things the layout could not connect (fluids, >3 ingredients, loops).
+    if (info.warnings.empty()) {
+        m_warningsLabel->hide();
+    } else {
+        QStringList lines;
+        const int shown = 6;
+        for (int i = 0; i < static_cast<int>(info.warnings.size()) && i < shown; ++i) {
+            lines << QString::fromStdString(info.warnings[i]);
+        }
+        if (static_cast<int>(info.warnings.size()) > shown) {
+            lines << QString("… and %1 more").arg(info.warnings.size() - shown);
+        }
+        QStringList all;
+        for (const auto& w : info.warnings) all << QString::fromStdString(w);
+        m_warningsLabel->setText("Not connected automatically:\n• " + lines.join("\n• "));
+        m_warningsLabel->setToolTip(all.join("\n"));
+        m_warningsLabel->show();
+    }
 }
 
 void MainWindow::onCopyClicked() {
