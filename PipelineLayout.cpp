@@ -794,8 +794,12 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.count * b.h);
     for (auto& b : blocks) b.top = maxHeight - b.count * b.h; // bottom-aligned
     const int busTop = maxHeight + 1;
-    auto rowY = [&](int r) { return busTop + 2 * r + 1; };
-    auto spareY = [&](int r) { return busTop + 2 * r; };
+    // Bus rows sit on tracks (two tiles each: spare above, belt). Rows whose
+    // spans do not overlap may share a track (assigned below).
+    std::vector<int> track;
+    auto rowY = [&](int r) { return busTop + 2 * track[r] + 1; };
+    auto spareY = [&](int r) { return busTop + 2 * track[r]; };
+    std::vector<std::pair<int, int>> mergeRows; // (merge tile x, mixed row)
 
     // ---- Taps, sources and throughput ------------------------------------------
     std::unordered_map<std::string, int> producerX;              // first sub-column's Out
@@ -846,7 +850,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 fromY.up = true;
                 fromY.targetRow = r;
                 rows[itemRow[m.itemY]].taps.push_back(fromY);
-                info.merges.push_back({{m.start, rowY(r)}, m.itemX, m.itemY});
+                mergeRows.push_back({m.start, r});
             }
             for (const auto& item : b.groups[gi]) {
                 rows[itemRow[item]].needSpeed += b.ingredientRate.at(item);
@@ -943,6 +947,67 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
     }
 
+    // ---- Track assignment ---------------------------------------------------------
+    // Left-edge channel routing: rows in index order take the lowest track where
+    // their span (plus a margin) is free, below every row they must stay under:
+    // a mixed row under its X row and above its Y row, a stage's B row under its
+    // A row (B's splitter sits on A's column), and all pipe rows under all belts.
+    {
+        const int n = static_cast<int>(rows.size());
+        std::vector<int> lo(n, INT_MAX), hi(n, INT_MIN);
+        auto span = [&](int r, int x) { lo[r] = std::min(lo[r], x); hi[r] = std::max(hi[r], x); };
+        for (int r = 0; r < n; ++r) {
+            const Row& row = rows[r];
+            if (row.start == INT_MIN) continue;
+            span(r, row.external ? row.start - 1 : row.start);
+            for (const auto& t : row.taps) { span(r, t.x - 1); span(r, t.x); }
+            for (int jx : row.joins) { span(r, jx - 1); span(r, jx + 1); }
+            for (const auto& j : row.fluidJoins) span(r, j.first);
+            if (row.sink) span(r, row.sinkX);
+            if (row.drain) span(r, rightEdge + 1);
+        }
+        std::vector<std::vector<int>> above(n); // rows that must be on a smaller track
+        for (int r = 0; r < n; ++r) {
+            if (!rows[r].mixed) continue;
+            above[r].push_back(itemRow[rows[r].itemX]);
+            above[itemRow[rows[r].itemY]].push_back(r);
+        }
+        for (const auto& b : blocks) {
+            std::vector<int> fed(b.groupRow.begin(), b.groupRow.end());
+            std::sort(fed.begin(), fed.end());
+            for (size_t i = 1; i < fed.size(); ++i) above[fed[i]].push_back(fed[i - 1]);
+        }
+        track.assign(n, 0);
+        const bool share = settings.layoutMode >= 1;
+        std::vector<std::vector<std::pair<int, int>>> used; // per track: occupied spans
+        int beltTracks = 0;
+        for (int pass = 0; pass < 2; ++pass) { // belts first, then pipes below them
+            for (int r = 0; r < n; ++r) {
+                if (rows[r].fluid != (pass == 1)) continue;
+                int minTrack = pass == 1 ? beltTracks : 0;
+                for (int a : above[r]) minTrack = std::max(minTrack, track[a] + 1);
+                int t = minTrack;
+                if (lo[r] <= hi[r]) {
+                    for (;; ++t) {
+                        if (t >= static_cast<int>(used.size())) used.resize(t + 1);
+                        bool free = share || used[t].empty();
+                        for (const auto& [a, c] : used[t])
+                            if (!(hi[r] + 2 < a || c + 2 < lo[r])) { free = false; break; }
+                        if (free) break;
+                    }
+                    used[t].push_back({lo[r], hi[r]});
+                } else if (!share) {
+                    t = std::max(t, static_cast<int>(used.size()));
+                    used.resize(t + 1);
+                    used[t].push_back({0, 0});
+                }
+                track[r] = t;
+                if (pass == 0) beltTracks = std::max(beltTracks, t + 1);
+            }
+        }
+        for (const auto& [x, r] : mergeRows) info.merges.push_back({{x, rowY(r)}, rows[r].itemX, rows[r].itemY});
+    }
+
     // ---- Vertical belts (for crossings) -----------------------------------------
     struct Span { int x, y0, y1; };
     std::vector<Span> verticals;
@@ -959,7 +1024,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         for (const auto& t : row.taps) {
             if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
             else if (t.up) verticals.push_back({t.x, rowY(t.targetRow) + 1, spareY(r)});
-            else verticals.push_back({t.x, spareY(r + 1), spareY(t.targetRow)});
+            else verticals.push_back({t.x, rowY(r) + 1, spareY(t.targetRow)});
         }
     }
     std::map<int, std::vector<std::pair<int, int>>> vertAt;
@@ -1209,7 +1274,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 column(tier.belt, t.x, rowY(t.targetRow) + 1, spareY(r), Direction::North);
                 if (last) add1(tier.belt, t.x, rowY(r), Direction::North);
             } else {
-                column(tier.belt, t.x, spareY(r + 1), spareY(t.targetRow), Direction::South);
+                column(tier.belt, t.x, rowY(r) + 1, spareY(t.targetRow), Direction::South);
                 if (last) add1(tier.belt, t.x, rowY(r), Direction::South);
             }
         }
