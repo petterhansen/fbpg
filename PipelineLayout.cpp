@@ -190,6 +190,7 @@ struct Row {
     int start = INT_MIN;       // x of the first tile
     bool external = false;
     bool fromProducer = false;
+    bool fromBelow = false;    // dense: external input enters from below the bus at `start`
     bool sink = false;         // collector row of a split product nobody consumes
     int sinkX = INT_MIN;       // sink rows: x of the last tile
     std::vector<int> joins;    // Out columns of further sub-columns side-loading in
@@ -947,6 +948,41 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
     }
 
+    // ---- Dense: raw inputs enter from below, just left of their first use ------
+    // Their rows then start near the first consumer instead of at the left edge,
+    // so they can share tracks. The entry column avoids every column the bus
+    // already uses vertically (and its neighbours, for underground ends).
+    if (settings.layoutMode >= 2) {
+        std::set<int> busyX;
+        auto busy = [&](int x) { for (int d = -2; d <= 2; ++d) busyX.insert(x + d); };
+        for (const auto& row : rows) {
+            if (row.start != INT_MIN && !row.external) busy(row.start);
+            for (const auto& t : row.taps) { busy(t.x - 1); busy(t.x); }
+            for (int jx : row.joins) busy(jx);
+            for (const auto& j : row.fluidJoins) busy(j.first);
+        }
+        for (const auto& b : blocks) {
+            busy(b.outX());
+            for (int c : b.groupColumn) busy(c);
+            for (int t : b.zoneT) if (t >= 0) busy(t);
+            for (const auto& p : b.fluidPorts) busy(p.lineX);
+        }
+        // External fluid rows start at the left edge and need room to dive
+        // under a crossing; entries that would land there keep the edge entry.
+        int minX = INT_MIN;
+        for (const auto& row : rows)
+            if (row.fluid && row.external && row.start != INT_MIN) minX = std::max(minX, row.start + 2);
+        for (auto& row : rows) {
+            if (row.fluid || !row.external || row.taps.empty()) continue;
+            int x = row.taps.front().x - 2;
+            while (busyX.count(x)) --x;
+            if (x <= minX || x <= row.start) continue;
+            row.start = x;
+            row.fromBelow = true;
+            busy(x);
+        }
+    }
+
     // ---- Track assignment ---------------------------------------------------------
     // Left-edge channel routing: rows in index order take the lowest track where
     // their span (plus a margin) is free, below every row they must stay under:
@@ -959,7 +995,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         for (int r = 0; r < n; ++r) {
             const Row& row = rows[r];
             if (row.start == INT_MIN) continue;
-            span(r, row.external ? row.start - 1 : row.start);
+            span(r, row.external && !row.fromBelow ? row.start - 1 : row.start);
             for (const auto& t : row.taps) { span(r, t.x - 1); span(r, t.x); }
             for (int jx : row.joins) { span(r, jx - 1); span(r, jx + 1); }
             for (const auto& j : row.fluidJoins) span(r, j.first);
@@ -1007,6 +1043,9 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
         for (const auto& [x, r] : mergeRows) info.merges.push_back({{x, rowY(r)}, rows[r].itemX, rows[r].itemY});
     }
+    int busBottom = busTop; // first tile below the last track
+    for (size_t r = 0; r < rows.size(); ++r)
+        if (rows[r].start != INT_MIN) busBottom = std::max(busBottom, rowY(static_cast<int>(r)) + 1);
 
     // ---- Vertical belts (for crossings) -----------------------------------------
     struct Span { int x, y0, y1; };
@@ -1020,6 +1059,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             continue;
         }
         if (row.fromProducer) verticals.push_back({row.start, 0, spareY(r)}); // y0 refined later, conservative
+        if (row.fromBelow) verticals.push_back({row.start, rowY(r) + 1, busBottom});
         for (int jx : row.joins) verticals.push_back({jx, 0, spareY(r)});
         for (const auto& t : row.taps) {
             if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
@@ -1254,10 +1294,17 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                     info.warnings.push_back("internal: output join blocked at x=" + std::to_string(jx));
             }
         } else {
-            // External rows start at the left edge; mixed rows start at their merge tile.
+            // External rows start at the left edge (dense: come up from below the
+            // bus); mixed rows start at their merge tile.
             add1(tier.belt, row.start, rowY(r), Direction::East);
             conn.from = {row.start, rowY(r)};
-            if (row.external) addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
+            if (row.fromBelow) {
+                column(tier.belt, row.start, rowY(r) + 1, busBottom, Direction::North);
+                conn.from = {row.start, busBottom};
+                addLabel(row.item, row.rate, row.start, busBottom + 1, "");
+            } else if (row.external) {
+                addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
+            }
         }
 
         // Taps: branch verticals.
