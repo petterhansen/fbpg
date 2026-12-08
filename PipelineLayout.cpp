@@ -37,6 +37,10 @@
 #include <map>
 #include <set>
 #include <functional>
+#include <tuple>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
 
 using json = nlohmann::json;
 
@@ -143,6 +147,15 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                                             const std::unordered_map<std::string, std::string>& machineSelections,
                                             const GlobalSettings& settings) {
     LayoutInfo info;
+    // FBPG_TIMING=1 prints phase times to stderr.
+    const bool timing = std::getenv("FBPG_TIMING") != nullptr;
+    auto t0 = std::chrono::steady_clock::now();
+    auto lap = [&](const char* what) {
+        if (!timing) return;
+        auto now = std::chrono::steady_clock::now();
+        std::cerr << what << " " << std::chrono::duration<double>(now - t0).count() << "s\n";
+        t0 = now;
+    };
 
     // ---- Belt tiers and inserters ----------------------------------------------
     auto exists = [this](const std::string& name) { return m_itemNames.count("item-" + name) > 0; };
@@ -793,8 +806,11 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
 
     // ---- Entities -------------------------------------------------------------
     std::vector<BlueprintEntity> entities;
+    struct Rect { int x, y, w, h; };
+    std::vector<Rect> rects; // tile footprint per entity
     Grid grid;
     auto add = [&](const std::string& name, double cx, double cy, int dir, int tx, int ty, int tw, int th) -> BlueprintEntity& {
+        rects.push_back({tx, ty, tw, th});
         BlueprintEntity e;
         e.entity_number = static_cast<int>(entities.size()) + 1;
         e.name = name;
@@ -1051,6 +1067,198 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         column(pickTier(b.outputRate * 2.0).belt, b.outX(), b.top, busTop - 1, Direction::South);
     }
 
+    lap("layout");
+    // ---- Power ------------------------------------------------------------------
+    // Greedy cover: for the first unpowered entity, put a pole on the free spot
+    // in reach that powers the most unpowered entities. Then join the poles into
+    // one network (bridging gaps with extra poles) and wire a spanning tree.
+    std::vector<std::pair<int, int>> wires;
+    {
+        std::string poleName;
+        int ps = 1;
+        double supply = 0, reach = 0;
+        if (m_fluidPorts.contains("poles")) {
+            const json& P = m_fluidPorts["poles"];
+            for (const std::string& n : {settings.defaultPole, std::string("substation"), std::string("medium-electric-pole"),
+                                         std::string("small-electric-pole")}) {
+                if (!n.empty() && P.contains(n)) {
+                    poleName = n;
+                    ps = P[n].value("size", 1);
+                    supply = P[n].value("supply", 2.5);
+                    reach = P[n].value("wire", 7.5);
+                    break;
+                }
+            }
+        }
+        std::set<std::string> electric;
+        if (m_fluidPorts.contains("electric"))
+            for (const auto& n : m_fluidPorts["electric"]) electric.insert(n.get<std::string>());
+        if (poleName.empty() || electric.empty()) {
+            info.warnings.push_back("Power: no pole data (game-json/fluid-ports.json); place electric poles by hand");
+        } else {
+            std::vector<int> needs;
+            for (size_t i = 0; i < entities.size(); ++i)
+                if (electric.count(entities[i].name)) needs.push_back(static_cast<int>(i));
+            std::sort(needs.begin(), needs.end(), [&](int a, int b) {
+                return rects[a].x != rects[b].x ? rects[a].x < rects[b].x : rects[a].y < rects[b].y;
+            });
+            constexpr int kCell = 16;
+            auto cellOf = [](int v) { return v >= 0 ? v / kCell : -((-v + kCell - 1) / kCell); };
+            std::map<std::pair<int, int>, std::vector<int>> buckets;
+            for (int i : needs) {
+                const Rect& r = rects[i];
+                for (int cx = cellOf(r.x); cx <= cellOf(r.x + r.w - 1); ++cx)
+                    for (int cy = cellOf(r.y); cy <= cellOf(r.y + r.h - 1); ++cy) buckets[{cx, cy}].push_back(i);
+            }
+            // Supply area is a square of +-supply around the pole centre; an entity
+            // is powered when its collision box (tile box minus a margin) overlaps it.
+            auto powers = [&](double cx, double cy, const Rect& r) {
+                return r.x + 0.2 < cx + supply && r.x + r.w - 0.2 > cx - supply &&
+                       r.y + 0.2 < cy + supply && r.y + r.h - 0.2 > cy - supply;
+            };
+            auto freeAt = [&](int px, int py) {
+                for (int dx = 0; dx < ps; ++dx)
+                    for (int dy = 0; dy < ps; ++dy)
+                        if (grid.tiles.count({px + dx, py + dy})) return false;
+                return true;
+            };
+            std::vector<char> powered(entities.size(), 0);
+            std::vector<int> poleIdx; // entity indices of poles
+            auto placePole = [&](int px, int py) {
+                add(poleName, px + ps / 2.0, py + ps / 2.0, Direction::North, px, py, ps, ps);
+                int idx = static_cast<int>(entities.size()) - 1;
+                poleIdx.push_back(idx);
+                double cx = px + ps / 2.0, cy = py + ps / 2.0;
+                for (int bx = cellOf(static_cast<int>(std::floor(cx - supply))); bx <= cellOf(static_cast<int>(std::floor(cx + supply))); ++bx)
+                    for (int by = cellOf(static_cast<int>(std::floor(cy - supply))); by <= cellOf(static_cast<int>(std::floor(cy + supply))); ++by) {
+                        auto it = buckets.find({bx, by});
+                        if (it == buckets.end()) continue;
+                        for (int j : it->second)
+                            if (powers(cx, cy, rects[j])) powered[j] = 1;
+                    }
+            };
+            int unpowered = 0;
+            const int R = static_cast<int>(std::ceil(supply)) + ps;
+            for (int i : needs) {
+                if (powered[i]) continue;
+                const Rect& r = rects[i];
+                int bestScore = 0, bestX = 0, bestY = 0;
+                for (int px = r.x - R; px <= r.x + r.w + R; ++px) {
+                    for (int py = r.y - R; py <= r.y + r.h + R; ++py) {
+                        double cx = px + ps / 2.0, cy = py + ps / 2.0;
+                        if (!powers(cx, cy, r) || !freeAt(px, py)) continue;
+                        int score = 0;
+                        for (int bx = cellOf(static_cast<int>(std::floor(cx - supply))); bx <= cellOf(static_cast<int>(std::floor(cx + supply))); ++bx)
+                            for (int by = cellOf(static_cast<int>(std::floor(cy - supply))); by <= cellOf(static_cast<int>(std::floor(cy + supply))); ++by) {
+                                auto it = buckets.find({bx, by});
+                                if (it == buckets.end()) continue;
+                                for (int j : it->second)
+                                    if (!powered[j] && powers(cx, cy, rects[j])) ++score;
+                            }
+                        if (score > bestScore) { bestScore = score; bestX = px; bestY = py; }
+                    }
+                }
+                if (bestScore == 0) { ++unpowered; powered[i] = 1; continue; }
+                placePole(bestX, bestY);
+            }
+            if (unpowered > 0)
+                info.warnings.push_back("Power: no room for a " + poleName + " near " + std::to_string(unpowered) + " entities");
+
+            // Join the poles into one network.
+            auto centre = [&](int e) { return std::make_pair(entities[e].x, entities[e].y); };
+            auto dist = [&](int a, int b) {
+                auto [ax, ay] = centre(a);
+                auto [bx, by] = centre(b);
+                return std::hypot(ax - bx, ay - by);
+            };
+            std::vector<int> parent;
+            std::function<int(int)> find = [&](int a) { return parent[a] == a ? a : parent[a] = find(parent[a]); };
+            auto unite = [&](int a, int b) { parent[find(a)] = find(b); };
+            auto grow = [&]() { while (parent.size() < poleIdx.size()) parent.push_back(static_cast<int>(parent.size())); };
+            // Pole pairs near each other (same or neighbouring grid cell).
+            auto nearPairs = [&](double cell) {
+                std::map<std::pair<int, int>, std::vector<int>> grid2;
+                for (size_t i = 0; i < poleIdx.size(); ++i) {
+                    auto [x, y] = centre(poleIdx[i]);
+                    grid2[{static_cast<int>(std::floor(x / cell)), static_cast<int>(std::floor(y / cell))}].push_back(static_cast<int>(i));
+                }
+                std::vector<std::tuple<double, int, int>> out;
+                for (const auto& [k, list] : grid2)
+                    for (int dx = -1; dx <= 1; ++dx)
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            auto it = grid2.find({k.first + dx, k.second + dy});
+                            if (it == grid2.end()) continue;
+                            for (int i : list)
+                                for (int j : it->second)
+                                    if (i < j) out.push_back({dist(poleIdx[i], poleIdx[j]), i, j});
+                        }
+                std::sort(out.begin(), out.end());
+                return out;
+            };
+            // Walk from pole a towards pole b, adding poles in reach of the previous one.
+            auto bridge = [&](int a, int b) {
+                int cur = poleIdx[a];
+                const int target = poleIdx[b];
+                while (dist(cur, target) > reach) {
+                    auto [cx, cy] = centre(cur);
+                    auto [tx, ty] = centre(target);
+                    double bestD = 1e18;
+                    int bx = 0, by = 0;
+                    int span = static_cast<int>(reach) + 1;
+                    for (int px = static_cast<int>(std::floor(cx)) - span; px <= static_cast<int>(std::floor(cx)) + span; ++px)
+                        for (int py = static_cast<int>(std::floor(cy)) - span; py <= static_cast<int>(std::floor(cy)) + span; ++py) {
+                            double qx = px + ps / 2.0, qy = py + ps / 2.0;
+                            if (std::hypot(qx - cx, qy - cy) > reach || !freeAt(px, py)) continue;
+                            double d = std::hypot(qx - tx, qy - ty);
+                            if (d < bestD) { bestD = d; bx = px; by = py; }
+                        }
+                    if (bestD >= dist(cur, target) - 0.5) return false;
+                    placePole(bx, by);
+                    grow();
+                    unite(static_cast<int>(poleIdx.size()) - 1, a);
+                    cur = poleIdx.back();
+                }
+                unite(a, b);
+                return true;
+            };
+            grow();
+            bool joined = true;
+            // Kruskal over nearby pairs, bridging the gaps that are too long.
+            for (const auto& [d, i, j] : nearPairs(2.0 * reach)) {
+                if (find(i) == find(j)) continue;
+                if (d <= reach) unite(i, j);
+                else if (!bridge(i, j)) joined = false;
+            }
+            // Groups further apart than two cells: closest pair between groups.
+            for (int guard = 0; guard < 1000 && joined && !poleIdx.empty(); ++guard) {
+                int a = -1, b = -1;
+                double best = 1e18;
+                int root0 = find(0);
+                for (size_t i = 0; i < poleIdx.size(); ++i) {
+                    if (find(static_cast<int>(i)) != root0) continue;
+                    for (size_t j = 0; j < poleIdx.size(); ++j) {
+                        if (find(static_cast<int>(j)) == root0) continue;
+                        double d = dist(poleIdx[i], poleIdx[j]);
+                        if (d < best) { best = d; a = static_cast<int>(i); b = static_cast<int>(j); }
+                    }
+                }
+                if (a < 0) break;
+                if (!bridge(a, b)) joined = false;
+            }
+            if (!joined) info.warnings.push_back("Power: could not connect all poles; join the networks by hand");
+
+            // Wires: minimum spanning tree over pole pairs in reach.
+            parent.clear();
+            grow();
+            for (const auto& [d, i, j] : nearPairs(reach)) {
+                if (d > reach || find(i) == find(j)) continue;
+                unite(i, j);
+                wires.push_back({entities[poleIdx[i]].entity_number, entities[poleIdx[j]].entity_number});
+            }
+        }
+    }
+
+    lap("power");
     info.overlaps = grid.overlaps;
     if (grid.overlaps > 0) {
         info.warnings.push_back("internal: " + std::to_string(grid.overlaps) + " overlapping tiles in the layout");
@@ -1079,8 +1287,14 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
         bp["blueprint"]["entities"].push_back(e);
     }
+    if (!wires.empty()) {
+        // [entity, connector, entity, connector]; connector 5 = pole copper wire
+        bp["blueprint"]["wires"] = json::array();
+        for (const auto& [a, b] : wires) bp["blueprint"]["wires"].push_back({a, 5, b, 5});
+    }
 
     info.entities = std::move(entities);
     info.blueprintString = compressAndEncode(bp);
+    lap("encode");
     return info;
 }

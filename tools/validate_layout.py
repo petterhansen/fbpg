@@ -62,7 +62,11 @@ def strip(i):
             return i[len(p):]
     return i
 
+POLES = fports.get("poles", {})
+ELECTRIC = set(fports.get("electric", []))
+
 def kind(name):
+    if name in POLES: return "pole"
     if name == "display-panel": return "label"
     if "pipe-to-ground" in name: return "ptg"
     if name.endswith("pipe") or name == "pipe": return "pipe"
@@ -86,6 +90,9 @@ def validate(line):
         if k == "splitter":
             occ = [(math.floor(x), math.floor(y) - 1), (math.floor(x), math.floor(y))] if d in (4, 12) else \
                   [(math.floor(x) - 1, math.floor(y)), (math.floor(x), math.floor(y))]
+        elif k == "pole":
+            sz = POLES[e["name"]]["size"]
+            occ = [(math.floor(x - sz / 2) + i, math.floor(y - sz / 2) + j) for i in range(sz) for j in range(sz)]
         elif k == "machine":
             w, h = sizes.get(e["name"], [3, 3])
             if d in (4, 12): w, h = h, w
@@ -249,6 +256,32 @@ def validate(line):
     for node, f, e in ports:
         if f and f[0] == "out" and net_size.get(find(node), 0) == 0:
             problems.append(f"{e['name']} ({e['recipe']}) at {e['_occ'][0]}: output {f[1]} not piped")
+
+    # ---- power: every electric entity inside a pole's supply area, one wired network
+    poles = [e for e in ents if e["_k"] == "pole"]
+    if ELECTRIC and any(e["name"] in ELECTRIC for e in ents) and not any("Power:" in w for w in rec["warnings"]):
+        for e in ents:
+            if e["name"] not in ELECTRIC: continue
+            xs = [t[0] for t in e["_occ"]]; ys = [t[1] for t in e["_occ"]]
+            x0, x1, y0, y1 = min(xs) + 0.2, max(xs) + 0.8, min(ys) + 0.2, max(ys) + 0.8
+            if not any(x0 < p["position"]["x"] + POLES[p["name"]]["supply"] and x1 > p["position"]["x"] - POLES[p["name"]]["supply"] and
+                       y0 < p["position"]["y"] + POLES[p["name"]]["supply"] and y1 > p["position"]["y"] - POLES[p["name"]]["supply"] for p in poles):
+                problems.append(f"{e['name']} at {e['_occ'][0]} has no power")
+        num = {p["entity_number"]: p for p in poles}
+        par = {n: n for n in num}
+        def pf(a):
+            while par[a] != a: par[a] = par[par[a]]; a = par[a]
+            return a
+        for a, ca, b, cb in bp.get("wires", []):
+            if a not in num or b not in num or ca != 5 or cb != 5:
+                problems.append(f"bad wire {a}-{b}"); continue
+            pa, pb = num[a], num[b]
+            d = math.hypot(pa["position"]["x"] - pb["position"]["x"], pa["position"]["y"] - pb["position"]["y"])
+            if d > min(POLES[pa["name"]]["wire"], POLES[pb["name"]]["wire"]) + 1e-9:
+                problems.append(f"wire {a}-{b} too long ({d:.1f})")
+            par[pf(a)] = pf(b)
+        if len({pf(n) for n in num}) > 1:
+            problems.append(f"poles form {len({pf(n) for n in num})} separate networks")
 
     for e in ents:
         if e["_k"] not in ("inserter",): continue

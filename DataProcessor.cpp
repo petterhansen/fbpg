@@ -17,6 +17,14 @@ std::string DataProcessor::stripPrefix(const std::string& id) const {
     return id;
 }
 
+std::vector<std::string> DataProcessor::getAvailablePoles() const {
+    std::vector<std::string> out;
+    if (m_fluidPorts.contains("poles"))
+        for (auto el = m_fluidPorts["poles"].begin(); el != m_fluidPorts["poles"].end(); ++el)
+            if (m_itemNames.count("item-" + el.key())) out.push_back(el.key());
+    return out;
+}
+
 bool DataProcessor::loadData(const std::string& filePath) {
     try {
         std::ifstream file(filePath);
@@ -184,7 +192,7 @@ std::string DataProcessor::compressAndEncode(const nlohmann::json& blueprintJson
     
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
-    if (deflateInit(&zs, Z_BEST_COMPRESSION) != Z_OK) return "";
+    if (deflateInit(&zs, Z_DEFAULT_COMPRESSION) != Z_OK) return "";
     
     zs.next_in = (Bytef*)jsonStr.data();
     zs.avail_in = jsonStr.size();

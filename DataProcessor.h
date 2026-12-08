@@ -179,6 +179,7 @@ struct GlobalSettings {
     std::string defaultBelt;
     std::string defaultInserter;
     std::string defaultAssembler;
+    std::string defaultPole; // electric pole placed for power coverage
 };
 
 class DataProcessor {
@@ -213,6 +214,7 @@ public:
     
     std::vector<std::string> getAvailableBelts() const { return m_availableBelts; }
     std::vector<std::string> getAvailableInserters() const { return m_availableInserters; }
+    std::vector<std::string> getAvailablePoles() const; // from fluid-ports.json
     std::vector<std::string> getAvailableAssemblers() const { return m_availableAssemblers; }
 
     // Get producers for a given recipe

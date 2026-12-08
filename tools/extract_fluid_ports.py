@@ -16,6 +16,8 @@ Output:
             when the recipe pins it (fluidbox_index)
   pipe, pipe_to_ground, pipe_to_ground_max: entities used for routing
   underground_max: underground belt name -> max_distance
+  poles:    name -> {size, supply, wire} for grid-placed electric poles that supply power
+  electric: names of crafting machines and inserters that need electric power
 """
 import json, sys
 
@@ -56,12 +58,26 @@ for pc in ptg.get("fluid_box", {}).get("pipe_connections", []):
     if pc.get("connection_type") == "underground":
         ptg_max = pc.get("max_underground_distance", 10)
 
+poles = {}
+for name, e in d.get("electric-pole", {}).items():
+    flags = e.get("flags", [])
+    if "placeable-off-grid" in flags or "not-blueprintable" in flags or not e.get("supply_area_distance"):
+        continue
+    cb = e.get("collision_box", [[-0.15, -0.15], [0.15, 0.15]])
+    size = max(1, round(cb[1][0] - cb[0][0] + 0.4))
+    poles[name] = {"size": size, "supply": e["supply_area_distance"], "wire": e.get("maximum_wire_distance", 7.5)}
+
+electric = sorted(n for kind in ("assembling-machine", "furnace", "inserter", "mining-drill", "lab", "beacon", "rocket-silo")
+                  for n, e in d.get(kind, {}).items() if (e.get("energy_source") or {}).get("type") == "electric")
+
 out = {
     "machines": machines,
     "recipes": recipes,
     "pipe": "pipe",
     "pipe_to_ground": "pipe-to-ground",
     "pipe_to_ground_max": ptg_max,
+    "poles": poles,
+    "electric": electric,
     "underground_max": {n: e.get("max_distance", 5) for n, e in d.get("underground-belt", {}).items()},
 }
 json.dump(out, open(dst, "w", encoding="utf-8"), separators=(",", ":"))

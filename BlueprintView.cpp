@@ -119,6 +119,14 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
             pipe->setZValue(1);
             m_scene->addItem(pipe);
             if (toGround) addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#BFE3FF"));
+        } else if (ent.name.find("electric-pole") != std::string::npos || ent.name.find("substation") != std::string::npos ||
+                   ent.name.find("pylon") != std::string::npos) {
+            double half = (ent.name.find("medium") != std::string::npos || ent.name.find("small") != std::string::npos) ? 0.35 : 0.85;
+            QGraphicsRectItem* pole = new QGraphicsRectItem((ent.x - half) * tileSize, (ent.y - half) * tileSize, tileSize * 2 * half, tileSize * 2 * half);
+            pole->setBrush(QBrush(QColor("#8A7A5A")));
+            pole->setPen(QPen(QColor("#F2C14E"), 2));
+            pole->setZValue(2);
+            m_scene->addItem(pole);
         } else if (ent.name == "display-panel") {
             QGraphicsRectItem* panel = new QGraphicsRectItem((ent.x - 0.5) * tileSize, (ent.y - 0.5) * tileSize, tileSize, tileSize);
             panel->setBrush(QBrush(QColor("#1F3A5A")));

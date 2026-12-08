@@ -168,6 +168,11 @@ void MainWindow::setupUi() {
     connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsInserterCombo);
 
+    settingsLayout->addWidget(new QLabel("Electric Pole:"));
+    m_settingsPoleCombo = new NoWheelComboBox();
+    connect(m_settingsPoleCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsPoleCombo);
+
     settingsLayout->addWidget(new QLabel("Default Assembler:"));
     m_settingsAssemblerCombo = new NoWheelComboBox();
     connect(m_settingsAssemblerCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
@@ -207,6 +212,7 @@ void MainWindow::populateSettings() {
     };
     fill(m_settingsBeltCombo, m_processor.getAvailableBelts(), "transport-belt");
     fill(m_settingsInserterCombo, m_processor.getAvailableInserters(), "inserter");
+    fill(m_settingsPoleCombo, m_processor.getAvailablePoles(), "substation");
     fill(m_settingsAssemblerCombo, m_processor.getAvailableAssemblers(), "assembling-machine-3");
 }
 
@@ -462,6 +468,7 @@ void MainWindow::generateLayout() {
     GlobalSettings settings;
     settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
     settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
+    settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
 
     LayoutInfo info = m_processor.generateBlueprint(m_plan.stages, selections, settings);
