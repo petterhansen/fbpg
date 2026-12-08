@@ -48,3 +48,22 @@ target_link_libraries(FactorioBlueprintGenerator PRIVATE
     nlohmann_json::nlohmann_json
     zlibstatic
 )
+
+# On Windows, copy the Qt DLLs and plugins next to the exe after each build
+# so it can be started directly.
+if(WIN32)
+    get_target_property(_qmake Qt6::qmake IMPORTED_LOCATION)
+    get_filename_component(_qt_bin "${_qmake}" DIRECTORY)
+    find_program(WINDEPLOYQT windeployqt HINTS "${_qt_bin}")
+    if(WINDEPLOYQT)
+        add_custom_command(TARGET FactorioBlueprintGenerator POST_BUILD
+            COMMAND "${WINDEPLOYQT}"
+                    $<IF:$<CONFIG:Debug>,--debug,--release>
+                    --no-translations --no-compiler-runtime
+                    "$<TARGET_FILE:FactorioBlueprintGenerator>"
+            COMMENT "Deploying Qt DLLs with windeployqt"
+            VERBATIM)
+    else()
+        message(WARNING "windeployqt not found; Qt DLLs will not be copied next to the exe")
+    endif()
+endif()
