@@ -173,6 +173,7 @@ struct GlobalSettings {
     std::string defaultBelt;
     std::string defaultInserter;
     std::string defaultAssembler;
+    int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
 };
 
 class DataProcessor {

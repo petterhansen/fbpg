@@ -24,6 +24,16 @@
 // above the row, down taps via the spare tile below it. Where a vertical belt
 // crosses a row, the row goes underground (always <= 2 tiles).
 //
+// Compactness: one column height cap applies to all stages, chosen to minimise
+// the estimated bounding box (chooseColumnCap; GlobalSettings::maxColumnHeight
+// can lower it). A stage taller than the cap is split into sub-columns placed
+// side by side, each a full column as above with its own input taps. Part 0
+// owns the mixer zone; the other parts tap the same mixed rows. The first
+// part's Out starts the item's row; each further part's Out turns East on the
+// spare tile above the row and side-loads onto it one tile later (same lane).
+// A split product nobody consumes (the target) gets a collector row (row 0)
+// that gathers all parts' outputs and ends two tiles right of the last part.
+//
 // Fluids are not routed: the data has no pipe connection points.
 #include "DataProcessor.h"
 #include <algorithm>
@@ -60,18 +70,64 @@ struct Block {
     std::vector<int> zoneT;                       // mixer tap column per mixed group (-1 for singles)
     bool solidOutput = false;
     int zoneStart = 0, x0 = 0, top = 0;
+    // A tall stage is split into `parts` side-by-side sub-columns (see
+    // splitColumns). Part 0 owns the mixer zone; all parts share its mixed rows.
+    int parts = 1, part = 0, totalCount = 0;
+    int first = -1; // index of part 0 (after expansion)
 
     int mixedCount() const {
         int n = 0;
         for (const auto& g : groups) n += (g.size() == 2);
         return n;
     }
-    int width() const { // incl. mixer zones, excl. gap
+    int zoneWidth() const {
+        if (part > 0) return 0;
         int nz = mixedCount();
-        return 3 * nz + (nz > 0 ? 1 : 0) + w + 6;
+        return 3 * nz + (nz > 0 ? 1 : 0);
     }
+    int width(int nParts) const { // incl. mixer zone and all sub-columns, excl. trailing gap
+        return zoneWidth() + nParts * (w + 6) + (nParts - 1) * (1 + kStageGap);
+    }
+    int width() const { return width(parts); }
     int outX() const { return x0 + 5 + w; }
 };
+
+// ---- Column height -----------------------------------------------------------
+// Machines of a stage stack in a column; a tall stage is split into several
+// sub-columns side by side. One height cap H applies to all stages: pick the
+// H whose estimated bounding box (stage widths x (tallest column + bus)) is
+// smallest. `busHeight` does not depend on H (mixed rows are shared by parts).
+int partsFor(const Block& b, int cap) {
+    if (cap <= 0) return 1;
+    int perColumn = std::max(1, cap / b.h);
+    return std::max(1, (b.count + perColumn - 1) / perColumn);
+}
+int chooseColumnCap(const std::vector<Block>& blocks, int busHeight, int userMax) {
+    int minH = 0, maxH = 0;
+    for (const auto& b : blocks) {
+        minH = std::max(minH, b.h);
+        maxH = std::max(maxH, b.count * b.h);
+    }
+    if (userMax > 0) maxH = std::max(minH, std::min(maxH, userMax));
+    long long bestArea = LLONG_MAX;
+    int best = maxH;
+    for (int cap = minH; cap <= maxH; ++cap) {
+        long long width = 0;
+        int height = 0;
+        for (const auto& b : blocks) {
+            int parts = partsFor(b, cap);
+            int perColumn = (b.count + parts - 1) / parts;
+            width += b.width(parts) + 1 + kStageGap;
+            height = std::max(height, perColumn * b.h);
+        }
+        long long area = width * (height + busHeight);
+        if (area < bestArea) { // ties: keep the lower cap
+            bestArea = area;
+            best = cap;
+        }
+    }
+    return best;
+}
 
 struct Tap {
     int x = 0;
@@ -87,6 +143,9 @@ struct Row {
     int start = INT_MIN;       // x of the first tile
     bool external = false;
     bool fromProducer = false;
+    bool sink = false;         // collector row of a split product nobody consumes
+    int sinkX = INT_MIN;       // sink rows: x of the last tile
+    std::vector<int> joins;    // Out columns of further sub-columns side-loading in
     std::vector<Tap> taps;
     double needSpeed = 0.0;    // belt speed this row needs (both-lane equivalent)
     Tier tier;
@@ -251,6 +310,22 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         return info;
     }
 
+    // ---- Column height: split tall stages into sub-columns --------------------
+    {
+        std::set<std::string> busItems;
+        int busRows = 1; // + one collector row for a split final product
+        for (auto& b : blocks) {
+            b.totalCount = b.count;
+            for (const auto& g : b.groups) {
+                for (const auto& i : g) busItems.insert(i);
+                busRows += (g.size() == 2);
+            }
+        }
+        busRows += static_cast<int>(busItems.size());
+        int cap = chooseColumnCap(blocks, 2 * busRows + 1, settings.maxColumnHeight);
+        for (auto& b : blocks) b.parts = partsFor(b, cap);
+    }
+
     // ---- Stage order: shorten bus rows ------------------------------------------
     // Adjacent swaps that keep every producer left of its consumers, accepted
     // when the estimated total bus length drops.
@@ -296,6 +371,27 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
     }
 
+    // Expand split stages into their sub-columns (contiguous, part 0 first).
+    {
+        std::vector<Block> expanded;
+        for (const auto& b : blocks) {
+            int first = static_cast<int>(expanded.size());
+            for (int p = 0; p < b.parts; ++p) {
+                Block s = b;
+                s.count = b.count / b.parts + (p < b.count % b.parts ? 1 : 0);
+                double f = static_cast<double>(s.count) / b.count;
+                s.craftsPerSecond *= f;
+                s.outputRate *= f;
+                for (auto& [item, rate] : s.ingredientRate) rate *= f;
+                s.parts = 1;
+                s.part = p;
+                s.first = first;
+                expanded.push_back(std::move(s));
+            }
+        }
+        blocks = std::move(expanded);
+    }
+
     // ---- Rows -------------------------------------------------------------------
     // Item order: first use, left to right. Mixed rows go right after the
     // shallower of their two items, so X row < mixed row < Y row.
@@ -311,6 +407,20 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
 
     std::vector<Row> rows;
     std::unordered_map<std::string, int> itemRow;
+    // Collector rows first: a split product nobody here consumes (the target)
+    // gathers its sub-columns' outputs onto one belt.
+    std::unordered_map<std::string, int> producerCount;
+    for (const auto& b : blocks)
+        if (b.solidOutput) ++producerCount[b.stage->itemId];
+    for (const auto& b : blocks) {
+        const std::string& item = b.stage->itemId;
+        if (b.part != 0 || producerCount[item] < 2 || itemPos.count(item) || itemRow.count(item)) continue;
+        Row r;
+        r.item = item;
+        r.sink = true;
+        itemRow[item] = static_cast<int>(rows.size());
+        rows.push_back(r);
+    }
     struct MixRef { int block, group; };
     std::map<std::string, std::vector<MixRef>> mixesAfter; // X item -> mixed groups
     for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
@@ -318,6 +428,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             auto& g = blocks[bi].groups[gi];
             if (g.size() != 2) continue;
             if (itemPos[g[0]] > itemPos[g[1]]) std::swap(g[0], g[1]); // g[0] = X (shallower)
+            if (blocks[bi].part > 0) continue; // parts share part 0's mixed rows
             mixesAfter[g[0]].push_back({bi, gi});
         }
     }
@@ -342,16 +453,15 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
         Block& b = blocks[bi];
         b.zoneStart = cursor;
-        int nz = b.mixedCount();
-        b.x0 = cursor + 3 * nz + (nz > 0 ? 1 : 0);
+        b.x0 = cursor + b.zoneWidth();
 
         b.groupRow.assign(b.groups.size(), -1);
         b.zoneT.assign(b.groups.size(), -1);
         int zone = 0;
         for (size_t gi = 0; gi < b.groups.size(); ++gi) {
             if (b.groups[gi].size() == 2) {
-                b.groupRow[gi] = mixedRowOf[{bi, static_cast<int>(gi)}];
-                b.zoneT[gi] = b.zoneStart + 3 * zone + 1;
+                b.groupRow[gi] = mixedRowOf[{b.part > 0 ? b.first : bi, static_cast<int>(gi)}];
+                if (b.part == 0) b.zoneT[gi] = b.zoneStart + 3 * zone + 1;
                 ++zone;
             } else {
                 b.groupRow[gi] = itemRow[b.groups[gi][0]];
@@ -381,9 +491,13 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     auto spareY = [&](int r) { return busTop + 2 * r; };
 
     // ---- Taps, sources and throughput ------------------------------------------
-    std::unordered_map<std::string, int> producerX;
-    for (const auto& b : blocks)
-        if (b.solidOutput) producerX[b.stage->itemId] = b.outX();
+    std::unordered_map<std::string, int> producerX;              // first sub-column's Out
+    std::unordered_map<std::string, std::vector<int>> producerJoins; // the others
+    for (const auto& b : blocks) {
+        if (!b.solidOutput) continue;
+        if (b.part == 0) producerX[b.stage->itemId] = b.outX();
+        else producerJoins[b.stage->itemId].push_back(b.outX());
+    }
 
     for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
         const Block& b = blocks[bi];
@@ -397,10 +511,10 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
 
             double laneNeed = 0.0;
             for (const auto& item : b.groups[gi]) laneNeed = std::max(laneNeed, b.ingredientRate.at(item));
-            if (b.groups[gi].size() == 2) {
+            if (b.groups[gi].size() == 2) rows[r].needSpeed += 2.0 * laneNeed; // one lane each
+            if (b.groups[gi].size() == 2 && b.part == 0) {
                 Row& m = rows[r];
                 m.start = b.zoneT[gi];
-                m.needSpeed = std::max(m.needSpeed, 2.0 * laneNeed); // one lane each
                 Tap fromX;
                 fromX.x = m.start;
                 fromX.up = false;
@@ -425,9 +539,17 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             continue;
         }
         auto p = producerX.find(row.item);
-        if (p != producerX.end() && !row.taps.empty() && p->second < row.taps.front().x) {
+        if (row.sink) {
             row.start = p->second;
             row.fromProducer = true;
+            row.joins = producerJoins[row.item];
+            row.sinkX = row.joins.back() + 2;
+            for (const auto& b : blocks)
+                if (b.stage->itemId == row.item) row.needSpeed += 2.0 * b.outputRate;
+        } else if (p != producerX.end() && !row.taps.empty() && p->second < row.taps.front().x) {
+            row.start = p->second;
+            row.fromProducer = true;
+            row.joins = producerJoins[row.item];
             row.needSpeed *= 2.0; // output inserters fill only the far lane
         } else {
             if (p != producerX.end()) {
@@ -449,6 +571,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         if (row.fromProducer) verticals.push_back({row.start, 0, spareY(r)}); // y0 refined later, conservative
+        for (int jx : row.joins) verticals.push_back({jx, 0, spareY(r)});
         for (const auto& t : row.taps) {
             if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
             else if (t.up) verticals.push_back({t.x, rowY(t.targetRow) + 1, spareY(r)});
@@ -490,10 +613,12 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     // Machines and inserters. Each side of a machine has h inserter slots; the
     // busiest belt on a side gets extra inserters if one is too slow.
     for (const auto& b : blocks) {
-        StageLayoutInfo sli;
-        sli.machine = b.machine;
-        sli.machinesNeeded = b.count;
-        info.stages.push_back(sli);
+        if (b.part == 0) {
+            StageLayoutInfo sli;
+            sli.machine = b.machine;
+            sli.machinesNeeded = b.totalCount;
+            info.stages.push_back(sli);
+        }
 
         double perMachineCrafts = b.count > 0 ? b.craftsPerSecond / b.count : 0.0;
         struct Feed { int pickX; std::string name; double rate; double perInserter; int dir; std::string label; };
@@ -554,7 +679,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     // Rows, their taps and the vertical belts.
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
-        if (row.taps.empty() || row.start == INT_MIN) continue;
+        if ((row.taps.empty() && !row.sink) || row.start == INT_MIN) continue;
         const Tier& tier = row.tier;
 
         LayoutConnection conn;
@@ -570,6 +695,18 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             column(tier.belt, row.start, top, spareY(r), Direction::South);
             add1(tier.belt, row.start, rowY(r), Direction::East);
             conn.from = {row.start, top};
+            // Further sub-columns: Out turns East on the spare row, then South
+            // one tile later, side-loading onto the same lane as the first.
+            for (int jx : row.joins) {
+                int jtop = 0;
+                for (const auto& b : blocks)
+                    if (b.outX() == jx) jtop = b.top;
+                column(tier.belt, jx, jtop, spareY(r) - 1, Direction::South);
+                add1(tier.belt, jx, spareY(r), Direction::East);
+                add1(tier.belt, jx + 1, spareY(r), Direction::South);
+                if (blocked(jx, r) || blocked(jx + 1, r) || blocked(jx + 2, r))
+                    info.warnings.push_back("internal: output join blocked at x=" + std::to_string(jx));
+            }
         } else {
             // External rows start at the left edge; mixed rows start at their merge tile.
             add1(tier.belt, row.start, rowY(r), Direction::East);
@@ -594,8 +731,9 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 if (last) add1(tier.belt, t.x, rowY(r), Direction::South);
             }
         }
-        // The row: from the source to the last tap.
-        for (int x = row.start + 1; x < row.taps.back().x; ++x) {
+        // The row: from the source to the last tap (collector rows: to sinkX).
+        int endX = row.sink ? row.sinkX + 1 : row.taps.back().x;
+        for (int x = row.start + 1; x < endX; ++x) {
             bool isSplitter = splitterAt.count(x) > 0;
             if (blocked(x, r)) {
                 if (isSplitter) info.warnings.push_back("internal: splitter position blocked at x=" + std::to_string(x));
@@ -619,7 +757,15 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             else if (prevBlocked) add1(tier.underground, x, rowY(r), Direction::East).undergroundType = "output";
             else add1(tier.belt, x, rowY(r), Direction::East);
         }
-        if (!row.mixed) info.connections.push_back(conn);
+        if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
+        if (!row.mixed) {
+            info.connections.push_back(conn);
+            for (int jx : row.joins) {
+                for (const auto& b : blocks)
+                    if (b.outX() == jx) conn.from = {jx, b.top};
+                info.connections.push_back(conn);
+            }
+        }
     }
 
     // Item connections must list where their items finally arrive, including
