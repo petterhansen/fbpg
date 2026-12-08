@@ -13,7 +13,8 @@ MainWindow::MainWindow(QWidget *parent)
     
     // Load actual data
     if (m_processor.loadData("e:/Projects/FBPG/game-json/data.json")) {
-        auto recipes = m_processor.getAvailableRecipes();
+        m_view->loadSpritesheet("e:/Projects/FBPG/game-json/icons.png");
+        auto recipes = m_processor.getAllRecipeIds();
         // Sort recipes alphabetically for convenience
         std::sort(recipes.begin(), recipes.end());
         for (const auto& recipe : recipes) {
@@ -36,31 +37,65 @@ void MainWindow::setupUi() {
     m_view = new BlueprintView(this);
     setCentralWidget(m_view);
 
-    // Left Panel (Inputs)
-    QDockWidget* leftDock = new QDockWidget("Inputs", this);
-    QWidget* leftWidget = new QWidget();
-    QVBoxLayout* leftLayout = new QVBoxLayout(leftWidget);
+    // Left Panel (Tabs)
+    QDockWidget* leftDock = new QDockWidget("Configuration", this);
+    m_tabWidget = new QTabWidget();
     
-    leftLayout->addWidget(new QLabel("Recipe:"));
+    // Planner Tab
+    QWidget* plannerTab = new QWidget();
+    QVBoxLayout* plannerLayout = new QVBoxLayout(plannerTab);
+    
+    plannerLayout->addWidget(new QLabel("Recipe:"));
     m_recipeCombo = new QComboBox();
-    // Allow typing to search
     m_recipeCombo->setEditable(true);
     m_recipeCombo->setInsertPolicy(QComboBox::NoInsert);
-    
-    leftLayout->addWidget(m_recipeCombo);
-    
-    leftLayout->addWidget(new QLabel("Target Rate (items/sec):"));
+    connect(m_recipeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onRecipeChanged);
+    plannerLayout->addWidget(m_recipeCombo);
+
+    plannerLayout->addWidget(new QLabel("Target Rate (items/sec):"));
     m_targetRateSpin = new QDoubleSpinBox();
     m_targetRateSpin->setRange(0.1, 10000.0);
     m_targetRateSpin->setValue(10.0);
-    leftLayout->addWidget(m_targetRateSpin);
+    plannerLayout->addWidget(m_targetRateSpin);
+
+    plannerLayout->addWidget(new QLabel("Stages:"));
+    m_stagesScrollArea = new QScrollArea();
+    m_stagesScrollArea->setWidgetResizable(true);
+    m_stagesWidget = new QWidget();
+    m_stagesLayout = new QVBoxLayout(m_stagesWidget);
+    m_stagesScrollArea->setWidget(m_stagesWidget);
+    plannerLayout->addWidget(m_stagesScrollArea, 1);
     
     QPushButton* generateBtn = new QPushButton("Generate");
     connect(generateBtn, &QPushButton::clicked, this, &MainWindow::onGenerateClicked);
-    leftLayout->addWidget(generateBtn);
-    leftLayout->addStretch();
+    plannerLayout->addWidget(generateBtn);
     
-    leftDock->setWidget(leftWidget);
+    m_tabWidget->addTab(plannerTab, "Planner");
+    
+    // Settings Tab
+    QWidget* settingsTab = new QWidget();
+    QVBoxLayout* settingsLayout = new QVBoxLayout(settingsTab);
+    
+    settingsLayout->addWidget(new QLabel("Default Belt:"));
+    m_settingsBeltCombo = new QComboBox();
+    for (const auto& b : m_processor.getAvailableBelts()) m_settingsBeltCombo->addItem(QString::fromStdString(b));
+    settingsLayout->addWidget(m_settingsBeltCombo);
+    
+    settingsLayout->addWidget(new QLabel("Default Inserter:"));
+    m_settingsInserterCombo = new QComboBox();
+    for (const auto& i : m_processor.getAvailableInserters()) m_settingsInserterCombo->addItem(QString::fromStdString(i));
+    settingsLayout->addWidget(m_settingsInserterCombo);
+    
+    settingsLayout->addWidget(new QLabel("Default Assembler:"));
+    m_settingsAssemblerCombo = new QComboBox();
+    for (const auto& a : m_processor.getAvailableAssemblers()) m_settingsAssemblerCombo->addItem(QString::fromStdString(a));
+    settingsLayout->addWidget(m_settingsAssemblerCombo);
+    
+    settingsLayout->addStretch();
+    m_tabWidget->addTab(settingsTab, "Settings");
+    
+    leftDock->setWidget(m_tabWidget);
+    leftDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
     addDockWidget(Qt::LeftDockWidgetArea, leftDock);
 
     // Bottom Panel (Export)
@@ -77,23 +112,123 @@ void MainWindow::setupUi() {
     bottomLayout->addWidget(copyBtn);
     
     bottomDock->setWidget(bottomWidget);
+    bottomDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
     addDockWidget(Qt::BottomDockWidgetArea, bottomDock);
+}
+
+void MainWindow::onRecipeChanged() {
+    // Top-level recipe changed, clear all overrides
+    m_userRecipeOverrides.clear();
+    m_userMachineOverrides.clear();
+    buildStagesUI();
+}
+
+void MainWindow::buildStagesUI() {
+    // Clear old UI
+    QLayoutItem* item;
+    while ((item = m_stagesLayout->takeAt(0)) != nullptr) {
+        if (item->widget()) {
+            delete item->widget();
+        }
+        delete item;
+    }
+    m_stageRecipeCombos.clear();
+    m_stageMachineCombos.clear();
+    
+    std::string recipe = m_recipeCombo->currentText().toStdString();
+    double rate = m_targetRateSpin->value();
+    
+    m_currentStages = m_processor.getDependencyStages(recipe, rate, m_userRecipeOverrides);
+    
+    for (size_t i = 0; i < m_currentStages.size(); ++i) {
+        const auto& stage = m_currentStages[i];
+        
+        QLabel* itemLbl = new QLabel("Item: " + QString::fromStdString(stage.itemId));
+        m_stagesLayout->addWidget(itemLbl);
+        
+        QComboBox* recipeCombo = new QComboBox();
+        recipeCombo->setProperty("stageIndex", (int)i);
+        for (const auto& r : stage.availableRecipes) {
+            recipeCombo->addItem(QString::fromStdString(r));
+        }
+        recipeCombo->setCurrentText(QString::fromStdString(stage.recipeId));
+        connect(recipeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onStageRecipeChanged);
+        
+        QComboBox* machineCombo = new QComboBox();
+        machineCombo->setProperty("stageIndex", (int)i);
+        for (const auto& m : stage.availableMachines) {
+            machineCombo->addItem(QString::fromStdString(m));
+        }
+        
+        auto machIt = m_userMachineOverrides.find(stage.recipeId);
+        if (machIt != m_userMachineOverrides.end()) {
+            machineCombo->setCurrentText(QString::fromStdString(machIt->second));
+        }
+        connect(machineCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onStageMachineChanged);
+        
+        m_stagesLayout->addWidget(recipeCombo);
+        m_stagesLayout->addWidget(machineCombo);
+        
+        m_stageRecipeCombos.push_back(recipeCombo);
+        m_stageMachineCombos.push_back(machineCombo);
+    }
+    m_stagesLayout->addStretch();
+    
+    // Auto-generate preview after building
+    onGenerateClicked();
+}
+
+void MainWindow::onStageRecipeChanged() {
+    QComboBox* senderCombo = qobject_cast<QComboBox*>(sender());
+    if (!senderCombo) return;
+    
+    int index = senderCombo->property("stageIndex").toInt();
+    if (index >= 0 && index < m_currentStages.size()) {
+        std::string itemId = m_currentStages[index].itemId;
+        std::string newRecipe = senderCombo->currentText().toStdString();
+        m_userRecipeOverrides[itemId] = newRecipe;
+        
+        // Rebuild UI safely after event loop finishes processing this signal
+        QMetaObject::invokeMethod(this, "buildStagesUI", Qt::QueuedConnection);
+    }
+}
+
+void MainWindow::onStageMachineChanged() {
+    QComboBox* senderCombo = qobject_cast<QComboBox*>(sender());
+    if (!senderCombo) return;
+    
+    int index = senderCombo->property("stageIndex").toInt();
+    if (index >= 0 && index < m_currentStages.size()) {
+        std::string recipeId = m_currentStages[index].recipeId;
+        std::string newMachine = senderCombo->currentText().toStdString();
+        m_userMachineOverrides[recipeId] = newMachine;
+        
+        // No need to rebuild UI, just regenerate the blueprint layout
+        onGenerateClicked();
+    }
 }
 
 void MainWindow::onGenerateClicked() {
     std::string recipe = m_recipeCombo->currentText().toStdString();
     double rate = m_targetRateSpin->value();
     
-    int machinesNeeded = 0;
-    double width = 3.0;
-    double height = 3.0;
+    // Recompute stages to get accurate rate calculation based on current spinbox value
+    m_currentStages = m_processor.getDependencyStages(recipe, rate, m_userRecipeOverrides);
     
-    // Generate Blueprint String
-    std::string bpString = m_processor.generateBlueprint(recipe, rate, machinesNeeded, width, height);
-    m_blueprintOutput->setPlainText(QString::fromStdString(bpString));
+    std::unordered_map<std::string, std::string> selections;
+    for (size_t i = 0; i < m_currentStages.size() && i < m_stageMachineCombos.size(); ++i) {
+        selections[m_currentStages[i].recipeId] = m_stageMachineCombos[i]->currentText().toStdString();
+    }
     
-    // Update view with correct dimensions
-    m_view->setGridAndEntities(machinesNeeded, width, height);
+    GlobalSettings settings;
+    settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
+    settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
+    settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
+    
+    LayoutInfo info = m_processor.generateBlueprint(m_currentStages, selections, settings);
+    m_blueprintOutput->setPlainText(QString::fromStdString(info.blueprintString));
+    
+    m_view->setGridAndEntities(info);
 }
 
 void MainWindow::onCopyClicked() {

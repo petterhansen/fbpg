@@ -2,12 +2,15 @@
 
 #include <QGraphicsView>
 #include <QGraphicsScene>
+#include <QPixmap>
+#include "DataProcessor.h"
 
 class BlueprintView : public QGraphicsView {
     Q_OBJECT
 public:
     explicit BlueprintView(QWidget *parent = nullptr);
-    void setGridAndEntities(int machinesNeeded, double machineWidth, double machineHeight);
+    void loadSpritesheet(const QString& path);
+    void setGridAndEntities(const LayoutInfo& layoutInfo);
 
 protected:
     void wheelEvent(QWheelEvent *event) override;
@@ -17,6 +20,7 @@ protected:
 
 private:
     QGraphicsScene* m_scene;
+    QPixmap m_spriteSheet;
     bool m_isPanning;
     QPoint m_lastMousePos;
     

@@ -37,6 +37,8 @@ add_executable(FactorioBlueprintGenerator
     BlueprintView.h
     DataProcessor.cpp
     DataProcessor.h
+    MachineGraphicsItem.cpp
+    MachineGraphicsItem.h
 )
 
 target_link_libraries(FactorioBlueprintGenerator PRIVATE

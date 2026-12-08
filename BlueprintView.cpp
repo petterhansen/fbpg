@@ -1,10 +1,9 @@
 #include "BlueprintView.h"
 #include <QWheelEvent>
 #include <QMouseEvent>
-#include <QGraphicsRectItem>
 #include <QPen>
-#include <QBrush>
 #include <QScrollBar>
+#include "MachineGraphicsItem.h"
 
 BlueprintView::BlueprintView(QWidget *parent) 
     : QGraphicsView(parent), m_scene(new QGraphicsScene(this)), m_isPanning(false) {
@@ -16,6 +15,10 @@ BlueprintView::BlueprintView(QWidget *parent)
     drawGrid();
 }
 
+void BlueprintView::loadSpritesheet(const QString& path) {
+    m_spriteSheet.load(path);
+}
+
 void BlueprintView::drawGrid() {
     m_scene->clear();
     QPen gridPen(QColor(200, 200, 200));
@@ -23,33 +26,107 @@ void BlueprintView::drawGrid() {
     int gridSize = 100 * tileSize;
     
     for (int x = -gridSize; x <= gridSize; x += tileSize) {
-        m_scene->addLine(x, -gridSize, x, gridSize, gridPen);
+        QGraphicsLineItem* line = m_scene->addLine(x, -gridSize, x, gridSize, gridPen);
+        line->setZValue(0);
     }
     for (int y = -gridSize; y <= gridSize; y += tileSize) {
-        m_scene->addLine(-gridSize, y, gridSize, y, gridPen);
+        QGraphicsLineItem* line = m_scene->addLine(-gridSize, y, gridSize, y, gridPen);
+        line->setZValue(0);
     }
 }
 
-void BlueprintView::setGridAndEntities(int machinesNeeded, double machineWidth, double machineHeight) {
+void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo) {
     drawGrid();
     
     int tileSize = 32;
-    double gapX = 1.0;
-    double gapY = 2.0;
 
-    QPen borderPen(Qt::black);
-    QBrush machineBrush(QColor(100, 150, 250, 200));
+    for (const auto& ent : layoutInfo.entities) {
+        if (ent.name == "inserter" || ent.name == "long-handed-inserter") {
+            // Draw a simple 1x1 inserter
+            QGraphicsRectItem* insItem = new QGraphicsRectItem(
+                (ent.x - 0.5) * tileSize,
+                (ent.y - 0.5) * tileSize,
+                tileSize,
+                tileSize
+            );
+            if (ent.name == "long-handed-inserter") {
+                insItem->setBrush(QBrush(QColor("#D63F3A"))); // Red for long handed
+            } else {
+                insItem->setBrush(QBrush(QColor("#FFCC00"))); // Yellow for inserter
+            }
+            QPen borderPen(QColor("#222222"));
+            borderPen.setWidth(1);
+            insItem->setPen(borderPen);
+            insItem->setZValue(2); // Layer 2 (Logistics/Inserters)
+            m_scene->addItem(insItem);
+        } else if (ent.name == "transport-belt") {
+            QGraphicsRectItem* beltItem = new QGraphicsRectItem(
+                (ent.x - 0.5) * tileSize,
+                (ent.y - 0.5) * tileSize,
+                tileSize,
+                tileSize
+            );
+            beltItem->setBrush(QBrush(QColor("#333333"))); // Dark grey for belt
+            beltItem->setZValue(1); // Layer 1 (belts)
+            m_scene->addItem(beltItem);
+            
+            // Draw ingredient icons if present
+            if (!ent.beltIcons.empty()) {
+                if (ent.beltIcons.size() == 1) {
+                    // Draw centered
+                    QPixmap iconPix = m_spriteSheet.copy(ent.beltIcons[0].x * 64, ent.beltIcons[0].y * 64, 64, 64).scaled(tileSize/2, tileSize/2, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    QGraphicsPixmapItem* pixItem = new QGraphicsPixmapItem(iconPix);
+                    pixItem->setPos((ent.x - 0.25) * tileSize, (ent.y - 0.25) * tileSize);
+                    pixItem->setZValue(3); // Above belts
+                    m_scene->addItem(pixItem);
+                } else if (ent.beltIcons.size() >= 2) {
+                    // Draw side by side
+                    QPixmap icon1 = m_spriteSheet.copy(ent.beltIcons[0].x * 64, ent.beltIcons[0].y * 64, 64, 64).scaled(tileSize/2, tileSize/2, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    QGraphicsPixmapItem* pix1 = new QGraphicsPixmapItem(icon1);
+                    pix1->setPos((ent.x - 0.5) * tileSize, (ent.y - 0.25) * tileSize);
+                    pix1->setZValue(3);
+                    m_scene->addItem(pix1);
+                    
+                    QPixmap icon2 = m_spriteSheet.copy(ent.beltIcons[1].x * 64, ent.beltIcons[1].y * 64, 64, 64).scaled(tileSize/2, tileSize/2, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    QGraphicsPixmapItem* pix2 = new QGraphicsPixmapItem(icon2);
+                    pix2->setPos(ent.x * tileSize, (ent.y - 0.25) * tileSize);
+                    pix2->setZValue(3);
+                    m_scene->addItem(pix2);
+                }
+            }
+        } else if (ent.name == "constant-combinator") {
+            QGraphicsRectItem* combItem = new QGraphicsRectItem(
+                (ent.x - 0.5) * tileSize,
+                (ent.y - 0.5) * tileSize,
+                tileSize,
+                tileSize
+            );
+            combItem->setBrush(QBrush(QColor("#5555AA"))); // Blueish for combinator
+            combItem->setZValue(2);
+            m_scene->addItem(combItem);
+        } else {
+            // Find machine info from stages
+            MachineInfo minfo;
+            bool found = false;
+            for (const auto& stage : layoutInfo.stages) {
+                if (stage.machine.blueprintName == ent.name) {
+                    minfo = stage.machine;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) continue;
 
-    for (int i = 0; i < machinesNeeded; ++i) {
-        int row = i / 10;
-        int col = i % 10;
-        
-        double xTiles = (col * (machineWidth + gapX));
-        double yTiles = (row * (machineHeight + gapY));
-        
-        m_scene->addRect(xTiles * tileSize, yTiles * tileSize, 
-                         machineWidth * tileSize, machineHeight * tileSize, 
-                         borderPen, machineBrush);
+            MachineGraphicsItem* item = new MachineGraphicsItem(
+                minfo, 
+                &m_spriteSheet, 
+                (ent.x - minfo.width / 2.0) * tileSize, 
+                (ent.y - minfo.height / 2.0) * tileSize, 
+                minfo.width * tileSize, 
+                minfo.height * tileSize
+            );
+            m_scene->addItem(item);
+        }
     }
 }
 
