@@ -168,6 +168,15 @@ void MainWindow::setupUi() {
     connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsInserterCombo);
 
+    settingsLayout->addWidget(new QLabel("Layout Mode:"));
+    m_settingsModeCombo = new NoWheelComboBox();
+    m_settingsModeCombo->addItem("Spacious - one column per step", 0);
+    m_settingsModeCombo->addItem("Compact - split tall steps", 1);
+    m_settingsModeCombo->addItem("Dense - paired columns, small gaps", 2);
+    m_settingsModeCombo->setCurrentIndex(1);
+    connect(m_settingsModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsModeCombo);
+
     settingsLayout->addWidget(new QLabel("Electric Pole:"));
     m_settingsPoleCombo = new NoWheelComboBox();
     connect(m_settingsPoleCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
@@ -469,6 +478,7 @@ void MainWindow::generateLayout() {
     settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
     settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
     settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
+    settings.layoutMode = m_settingsModeCombo->currentData().toInt();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
 
     LayoutInfo info = m_processor.generateBlueprint(m_plan.stages, selections, settings);

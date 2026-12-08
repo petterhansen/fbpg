@@ -180,6 +180,7 @@ struct GlobalSettings {
     std::string defaultInserter;
     std::string defaultAssembler;
     std::string defaultPole; // electric pole placed for power coverage
+    int layoutMode = 1;      // 0 spacious (one column per stage), 1 compact, 2 dense (mirrored column pairs)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
 };
 

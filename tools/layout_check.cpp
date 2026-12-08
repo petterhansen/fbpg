@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Layout test driver: plans each target item at 1/s, generates its blueprint
 // and prints one JSON line per item for tools/validate_layout.py.
 //   layout_check.exe all | python tools/validate_layout.py game-json/data.json
@@ -15,6 +16,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "all") targets = p.getTargetItems();
     else for (int i = 1; i < argc; ++i) targets.push_back(argv[i]);
     GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};
+    if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
     for (auto& t : targets) {
         auto plan = p.planProduction(t, rate, o);
         json out; out["target"] = t;

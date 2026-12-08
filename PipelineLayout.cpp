@@ -34,6 +34,13 @@
 // A split product nobody consumes (the target) gets a collector row (row 0)
 // that gathers all parts' outputs and ends two tiles right of the last part.
 //
+// Layout modes (GlobalSettings::layoutMode): spacious keeps one column per
+// stage; compact splits tall stages as above; dense also mirrors every other
+// sub-column of a stage without pipes so two columns share their A/B belts:
+//   [Out][C][insR][machine][insL][S1][S2][insL][machine][insR][C][Out]
+// (the mirrored part takes S2 as its "A" with a long inserter and S1 as "B"),
+// and uses a narrower gap between stages.
+//
 // Fluids: machines with fluid ports are rotated so the ports they use face
 // left or right (into the inserter columns). Each port gets a pipe-to-ground
 // pair that runs under the belts to a vertical pipe line beside the stage
@@ -93,6 +100,11 @@ struct Block {
     std::vector<int> zoneT;                       // mixer tap column per mixed group (-1 for singles)
     bool solidOutput = false;
     int zoneStart = 0, x0 = 0, top = 0;
+    // Dense mode: mirrored sub-columns pair with the next part, sharing A/B.
+    bool pairable = false, mirror = false, pairedWithPrev = false;
+    int gap = kStageGap;
+    // Column `local` of the normal order [A B insL machine.. insR C Out] -> x.
+    int X(int local) const { return mirror ? x0 + 5 + w - local : x0 + local; }
     // A tall stage is split into `parts` side-by-side sub-columns (see
     // splitColumns). Part 0 owns the mixer zone; all parts share its mixed rows.
     int parts = 1, part = 0, totalCount = 0;
@@ -116,10 +128,11 @@ struct Block {
         return 3 * nz + (nz > 0 ? 1 : 0);
     }
     int width(int nParts) const { // incl. mixer zone and all sub-columns, excl. trailing gap
-        return zoneWidth() + nParts * (leftPad() + w + 6 + rightPad()) + (nParts - 1) * (1 + kStageGap);
+        int pairs = pairable ? nParts / 2 : 0; // each pair shares two belt columns and drops a gap
+        return zoneWidth() + nParts * (leftPad() + w + 6 + rightPad()) - 2 * pairs + (nParts - 1 - pairs) * (1 + gap);
     }
     int width() const { return width(parts); }
-    int outX() const { return x0 + 5 + w; }
+    int outX() const { return X(5 + w); }
 };
 
 // ---- Column height -----------------------------------------------------------
@@ -147,7 +160,7 @@ int chooseColumnCap(const std::vector<Block>& blocks, int busHeight, int userMax
         for (const auto& b : blocks) {
             int parts = partsFor(b, cap);
             int perColumn = (b.count + parts - 1) / parts;
-            width += b.width(parts) + 1 + kStageGap;
+            width += b.width(parts) + 1 + b.gap;
             height = std::max(height, perColumn * b.h);
         }
         long long area = width * (height + busHeight);
@@ -535,6 +548,10 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 }
             }
         }
+        const bool dense = settings.layoutMode >= 2;
+        // (A third belt C would need its splitter on a mirrored part's Out column.)
+        b.pairable = dense && b.fluidPorts.empty() && !b.groups.empty() && b.groups.size() <= 2;
+        b.gap = dense ? 2 : kStageGap;
         blocks.push_back(std::move(b));
     }
     if (blocks.empty()) {
@@ -554,8 +571,12 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             }
         }
         busRows += static_cast<int>(busItems.size());
-        int cap = chooseColumnCap(blocks, 2 * busRows + 1, settings.maxColumnHeight);
-        for (auto& b : blocks) b.parts = partsFor(b, cap);
+        if (settings.layoutMode <= 0) {
+            for (auto& b : blocks) b.parts = 1; // spacious: one column per stage
+        } else {
+            int cap = chooseColumnCap(blocks, 2 * busRows + 1, settings.maxColumnHeight);
+            for (auto& b : blocks) b.parts = partsFor(b, cap);
+        }
     }
 
     // ---- Stage order: shorten bus rows ------------------------------------------
@@ -579,7 +600,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             for (const auto& p : b.fluidPorts)
                 if (p.input) lastUse[p.fluid] = x;
             producerX[b.stage->itemId] = x + b.width();
-            x += b.width() + 1 + kStageGap;
+            x += b.width() + 1 + b.gap;
         }
         for (const auto& [item, last] : lastUse) {
             auto p = producerX.find(item);
@@ -725,6 +746,16 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         Block& b = blocks[bi];
         b.zoneStart = cursor;
         b.x0 = cursor + b.zoneWidth() + b.leftPad();
+        // Dense: an even part mirrors and pairs with the next part of its stage;
+        // the partner's A/B columns are this part's B/A columns.
+        if (b.pairable && b.part % 2 == 0 && bi + 1 < static_cast<int>(blocks.size()) &&
+            blocks[bi + 1].stage == b.stage && blocks[bi + 1].part == b.part + 1) {
+            b.mirror = true;
+        } else if (bi > 0 && blocks[bi - 1].mirror && blocks[bi - 1].stage == b.stage && blocks[bi - 1].part + 1 == b.part) {
+            b.pairedWithPrev = true;
+            b.x0 = blocks[bi - 1].x0 + 4 + b.w;
+            b.zoneStart = b.x0;
+        }
         int kL = 0, kR = 0;
         for (auto& p : b.fluidPorts)
             p.lineX = p.side < 0 ? b.x0 - 3 - 3 * kL++ : p.side > 0 ? b.outX() + 3 + 3 * kR++ : b.x0 + 3 + p.localRow;
@@ -747,14 +778,15 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
         std::sort(order.begin(), order.end(), [&](int p, int q) { return b.groupRow[p] < b.groupRow[q]; });
         b.groupColumn.assign(b.groups.size(), 0);
+        // A mirrored part swaps A and B so the shallower row stays on the left belt.
         if (order.size() == 1) {
-            b.groupColumn[order[0]] = b.x0 + 1;
+            b.groupColumn[order[0]] = b.X(b.mirror ? 0 : 1);
         } else if (order.size() >= 2) {
-            b.groupColumn[order[0]] = b.x0;
-            b.groupColumn[order[1]] = b.x0 + 1;
-            if (order.size() == 3) b.groupColumn[order[2]] = b.x0 + 4 + b.w;
+            b.groupColumn[order[0]] = b.X(b.mirror ? 1 : 0);
+            b.groupColumn[order[1]] = b.X(b.mirror ? 0 : 1);
+            if (order.size() == 3) b.groupColumn[order[2]] = b.X(4 + b.w);
         }
-        cursor = b.outX() + 1 + b.rightPad() + kStageGap;
+        cursor = b.mirror ? b.x0 + 4 + b.w : std::max(cursor, b.X(5 + b.w) + 1 + b.rightPad() + b.gap);
     }
     const int rightEdge = cursor;
 
@@ -782,6 +814,20 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             tap.x = b.groupColumn[gi];
             tap.up = true;
             tap.columnTop = b.top;
+            bool shared = b.pairedWithPrev && (tap.x == b.X(0) || tap.x == b.X(1));
+            if (shared) {
+                // The mirrored partner (at least as tall) taps this belt.
+                if (rows[r].mixed) {
+                    double laneNeed = 0.0;
+                    for (const auto& item : b.groups[gi]) laneNeed = std::max(laneNeed, b.ingredientRate.at(item));
+                    rows[r].needSpeed += 2.0 * laneNeed;
+                }
+                for (const auto& item : b.groups[gi]) {
+                    rows[itemRow[item]].needSpeed += b.ingredientRate.at(item);
+                    rows[itemRow[item]].rate += b.ingredientRate.at(item);
+                }
+                continue;
+            }
             rows[r].taps.push_back(tap);
 
             double laneNeed = 0.0;
@@ -875,7 +921,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             row.start = p->second;
             row.fromProducer = true;
             row.joins = producerJoins[row.item];
-            row.sinkX = row.joins.back() + 2;
+            row.sinkX = *std::max_element(row.joins.begin(), row.joins.end()) + 2;
             for (const auto& b : blocks)
                 if (b.stage->itemId == row.item) row.needSpeed += 2.0 * b.outputRate;
         } else if (p != producerX.end() && !row.taps.empty() && p->second < row.taps.front().x) {
@@ -993,13 +1039,17 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             for (const auto& item : b.groups[gi]) need += b.ingredientRate.at(item) / b.count;
             std::string label = getItemName(b.groups[gi][0]) + (b.groups[gi].size() == 2 ? " + " + getItemName(b.groups[gi][1]) : "");
             int col = b.groupColumn[gi];
-            if (col == b.x0) left.push_back({col, longInserterName, need, longRate, Direction::West, label});
-            else if (col == b.x0 + 1) left.push_back({col, inserterName, need, normalRate, Direction::West, label});
-            else right.push_back({col, inserterName, need, normalRate, Direction::East, label});
+            // "left"/"right" mean the input side (A, B) and the output side (C, Out);
+            // a mirrored part has them the other way round, so directions flip.
+            const int towardInputs = b.mirror ? Direction::East : Direction::West;
+            const int towardOutputs = b.mirror ? Direction::West : Direction::East;
+            if (col == b.X(0)) left.push_back({col, longInserterName, need, longRate, towardInputs, label});
+            else if (col == b.X(1)) left.push_back({col, inserterName, need, normalRate, towardInputs, label});
+            else right.push_back({col, inserterName, need, normalRate, towardOutputs, label});
         }
         if (b.solidOutput) {
             right.push_back({b.outX(), longInserterName, perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
-                             longRate, Direction::West, getItemName(b.stage->itemId) + " (output)"});
+                             longRate, b.mirror ? Direction::East : Direction::West, getItemName(b.stage->itemId) + " (output)"});
         }
         std::vector<int> freeL, freeR; // inserter rows not taken by pipes
         for (int y = 0; y < b.h; ++y) {
@@ -1043,10 +1093,10 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             // An inserter's direction points at its pickup side.
             size_t slot = 0;
             for (size_t f = 0; f < left.size(); ++f)
-                for (int k = 0; k < nLeft[f] && slot < freeL.size(); ++k) add1(left[f].name, b.x0 + 2, top + freeL[slot++], left[f].dir);
+                for (int k = 0; k < nLeft[f] && slot < freeL.size(); ++k) add1(left[f].name, b.X(2), top + freeL[slot++], left[f].dir);
             slot = 0;
             for (size_t f = 0; f < right.size(); ++f)
-                for (int k = 0; k < nRight[f] && slot < freeR.size(); ++k) add1(right[f].name, b.x0 + 3 + b.w, top + freeR[slot++], right[f].dir);
+                for (int k = 0; k < nRight[f] && slot < freeR.size(); ++k) add1(right[f].name, b.X(3 + b.w), top + freeR[slot++], right[f].dir);
             // Pipes: a pipe-to-ground pair from the port, under the belts, to the line.
             // A pipe-to-ground's direction is the side of its above-ground connection.
             for (const auto& p : b.fluidPorts) {
@@ -1125,14 +1175,17 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             conn.from = {row.start, top};
             // Further sub-columns: Out turns East on the spare row, then South
             // one tile later, side-loading onto the same lane as the first.
+            // Mirrored parts have Out on their left, so they turn West instead.
             for (int jx : row.joins) {
                 int jtop = 0;
+                bool west = false;
                 for (const auto& b : blocks)
-                    if (b.outX() == jx) jtop = b.top;
+                    if (b.outX() == jx) { jtop = b.top; west = b.mirror; }
+                int side = west ? jx - 1 : jx + 1;
                 column(tier.belt, jx, jtop, spareY(r) - 1, Direction::South);
-                add1(tier.belt, jx, spareY(r), Direction::East);
-                add1(tier.belt, jx + 1, spareY(r), Direction::South);
-                if (blocked(jx, r) || blocked(jx + 1, r) || blocked(jx + 2, r))
+                add1(tier.belt, jx, spareY(r), west ? Direction::West : Direction::East);
+                add1(tier.belt, side, spareY(r), Direction::South);
+                if (blocked(jx, r) || blocked(side, r) || (!west && blocked(jx + 2, r)))
                     info.warnings.push_back("internal: output join blocked at x=" + std::to_string(jx));
             }
         } else {
@@ -1163,7 +1216,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         // The row: from the source to the last tap (collector rows: to sinkX).
         std::set<int> keep(splitterAt);
         for (const auto& t : row.taps) keep.insert(t.x);
-        for (int jx : row.joins) { keep.insert(jx); keep.insert(jx + 1); }
+        for (int jx : row.joins) { keep.insert(jx); keep.insert(jx + 1); keep.insert(jx - 1); }
         auto blocked = [&](int x, int rr) { return blockedRun(x, rr, keep); };
         int ugMax = undergroundMax.count(tier.underground) ? undergroundMax[tier.underground] : 5;
         int runStart = INT_MIN;
