@@ -152,6 +152,12 @@ struct LayoutConnection {
     std::vector<std::pair<int, int>> to;
 };
 
+// Two items merged onto one belt, one per lane (side-loaded at `tile`).
+struct LayoutMerge {
+    std::pair<int, int> tile;
+    std::string itemA, itemB;
+};
+
 struct LayoutInfo {
     std::string error; // Non-empty when no layout was generated
     std::string blueprintString;
@@ -159,6 +165,7 @@ struct LayoutInfo {
     std::vector<BlueprintEntity> entities;
     std::vector<std::string> warnings; // things the layout could not connect
     std::vector<LayoutConnection> connections;
+    std::vector<LayoutMerge> merges;
     int overlaps = 0; // tiles claimed twice (should always be 0)
 };
 

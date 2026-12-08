@@ -1,25 +1,30 @@
 // Connected production line layout.
 //
-// Stages are placed left to right in flow order (producers first). Each stage
-// is a vertical column of machines:
+// Stages are placed left to right (producers first), bottom-aligned on the
+// bus. Each stage is a vertical column of machines:
 //
-//   x0    x0+1  x0+2   x0+3 .. x0+2+w   x0+3+w  x0+4+w  x0+5+w
-//   [A]   [B]   [insL] [  machine   ]   [insR]  [C]     [Out]
+//   [mixer zones]  x0    x0+1  x0+2   x0+3 .. x0+2+w   x0+3+w  x0+4+w  x0+5+w
+//                  [A]   [B]   [insL] [  machine   ]   [insR]  [C]     [Out]
 //
-//   A, B, C : input belts, flowing North (fed from the bus below)
-//   Out     : output belt, flowing South (into the bus below)
-//   insL    : per machine, a normal inserter from B and a long-handed one from A
-//   insR    : per machine, a normal inserter from C and a long-handed output
-//             inserter that drops onto Out (reaching over C)
+//   A, B, C : input belts, flowing North (fed from the bus below). Each carries
+//             one item, or two items one per lane ("mixed").
+//   Out     : output belt, flowing South (into the bus).
+//   insL    : normal inserters from B, long-handed from A
+//   insR    : normal inserters from C, long-handed outputs onto Out (over C)
 //
-// Below all stages is the bus: per item a "spare" row and a belt row, flowing
-// East. A producer's Out belt turns into its item's row; every consumer takes
-// a branch: a splitter for all but the last consumer, which gets the belt end.
-// Branches run North up the consumer's input belt. Where a vertical belt of a
-// deeper item crosses a row, the row goes underground (always <= 2 tiles).
+// Below all stages is the bus. Every row has a "spare" tile row above it
+// (spare(k) = row(k) - 1). Rows flow East:
+//   * item rows   - one per solid item; start at the producer's Out belt or,
+//                   for raw/supplied items, at the left edge.
+//   * mixed rows  - start in a mixer zone left of the consuming stage, where
+//                   item X (from a shallower row, coming down) and item Y (from
+//                   a deeper row, coming up) side-load onto opposite lanes.
+// A row hands items to a consumer through a "tap": a splitter for all but the
+// last tap, the belt end for the last one. Up taps branch via the spare tile
+// above the row, down taps via the spare tile below it. Where a vertical belt
+// crosses a row, the row goes underground (always <= 2 tiles).
 //
-// Raw / supplied items get rows that start at the left edge, to be fed by
-// the player. Fluids are not routed (the data has no pipe connection points).
+// Fluids are not routed: the data has no pipe connection points.
 #include "DataProcessor.h"
 #include <algorithm>
 #include <climits>
@@ -32,37 +37,76 @@ using json = nlohmann::json;
 namespace {
 constexpr int kStageGap = 3;  // free tiles between stages (room for underground ends)
 constexpr int kLeftEdge = -3; // x where external input rows start
+constexpr int kMaxGroups = 3; // input belts per stage (A, B, C)
 
 bool isFluid(const std::string& itemId) { return itemId.rfind("fluid-", 0) == 0; }
+
+struct Tier {
+    std::string belt, underground, splitter;
+    double speed = 15.0; // items/s, both lanes
+};
 
 struct Block {
     const ProductionStage* stage = nullptr;
     MachineInfo machine;
     int count = 0;
     int w = 3, h = 3;
-    int x0 = 0;
-    std::vector<std::string> solids;            // solid ingredients actually connected
-    std::map<std::string, int> inputColumn;     // ingredient -> column x
+    double craftsPerSecond = 0.0;            // whole stage
+    double outputRate = 0.0;
+    std::map<std::string, double> ingredientRate;
+    std::vector<std::vector<std::string>> groups; // input belts: 1 or 2 items each
+    std::vector<int> groupRow;                    // feeding bus row per group
+    std::vector<int> groupColumn;                 // x of the input belt per group
+    std::vector<int> zoneT;                       // mixer tap column per mixed group (-1 for singles)
     bool solidOutput = false;
+    int zoneStart = 0, x0 = 0, top = 0;
+
+    int mixedCount() const {
+        int n = 0;
+        for (const auto& g : groups) n += (g.size() == 2);
+        return n;
+    }
+    int width() const { // incl. mixer zones, excl. gap
+        int nz = mixedCount();
+        return 3 * nz + (nz > 0 ? 1 : 0) + w + 6;
+    }
     int outX() const { return x0 + 5 + w; }
+};
+
+struct Tap {
+    int x = 0;
+    bool up = true;       // up: branch North via spare above; down: South via spare below
+    int targetRow = -1;   // mixed row fed by this tap, or -1 for a stage input belt
+    int columnTop = 0;    // for stage inputs: y of the top of the input belt
+};
+
+struct Row {
+    bool mixed = false;
+    std::string item;          // item rows
+    std::string itemX, itemY;  // mixed rows (X from above, Y from below)
+    int start = INT_MIN;       // x of the first tile
+    bool external = false;
+    bool fromProducer = false;
+    std::vector<Tap> taps;
+    double needSpeed = 0.0;    // belt speed this row needs (both-lane equivalent)
+    Tier tier;
 };
 
 struct Grid {
     std::map<std::pair<int, int>, int> tiles;
     int overlaps = 0;
-    std::vector<std::pair<int, int>> overlapTiles;
     void claim(int x, int y, int w, int h, int id) {
         for (int dx = 0; dx < w; ++dx)
-            for (int dy = 0; dy < h; ++dy) {
-                auto key = std::make_pair(x + dx, y + dy);
-                if (!tiles.emplace(key, id).second) {
-                    ++overlaps;
-                    overlapTiles.push_back(key);
-                }
-            }
+            for (int dy = 0; dy < h; ++dy)
+                if (!tiles.emplace(std::make_pair(x + dx, y + dy), id).second) ++overlaps;
     }
-    bool used(int x, int y) const { return tiles.count({x, y}) > 0; }
 };
+
+std::string fmt(double v) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), v < 10 ? "%.2f" : "%.1f", v);
+    return buf;
+}
 } // namespace
 
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages,
@@ -70,23 +114,68 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                                             const GlobalSettings& settings) {
     LayoutInfo info;
 
-    // ---- Names --------------------------------------------------------------
+    // ---- Belt tiers and inserters ----------------------------------------------
     auto exists = [this](const std::string& name) { return m_itemNames.count("item-" + name) > 0; };
-    std::string beltName = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
-    auto derive = [&](const std::string& replacement, const std::string& fallback) {
-        std::string name = beltName;
-        size_t pos = name.find("transport-belt");
-        if (pos == std::string::npos) return fallback;
-        name.replace(pos, std::string("transport-belt").size(), replacement);
-        return exists(name) ? name : fallback;
+    auto tierFor = [&](const std::string& belt, double speed) -> Tier {
+        Tier t;
+        t.belt = belt;
+        t.speed = speed;
+        std::string base = belt;
+        size_t pos = base.find("transport-belt");
+        auto derive = [&](const char* part, const char* fallback) {
+            if (pos == std::string::npos) return std::string(fallback);
+            std::string n = base;
+            n.replace(pos, std::string("transport-belt").size(), part);
+            return exists(n) ? n : std::string(fallback);
+        };
+        t.underground = derive("underground-belt", "underground-belt");
+        t.splitter = derive("splitter", "splitter");
+        return t;
     };
-    if (beltName.find("transport-belt") == std::string::npos) beltName = "transport-belt";
-    const std::string undergroundName = derive("underground-belt", "underground-belt");
-    const std::string splitterName = derive("splitter", "splitter");
+    std::vector<Tier> tiers; // planet-usable belts with matching undergrounds and splitters, slowest first
+    double beltSpeedOfDefault = 15.0;
+    std::string defaultBelt = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
+    if (m_data.contains("items") && m_data["items"].is_array()) {
+        for (const auto& item : m_data["items"]) {
+            if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
+            std::string name = stripPrefix(item.value("id", ""));
+            double speed = item["belt"]["speed"].get<double>();
+            if (name == defaultBelt) beltSpeedOfDefault = speed;
+            if (name.find("space") != std::string::npos || name.find("transport-belt") == std::string::npos) continue;
+            Tier t = tierFor(name, speed);
+            if (t.underground.find(name.substr(0, name.find("transport-belt"))) == std::string::npos && name != "transport-belt") continue;
+            tiers.push_back(t);
+        }
+    }
+    std::sort(tiers.begin(), tiers.end(), [](const Tier& a, const Tier& b) { return a.speed < b.speed; });
+    if (tiers.empty()) tiers.push_back(tierFor("transport-belt", 15.0));
+    auto pickTier = [&](double need) -> Tier {
+        for (const auto& t : tiers) {
+            if (t.speed + 1e-9 >= beltSpeedOfDefault && t.speed + 1e-9 >= need) return t;
+        }
+        return tiers.back();
+    };
+
     const std::string inserterName = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
     const std::string longInserterName = "long-handed-inserter";
+    // Items per second one inserter moves: one item per full swing (no stack
+    // bonus research assumed), swing speed in degrees/s from the data.
+    auto inserterRate = [&](const std::string& name) {
+        double rate = 0.8;
+        if (m_data.contains("items")) {
+            for (const auto& item : m_data["items"]) {
+                if (item.value("id", "") == "item-" + name && item.contains("inserter")) {
+                    rate = item["inserter"].value("speed", 288.0) / 360.0;
+                    break;
+                }
+            }
+        }
+        return rate;
+    };
+    const double normalRate = inserterRate(inserterName);
+    const double longRate = inserterRate(longInserterName);
 
-    // ---- Size check -----------------------------------------------------------
+    // ---- Size check -------------------------------------------------------------
     long long totalMachines = 0;
     for (const auto& stage : stages) {
         auto rit = m_recipes.find(stage.recipeId);
@@ -101,10 +190,12 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         return info;
     }
 
-    // ---- Blocks ---------------------------------------------------------------
+    // ---- Blocks -----------------------------------------------------------------
     std::vector<Block> blocks;
-    std::unordered_map<std::string, int> producerBlock; // item -> block index
-    std::set<std::string> fluidWarned;
+    std::set<std::string> warned;
+    auto warnOnce = [&](const std::string& w) {
+        if (warned.insert(w).second) info.warnings.push_back(w);
+    };
     for (const auto& stage : stages) {
         auto rit = m_recipes.find(stage.recipeId);
         if (rit == m_recipes.end()) continue;
@@ -116,105 +207,263 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         if (b.count <= 0) continue;
         b.w = std::max(2, static_cast<int>(std::ceil(b.machine.width)));
         b.h = std::max(2, static_cast<int>(std::ceil(b.machine.height)));
+        double yield = netYield(recipe, stage.itemId);
+        b.craftsPerSecond = yield > 0 ? stage.targetRate / yield : 0.0;
+        b.outputRate = stage.targetRate;
 
+        std::vector<std::pair<double, std::string>> solids; // (rate, item)
         if (recipe.contains("in") && recipe["in"].is_object()) {
             for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
-                double consumed = el.value().is_number() ? el.value().get<double>() : 0.0;
-                if (recipe.contains("out") && recipe["out"].is_object() && recipe["out"].contains(el.key()) &&
-                    recipe["out"][el.key()].is_number()) {
-                    consumed -= recipe["out"][el.key()].get<double>();
-                }
+                double consumed = -netYield(recipe, el.key());
                 if (consumed <= 0) continue;
                 if (isFluid(el.key())) {
-                    if (fluidWarned.insert(stage.itemId + "|" + el.key()).second) {
-                        info.warnings.push_back(getItemName(stage.itemId) + ": fluid input " + getItemName(el.key()) +
-                                                " is not piped (connect it by hand)");
-                    }
+                    warnOnce(getItemName(stage.itemId) + ": fluid input " + getItemName(el.key()) +
+                             " is not piped (connect it by hand)");
                     continue;
                 }
-                b.solids.push_back(el.key());
+                double rate = b.craftsPerSecond * consumed;
+                b.ingredientRate[el.key()] = rate;
+                solids.push_back({rate, el.key()});
             }
         }
-        if (b.solids.size() > 3) {
-            info.warnings.push_back(getItemName(stage.itemId) + ": needs " + std::to_string(b.solids.size()) +
-                                    " item ingredients, only 3 can be belted for now (" +
-                                    std::to_string(b.solids.size() - 3) + " left unconnected)");
-            b.solids.resize(3);
+        // Busiest ingredients get a belt of their own; the rest share belts
+        // two to a belt (one per lane).
+        std::sort(solids.begin(), solids.end(), [](const auto& a, const auto& c) {
+            return a.first != c.first ? a.first > c.first : a.second < c.second;
+        });
+        if (solids.size() > 2 * kMaxGroups) {
+            warnOnce(getItemName(stage.itemId) + ": needs " + std::to_string(solids.size()) +
+                     " item ingredients, only 6 can be belted (" + std::to_string(solids.size() - 6) + " left unconnected)");
+            solids.resize(2 * kMaxGroups);
         }
+        int n = static_cast<int>(solids.size());
+        int pairs = std::max(0, n - kMaxGroups);
+        int singles = n - 2 * pairs;
+        for (int i = 0; i < singles; ++i) b.groups.push_back({solids[i].second});
+        for (int i = singles; i < n; i += 2) b.groups.push_back({solids[i].second, solids[i + 1].second});
+
         b.solidOutput = !isFluid(stage.itemId);
-        if (!b.solidOutput) {
-            info.warnings.push_back(getItemName(stage.itemId) + ": fluid output is not piped (connect it by hand)");
-        }
-        producerBlock[stage.itemId] = static_cast<int>(blocks.size());
-        blocks.push_back(b);
+        if (!b.solidOutput) warnOnce(getItemName(stage.itemId) + ": fluid output is not piped (connect it by hand)");
+        blocks.push_back(std::move(b));
     }
     if (blocks.empty()) {
         info.error = "Nothing to lay out.";
         return info;
     }
 
-    // ---- Bus rows: one per connected solid item -------------------------------
-    std::unordered_map<std::string, int> rowOf;
-    std::vector<std::string> rowItems;
-    for (const auto& b : blocks) {
-        for (const auto& item : b.solids) {
-            if (!rowOf.count(item)) {
-                rowOf[item] = static_cast<int>(rowItems.size());
-                rowItems.push_back(item);
+    // ---- Stage order: shorten bus rows ------------------------------------------
+    // Adjacent swaps that keep every producer left of its consumers, accepted
+    // when the estimated total bus length drops.
+    auto consumes = [](const Block& consumer, const std::string& item) {
+        for (const auto& g : consumer.groups)
+            for (const auto& i : g)
+                if (i == item) return true;
+        return false;
+    };
+    auto estimate = [&](const std::vector<Block>& order) {
+        std::unordered_map<std::string, int> producerX, lastUse;
+        int x = 0;
+        long long cost = 0;
+        for (const auto& b : order) {
+            for (const auto& g : b.groups)
+                for (const auto& i : g) lastUse[i] = x;
+            producerX[b.stage->itemId] = x + b.width();
+            x += b.width() + 1 + kStageGap;
+        }
+        for (const auto& [item, last] : lastUse) {
+            auto p = producerX.find(item);
+            int start = (p != producerX.end() && p->second < last) ? p->second : kLeftEdge;
+            cost += last - start;
+        }
+        return cost;
+    };
+    {
+        long long best = estimate(blocks);
+        for (int pass = 0; pass < static_cast<int>(blocks.size()); ++pass) {
+            bool improved = false;
+            for (size_t i = 0; i + 1 < blocks.size(); ++i) {
+                if (consumes(blocks[i + 1], blocks[i].stage->itemId)) continue; // keep producer first
+                std::swap(blocks[i], blocks[i + 1]);
+                long long c = estimate(blocks);
+                if (c < best) {
+                    best = c;
+                    improved = true;
+                } else {
+                    std::swap(blocks[i], blocks[i + 1]);
+                }
             }
+            if (!improved) break;
         }
     }
 
-    // ---- Horizontal placement and input columns -------------------------------
-    // Ingredient on B must have a deeper bus row than the one on A, so A's
-    // vertical never blocks the splitter/turn that feeds B.
-    int x = 0;
-    for (auto& b : blocks) {
-        b.x0 = x;
-        std::vector<std::string> sorted = b.solids;
-        std::sort(sorted.begin(), sorted.end(), [&](const std::string& p, const std::string& q) { return rowOf[p] < rowOf[q]; });
-        if (sorted.size() == 1) {
-            b.inputColumn[sorted[0]] = b.x0 + 1; // B: plain inserter
-        } else if (sorted.size() >= 2) {
-            b.inputColumn[sorted[0]] = b.x0;     // A
-            b.inputColumn[sorted[1]] = b.x0 + 1; // B
-            if (sorted.size() == 3) b.inputColumn[sorted[2]] = b.x0 + 4 + b.w; // C
+    // ---- Rows -------------------------------------------------------------------
+    // Item order: first use, left to right. Mixed rows go right after the
+    // shallower of their two items, so X row < mixed row < Y row.
+    std::vector<std::string> itemOrder;
+    std::unordered_map<std::string, int> itemPos;
+    for (const auto& b : blocks)
+        for (const auto& g : b.groups)
+            for (const auto& i : g)
+                if (!itemPos.count(i)) {
+                    itemPos[i] = static_cast<int>(itemOrder.size());
+                    itemOrder.push_back(i);
+                }
+
+    std::vector<Row> rows;
+    std::unordered_map<std::string, int> itemRow;
+    struct MixRef { int block, group; };
+    std::map<std::string, std::vector<MixRef>> mixesAfter; // X item -> mixed groups
+    for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
+        for (int gi = 0; gi < static_cast<int>(blocks[bi].groups.size()); ++gi) {
+            auto& g = blocks[bi].groups[gi];
+            if (g.size() != 2) continue;
+            if (itemPos[g[0]] > itemPos[g[1]]) std::swap(g[0], g[1]); // g[0] = X (shallower)
+            mixesAfter[g[0]].push_back({bi, gi});
         }
-        x = b.outX() + 1 + kStageGap;
+    }
+    std::map<std::pair<int, int>, int> mixedRowOf; // (block, group) -> row
+    for (const auto& item : itemOrder) {
+        Row r;
+        r.item = item;
+        itemRow[item] = static_cast<int>(rows.size());
+        rows.push_back(r);
+        for (const auto& ref : mixesAfter[item]) {
+            Row m;
+            m.mixed = true;
+            m.itemX = blocks[ref.block].groups[ref.group][0];
+            m.itemY = blocks[ref.block].groups[ref.group][1];
+            mixedRowOf[{ref.block, ref.group}] = static_cast<int>(rows.size());
+            rows.push_back(m);
+        }
+    }
+
+    // ---- Horizontal placement ---------------------------------------------------
+    int cursor = 0;
+    for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
+        Block& b = blocks[bi];
+        b.zoneStart = cursor;
+        int nz = b.mixedCount();
+        b.x0 = cursor + 3 * nz + (nz > 0 ? 1 : 0);
+
+        b.groupRow.assign(b.groups.size(), -1);
+        b.zoneT.assign(b.groups.size(), -1);
+        int zone = 0;
+        for (size_t gi = 0; gi < b.groups.size(); ++gi) {
+            if (b.groups[gi].size() == 2) {
+                b.groupRow[gi] = mixedRowOf[{bi, static_cast<int>(gi)}];
+                b.zoneT[gi] = b.zoneStart + 3 * zone + 1;
+                ++zone;
+            } else {
+                b.groupRow[gi] = itemRow[b.groups[gi][0]];
+            }
+        }
+        // A/B/C by feeding row: B's row must be deeper than A's so A's belt never
+        // crosses the splitter or turn that feeds B.
+        std::vector<int> order(b.groups.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+        std::sort(order.begin(), order.end(), [&](int p, int q) { return b.groupRow[p] < b.groupRow[q]; });
+        b.groupColumn.assign(b.groups.size(), 0);
+        if (order.size() == 1) {
+            b.groupColumn[order[0]] = b.x0 + 1;
+        } else if (order.size() >= 2) {
+            b.groupColumn[order[0]] = b.x0;
+            b.groupColumn[order[1]] = b.x0 + 1;
+            if (order.size() == 3) b.groupColumn[order[2]] = b.x0 + 4 + b.w;
+        }
+        cursor = b.outX() + 1 + kStageGap;
     }
 
     int maxHeight = 0;
     for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.count * b.h);
+    for (auto& b : blocks) b.top = maxHeight - b.count * b.h; // bottom-aligned
     const int busTop = maxHeight + 1;
-    auto spareY = [&](int row) { return busTop + 2 * row; };
-    auto rowY = [&](int row) { return busTop + 2 * row + 1; };
+    auto rowY = [&](int r) { return busTop + 2 * r + 1; };
+    auto spareY = [&](int r) { return busTop + 2 * r; };
 
-    // Consumers and producer column per item.
-    std::vector<std::vector<int>> consumers(rowItems.size());
-    std::vector<int> producerX(rowItems.size(), INT_MIN);
-    for (const auto& b : blocks) {
-        for (const auto& [item, col] : b.inputColumn) consumers[rowOf[item]].push_back(col);
-        auto pit = rowOf.find(b.stage->itemId);
-        if (b.solidOutput && pit != rowOf.end()) producerX[pit->second] = b.outX();
-    }
-    for (auto& c : consumers) std::sort(c.begin(), c.end());
-    for (size_t r = 0; r < rowItems.size(); ++r) {
-        if (producerX[r] != INT_MIN && !consumers[r].empty() && producerX[r] > consumers[r].front()) {
-            // Produced to the right of a step that needs it (recipe loop): belts can't flow back West.
-            info.warnings.push_back(getItemName(rowItems[r]) + ": produced after a step that needs it (loop); fed from the left edge instead");
-            producerX[r] = INT_MIN;
+    // ---- Taps, sources and throughput ------------------------------------------
+    std::unordered_map<std::string, int> producerX;
+    for (const auto& b : blocks)
+        if (b.solidOutput) producerX[b.stage->itemId] = b.outX();
+
+    for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
+        const Block& b = blocks[bi];
+        for (size_t gi = 0; gi < b.groups.size(); ++gi) {
+            int r = b.groupRow[gi];
+            Tap tap;
+            tap.x = b.groupColumn[gi];
+            tap.up = true;
+            tap.columnTop = b.top;
+            rows[r].taps.push_back(tap);
+
+            double laneNeed = 0.0;
+            for (const auto& item : b.groups[gi]) laneNeed = std::max(laneNeed, b.ingredientRate.at(item));
+            if (b.groups[gi].size() == 2) {
+                Row& m = rows[r];
+                m.start = b.zoneT[gi];
+                m.needSpeed = std::max(m.needSpeed, 2.0 * laneNeed); // one lane each
+                Tap fromX;
+                fromX.x = m.start;
+                fromX.up = false;
+                fromX.targetRow = r;
+                rows[itemRow[m.itemX]].taps.push_back(fromX);
+                Tap fromY;
+                fromY.x = m.start;
+                fromY.up = true;
+                fromY.targetRow = r;
+                rows[itemRow[m.itemY]].taps.push_back(fromY);
+                info.merges.push_back({{m.start, rowY(r)}, m.itemX, m.itemY});
+            }
+            for (const auto& item : b.groups[gi]) rows[itemRow[item]].needSpeed += b.ingredientRate.at(item);
         }
     }
 
-    // Vertical belts entering the bus: column x -> deepest row it reaches.
-    std::map<int, int> verticalRow;
-    for (size_t r = 0; r < rowItems.size(); ++r) {
-        for (int c : consumers[r]) verticalRow[c] = static_cast<int>(r);
-        if (producerX[r] != INT_MIN) verticalRow[producerX[r]] = static_cast<int>(r);
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        Row& row = rows[r];
+        std::sort(row.taps.begin(), row.taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+        if (row.mixed) {
+            row.tier = pickTier(row.needSpeed);
+            continue;
+        }
+        auto p = producerX.find(row.item);
+        if (p != producerX.end() && !row.taps.empty() && p->second < row.taps.front().x) {
+            row.start = p->second;
+            row.fromProducer = true;
+            row.needSpeed *= 2.0; // output inserters fill only the far lane
+        } else {
+            if (p != producerX.end()) {
+                warnOnce(getItemName(row.item) + ": produced after a step that needs it (loop); fed from the left edge instead");
+            }
+            row.start = kLeftEdge;
+            row.external = true;
+        }
+        row.tier = pickTier(row.needSpeed);
+        if (row.tier.speed + 1e-9 < row.needSpeed) {
+            warnOnce(getItemName(row.item) + ": needs " + fmt(row.needSpeed / (row.fromProducer ? 2.0 : 1.0)) +
+                     "/s, more than the fastest belt carries" + (row.fromProducer ? " on one lane" : ""));
+        }
     }
-    auto blocks_row = [&](int col, int row) {
-        auto it = verticalRow.find(col);
-        return it != verticalRow.end() && it->second > row;
+
+    // ---- Vertical belts (for crossings) -----------------------------------------
+    struct Span { int x, y0, y1; };
+    std::vector<Span> verticals;
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        const Row& row = rows[r];
+        if (row.fromProducer) verticals.push_back({row.start, 0, spareY(r)}); // y0 refined later, conservative
+        for (const auto& t : row.taps) {
+            if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
+            else if (t.up) verticals.push_back({t.x, rowY(t.targetRow) + 1, spareY(r)});
+            else verticals.push_back({t.x, spareY(r + 1), spareY(t.targetRow)});
+        }
+    }
+    std::map<int, std::vector<std::pair<int, int>>> vertAt;
+    for (const auto& v : verticals) vertAt[v.x].push_back({v.y0, v.y1});
+    auto blocked = [&](int x, int r) {
+        auto it = vertAt.find(x);
+        if (it == vertAt.end()) return false;
+        int y = rowY(r);
+        for (const auto& [a, c] : it->second)
+            if (a <= y && y <= c) return true;
+        return false;
     };
 
     // ---- Entities -------------------------------------------------------------
@@ -234,97 +483,164 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
     auto add1 = [&](const std::string& name, int tx, int ty, int dir) -> BlueprintEntity& {
         return add(name, tx + 0.5, ty + 0.5, dir, tx, ty, 1, 1);
     };
+    auto column = [&](const std::string& belt, int x, int y0, int y1, int dir) {
+        for (int y = y0; y <= y1; ++y) add1(belt, x, y, dir);
+    };
 
+    // Machines and inserters. Each side of a machine has h inserter slots; the
+    // busiest belt on a side gets extra inserters if one is too slow.
     for (const auto& b : blocks) {
         StageLayoutInfo sli;
         sli.machine = b.machine;
         sli.machinesNeeded = b.count;
         info.stages.push_back(sli);
 
-        bool useA = false, useB = false, useC = false;
-        for (const auto& [item, col] : b.inputColumn) {
-            useA |= (col == b.x0);
-            useB |= (col == b.x0 + 1);
-            useC |= (col == b.x0 + 4 + b.w);
+        double perMachineCrafts = b.count > 0 ? b.craftsPerSecond / b.count : 0.0;
+        struct Feed { int pickX; std::string name; double rate; double perInserter; int dir; std::string label; };
+        std::vector<Feed> left, right;
+        for (size_t gi = 0; gi < b.groups.size(); ++gi) {
+            double need = 0.0;
+            for (const auto& item : b.groups[gi]) need += b.ingredientRate.at(item) / b.count;
+            std::string label = getItemName(b.groups[gi][0]) + (b.groups[gi].size() == 2 ? " + " + getItemName(b.groups[gi][1]) : "");
+            int col = b.groupColumn[gi];
+            if (col == b.x0) left.push_back({col, longInserterName, need, longRate, Direction::West, label});
+            else if (col == b.x0 + 1) left.push_back({col, inserterName, need, normalRate, Direction::West, label});
+            else right.push_back({col, inserterName, need, normalRate, Direction::East, label});
         }
+        if (b.solidOutput) {
+            right.push_back({b.outX(), longInserterName, perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
+                             longRate, Direction::West, getItemName(b.stage->itemId) + " (output)"});
+        }
+        auto allocate = [&](std::vector<Feed>& feeds) {
+            std::vector<int> n(feeds.size(), 1);
+            int used = static_cast<int>(feeds.size());
+            while (used < b.h) { // give a free slot to the feed that is shortest of capacity
+                int worst = -1;
+                double worstRatio = 1.0;
+                for (size_t i = 0; i < feeds.size(); ++i) {
+                    double ratio = feeds[i].rate / (n[i] * feeds[i].perInserter);
+                    if (ratio > worstRatio) { worstRatio = ratio; worst = static_cast<int>(i); }
+                }
+                if (worst < 0) break;
+                ++n[worst];
+                ++used;
+            }
+            for (size_t i = 0; i < feeds.size(); ++i) {
+                if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001) {
+                    warnOnce(getItemName(b.stage->itemId) + ": inserters for " + feeds[i].label + " move ~" +
+                             fmt(n[i] * feeds[i].perInserter) + "/s per machine, need " + fmt(feeds[i].rate) +
+                             "/s (stack bonus research helps)");
+                }
+            }
+            return n;
+        };
+        std::vector<int> nLeft = allocate(left), nRight = allocate(right);
+
         for (int i = 0; i < b.count; ++i) {
-            int top = i * b.h;
+            int top = b.top + i * b.h;
             BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.h / 2.0, Direction::North,
                                      b.x0 + 3, top, b.w, b.h);
-            m.recipe = b.stage->recipeId; // recipe ids are used as-is (e.g. "fluid-wagon")
-
+            m.recipe = b.stage->recipeId;
             // An inserter's direction points at its pickup side.
-            if (useB) add1(inserterName, b.x0 + 2, top, Direction::West);
-            if (useA) add1(longInserterName, b.x0 + 2, top + 1, Direction::West);
-            if (useC) add1(inserterName, b.x0 + 3 + b.w, top, Direction::East);
-            if (b.solidOutput) add1(longInserterName, b.x0 + 3 + b.w, top + 1, Direction::West);
+            int slot = 0;
+            for (size_t f = 0; f < left.size(); ++f)
+                for (int k = 0; k < nLeft[f]; ++k) add1(left[f].name, b.x0 + 2, top + slot++, left[f].dir);
+            slot = 0;
+            for (size_t f = 0; f < right.size(); ++f)
+                for (int k = 0; k < nRight[f]; ++k) add1(right[f].name, b.x0 + 3 + b.w, top + slot++, right[f].dir);
         }
     }
 
-    for (size_t r = 0; r < rowItems.size(); ++r) {
-        const int row = static_cast<int>(r);
-        const auto& cols = consumers[r];
-        if (cols.empty()) continue;
+    // Rows, their taps and the vertical belts.
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        const Row& row = rows[r];
+        if (row.taps.empty() || row.start == INT_MIN) continue;
+        const Tier& tier = row.tier;
 
-        // Input belts: North from the item's spare row up to the top of the stage.
-        for (size_t i = 0; i < cols.size(); ++i) {
-            for (int y = 0; y <= spareY(row); ++y) add1(beltName, cols[i], y, Direction::North);
-        }
-        // Last consumer takes the end of the row (turns North).
-        add1(beltName, cols.back(), rowY(row), Direction::North);
-
-        // Source of the row.
         LayoutConnection conn;
-        conn.itemId = rowItems[r];
-        int start;
-        if (producerX[r] != INT_MIN) {
-            start = producerX[r];
-            for (int y = 0; y <= spareY(row); ++y) add1(beltName, start, y, Direction::South);
-            add1(beltName, start, rowY(row), Direction::East);
-        } else {
-            start = kLeftEdge;
-            conn.external = true;
-            add1(beltName, start, rowY(row), Direction::East);
-        }
-        conn.from = {start, conn.external ? rowY(row) : 0};
-        for (int c : cols) conn.to.push_back({c, 0});
-        info.connections.push_back(conn);
+        conn.itemId = row.mixed ? row.itemX + "+" + row.itemY : row.item;
+        conn.external = row.external;
 
-        // The row itself, from just after the source to just before the last consumer.
+        // Source.
+        if (row.fromProducer) {
+            const Block* producer = nullptr;
+            for (const auto& b : blocks)
+                if (b.outX() == row.start) producer = &b;
+            int top = producer ? producer->top : 0;
+            column(tier.belt, row.start, top, spareY(r), Direction::South);
+            add1(tier.belt, row.start, rowY(r), Direction::East);
+            conn.from = {row.start, top};
+        } else {
+            // External rows start at the left edge; mixed rows start at their merge tile.
+            add1(tier.belt, row.start, rowY(r), Direction::East);
+            conn.from = {row.start, rowY(r)};
+        }
+
+        // Taps: branch verticals.
         std::set<int> splitterAt;
-        for (size_t i = 0; i + 1 < cols.size(); ++i) splitterAt.insert(cols[i] - 1);
-        for (int tx = start + 1; tx < cols.back(); ++tx) {
-            if (splitterAt.count(tx) && blocks_row(tx, row)) {
-                info.warnings.push_back("internal: splitter position blocked at x=" + std::to_string(tx));
-            }
-            if (blocks_row(tx, row)) continue; // a deeper vertical passes here; we are underground
-            if (splitterAt.count(tx)) {
-                // Splitter covers the spare tile (branch, North) and the row tile (continues East).
-                add(splitterName, tx + 0.5, rowY(row), Direction::East, tx, spareY(row), 1, 2);
-                continue;
-            }
-            bool nextBlocked = blocks_row(tx + 1, row);
-            bool prevBlocked = blocks_row(tx - 1, row);
-            if (nextBlocked && prevBlocked) {
-                info.warnings.push_back("internal: no room for underground belt ends at x=" + std::to_string(tx));
-                continue;
-            }
-            if (nextBlocked) {
-                add1(undergroundName, tx, rowY(row), Direction::East).undergroundType = "input";
-            } else if (prevBlocked) {
-                add1(undergroundName, tx, rowY(row), Direction::East).undergroundType = "output";
+        for (size_t i = 0; i < row.taps.size(); ++i) {
+            const Tap& t = row.taps[i];
+            bool last = (i + 1 == row.taps.size());
+            if (!last) splitterAt.insert(t.x - 1);
+            if (t.targetRow < 0) {
+                column(tier.belt, t.x, t.columnTop, spareY(r), Direction::North);
+                if (last) add1(tier.belt, t.x, rowY(r), Direction::North);
+                if (!row.mixed) conn.to.push_back({t.x, t.columnTop});
+            } else if (t.up) {
+                column(tier.belt, t.x, rowY(t.targetRow) + 1, spareY(r), Direction::North);
+                if (last) add1(tier.belt, t.x, rowY(r), Direction::North);
             } else {
-                add1(beltName, tx, rowY(row), Direction::East);
+                column(tier.belt, t.x, spareY(r + 1), spareY(t.targetRow), Direction::South);
+                if (last) add1(tier.belt, t.x, rowY(r), Direction::South);
+            }
+        }
+        // The row: from the source to the last tap.
+        for (int x = row.start + 1; x < row.taps.back().x; ++x) {
+            bool isSplitter = splitterAt.count(x) > 0;
+            if (blocked(x, r)) {
+                if (isSplitter) info.warnings.push_back("internal: splitter position blocked at x=" + std::to_string(x));
+                continue;
+            }
+            if (isSplitter) {
+                const Tap* t = nullptr;
+                for (const auto& tt : row.taps)
+                    if (tt.x - 1 == x) t = &tt;
+                if (t && t->up) add(tier.splitter, x + 0.5, rowY(r), Direction::East, x, spareY(r), 1, 2);
+                else add(tier.splitter, x + 0.5, rowY(r) + 1, Direction::East, x, rowY(r), 1, 2);
+                continue;
+            }
+            bool nextBlocked = blocked(x + 1, r);
+            bool prevBlocked = blocked(x - 1, r);
+            if (nextBlocked && prevBlocked) {
+                info.warnings.push_back("internal: no room for underground belt ends at x=" + std::to_string(x));
+                continue;
+            }
+            if (nextBlocked) add1(tier.underground, x, rowY(r), Direction::East).undergroundType = "input";
+            else if (prevBlocked) add1(tier.underground, x, rowY(r), Direction::East).undergroundType = "output";
+            else add1(tier.belt, x, rowY(r), Direction::East);
+        }
+        if (!row.mixed) info.connections.push_back(conn);
+    }
+
+    // Item connections must list where their items finally arrive, including
+    // through mixed rows.
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        const Row& row = rows[r];
+        if (!row.mixed) continue;
+        for (const auto& t : row.taps) {
+            if (t.targetRow >= 0) continue;
+            for (auto& c : info.connections) {
+                if (c.itemId == row.itemX || c.itemId == row.itemY) c.to.push_back({t.x, t.columnTop});
             }
         }
     }
 
-    // Target output (and any product nobody downstream uses) just runs down to the bus edge.
+    // Products nobody downstream uses (the target, loop-fed items) run down to the bus edge.
     for (const auto& b : blocks) {
         if (!b.solidOutput) continue;
-        auto rit = rowOf.find(b.stage->itemId);
-        if (rit != rowOf.end() && producerX[rit->second] != INT_MIN) continue; // feeds the bus
-        for (int y = 0; y < busTop; ++y) add1(beltName, b.outX(), y, Direction::South);
+        auto it = itemRow.find(b.stage->itemId);
+        if (it != itemRow.end() && rows[it->second].fromProducer) continue;
+        column(pickTier(b.outputRate * 2.0).belt, b.outX(), b.top, busTop - 1, Direction::South);
     }
 
     info.overlaps = grid.overlaps;

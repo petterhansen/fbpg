@@ -96,22 +96,38 @@ def validate(line):
                     if accepts(n, d): q.append(n)
         return seen
 
-    item_at = {}
-    all_targets = {}
+    item_at = {}   # tile -> set of items
+    all_targets = {}  # tile -> set of items meant to arrive there
     for c in rec["connections"]:
-        for to in c["to"]: all_targets[tuple(to)] = c["item"]
+        for to in c["to"]: all_targets.setdefault(tuple(to), set()).add(c["item"])
     for c in rec["connections"]:
         reach = trace(tuple(c["from"]))
-        for t in reach:
-            if t in item_at and item_at[t] != c["item"]:
-                problems.append(f"belts mix {item_at[t]} and {c['item']} at {t}")
-            item_at[t] = c["item"]
+        for t in reach: item_at.setdefault(t, set()).add(c["item"])
         for to in c["to"]:
             if tuple(to) not in reach:
                 problems.append(f"{c['item']} from {c['from']} never reaches {to}")
-        for t, it in all_targets.items():
-            if it != c["item"] and t in reach:
-                problems.append(f"{c['item']} leaks into {it}'s belt at {t}")
+        for t, its in all_targets.items():
+            if c["item"] not in its and t in reach:
+                problems.append(f"{c['item']} leaks into {sorted(its)}'s belt at {t}")
+    # Lane merges: two items may share belts only downstream of their declared
+    # merge tile, which must be fed from both sides and not from behind.
+    allowed = {}
+    for m in rec.get("merges", []):
+        mt = tuple(m["tile"]); pair = frozenset((m["a"], m["b"]))
+        e = tiles.get(mt)
+        if not e or e["_k"] != "belt" or e["_d"] != 4:
+            problems.append(f"merge tile {mt} is not an east belt"); continue
+        north, south, west = tiles.get((mt[0], mt[1] - 1)), tiles.get((mt[0], mt[1] + 1)), tiles.get((mt[0] - 1, mt[1]))
+        if not north or north["_k"] != "belt" or north["_d"] != 8 or not south or south["_k"] != "belt" or south["_d"] != 0:
+            problems.append(f"merge tile {mt} is not side-fed from north and south")
+        if west and west["_k"] in ("belt", "ug", "splitter") and west["_d"] == 4:
+            problems.append(f"merge tile {mt} is also fed from behind")
+        if item_at.get((mt[0], mt[1] - 1)) != {m["a"]} and item_at.get((mt[0], mt[1] - 1)) != {m["b"]} or            item_at.get((mt[0], mt[1] + 1)) not in ({m["a"]}, {m["b"]}) or item_at.get((mt[0], mt[1] - 1)) == item_at.get((mt[0], mt[1] + 1)):
+            problems.append(f"merge tile {mt}: sides carry {item_at.get((mt[0], mt[1] - 1))} / {item_at.get((mt[0], mt[1] + 1))}")
+        for t in trace(mt): allowed.setdefault(t, set()).add(pair)
+    for t, its in item_at.items():
+        if len(its) > 1 and frozenset(its) not in allowed.get(t, set()):
+            problems.append(f"belts mix {sorted(its)} at {t}")
     # Output columns of the final product (not in any connection): label from inserters below.
 
     for e in ents:
@@ -126,14 +142,14 @@ def validate(line):
         if pe["_k"] == "belt" and de["_k"] == "machine":
             r = recipes.get(de.get("recipe", ""), {})
             ings = set(r.get("in", {}))
-            it = item_at.get(pick)
-            if it is None: problems.append(f"input inserter at {t}: belt at {pick} carries nothing")
-            elif it not in ings: problems.append(f"input inserter at {t}: {it} is not an ingredient of {de.get('recipe')}")
+            its = item_at.get(pick)
+            if not its: problems.append(f"input inserter at {t}: belt at {pick} carries nothing")
+            elif not its <= ings: problems.append(f"input inserter at {t}: {sorted(its - ings)} not an ingredient of {de.get('recipe')}")
         elif pe["_k"] == "machine" and de["_k"] == "belt":
             r = recipes.get(pe.get("recipe", ""), {})
-            it = item_at.get(drop)
-            if it is not None and it not in r.get("out", {}):
-                problems.append(f"output inserter at {t}: drops onto {it} belt, recipe makes {list(r.get('out', {}))}")
+            its = item_at.get(drop)
+            if its and not its <= set(r.get("out", {})):
+                problems.append(f"output inserter at {t}: drops onto {sorted(its)} belt, recipe makes {list(r.get('out', {}))}")
         else:
             problems.append(f"{e['name']} at {t}: picks from {pe['_k']} and drops into {de['_k']}")
     return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"warning: {w}" for w in rec["warnings"]]
