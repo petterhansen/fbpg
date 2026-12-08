@@ -39,8 +39,14 @@ def box_fluids(machine, recipe_id):
         rp = {"in": [strip(k) for k in r.get("in", {}) if k.startswith("fluid-")],
               "out": [strip(k) for k in r.get("out", {}) if k.startswith("fluid-")]}
     boxes = m["boxes"]; res = [None] * len(boxes)
-    for lst, types in ((rp["in"], ("input", "input-output")), (rp["out"], ("output", "input-output"))):
+    for lst, types, pins in ((rp["in"], ("input", "input-output"), rp.get("in_box", {})),
+                             (rp["out"], ("output", "input-output"), rp.get("out_box", {}))):
+        side = "in" if lst is rp["in"] else "out"
+        for f, want in pins.items():
+            idx = [i for i, b in enumerate(boxes) if b["type"] in types]
+            if want - 1 < len(idx): res[idx[want - 1]] = (side, f)
         for f in lst:
+            if f in pins: continue
             done = False
             for pas in (0, 1):
                 for i, b in enumerate(boxes):

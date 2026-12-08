@@ -259,6 +259,22 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         std::vector<char> boxIn(boxes.size(), 0);
         auto assign = [&](const std::string& fluid, bool input) {
             std::string raw = stripPrefix(fluid);
+            // Recipes may pin a fluid to the n-th input (output) box.
+            const char* pinKey = input ? "in_box" : "out_box";
+            if (rp && rp->contains(pinKey) && (*rp)[pinKey].contains(raw)) {
+                int want = (*rp)[pinKey][raw].get<int>(), seen = 0;
+                for (size_t i = 0; i < boxes.size(); ++i) {
+                    std::string type = boxes[i].value("type", "input");
+                    bool fits = input ? (type == "input" || type == "input-output") : (type == "output" || type == "input-output");
+                    if (fits && ++seen == want) {
+                        if (!boxFluid[i].empty()) return false;
+                        boxFluid[i] = fluid;
+                        boxIn[i] = input;
+                        return true;
+                    }
+                }
+                return false;
+            }
             for (int pass = 0; pass < 2; ++pass) {
                 for (size_t i = 0; i < boxes.size(); ++i) {
                     std::string type = boxes[i].value("type", "input");
@@ -274,6 +290,14 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             }
             return false;
         };
+        // Pinned fluids first, so the others cannot take their boxes.
+        auto pinnedFirst = [&](std::vector<std::string>& list, const char* key) {
+            std::stable_partition(list.begin(), list.end(), [&](const std::string& f) {
+                return rp && rp->contains(key) && (*rp)[key].contains(stripPrefix(f));
+            });
+        };
+        pinnedFirst(fin, "in_box");
+        pinnedFirst(fout, "out_box");
         for (const auto& f : fin) if (!assign(f, true)) { plan.why = "no free input pipe for " + getItemName(f) + " on " + machine; return plan; }
         for (const auto& f : fout) if (!assign(f, false)) { plan.why = "no free output pipe for " + getItemName(f) + " on " + machine; return plan; }
 

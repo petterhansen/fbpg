@@ -11,7 +11,9 @@ Output:
   machines: name -> {boxes: [{type, filter?, conns: [[x, y, dir], ...]}], off_when_no_fluid}
             (normal connections only; x/y relative to the entity centre, facing North;
              dir in the 16-way scheme, pointing out of the machine)
-  recipes:  name -> {in: [fluid, ...], out: [fluid, ...]} in recipe order (fluid recipes only)
+  recipes:  name -> {in: [fluid, ...], out: [fluid, ...]} in recipe order (fluid recipes only),
+            plus in_box / out_box: fluid -> 1-based box index among input (output) boxes
+            when the recipe pins it (fluidbox_index)
   pipe, pipe_to_ground, pipe_to_ground_max: entities used for routing
   underground_max: underground belt name -> max_distance
 """
@@ -43,6 +45,10 @@ for name, r in d.get("recipe", {}).items():
     outs = [p["name"] for p in r.get("results", []) or [] if p.get("type") == "fluid"]
     if ins or outs:
         recipes[name] = {"in": ins, "out": outs}
+        for key, lst in (("in_box", r.get("ingredients")), ("out_box", r.get("results"))):
+            pinned = {i["name"]: i["fluidbox_index"] for i in lst or [] if i.get("type") == "fluid" and "fluidbox_index" in i}
+            if pinned:
+                recipes[name][key] = pinned
 
 ptg = d.get("pipe-to-ground", {}).get("pipe-to-ground", {})
 ptg_max = 10
