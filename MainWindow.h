@@ -3,14 +3,22 @@
 #include <QMainWindow>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QSpinBox>
+#include <QCheckBox>
+#include <QLabel>
+#include <QListWidget>
 #include <QPushButton>
 #include <QTextEdit>
-#include "BlueprintView.h"
-#include "DataProcessor.h"
 #include <QScrollArea>
 #include <QVBoxLayout>
 #include <QTabWidget>
-#include <vector>
+#include <QTimer>
+#include <atomic>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include "BlueprintView.h"
+#include "DataProcessor.h"
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -20,38 +28,63 @@ public:
     ~MainWindow();
 
 private slots:
-    void onGenerateClicked();
     void onCopyClicked();
-    void onRecipeChanged();
-    void onStageRecipeChanged();
-    void onStageMachineChanged();
-    void buildStagesUI();
-    void onSettingsChanged();
+    void onTargetChanged();
+    void onResetClicked();
+    void onAlternativeActivated(QListWidgetItem* item);
+    void onInputItemChanged(QListWidgetItem* item);
+    void replan();
 
 private:
     void setupUi();
     void populateSettings();
-    
-    BlueprintView* m_view;
-    QComboBox* m_recipeCombo;
-    QDoubleSpinBox* m_targetRateSpin;
-    
-    QScrollArea* m_stagesScrollArea;
-    QWidget* m_stagesWidget;
-    QVBoxLayout* m_stagesLayout;
-    
-    std::vector<ProductionStage> m_currentStages;
-    std::vector<QComboBox*> m_stageRecipeCombos;
-    std::vector<QComboBox*> m_stageMachineCombos;
-    QTextEdit* m_blueprintOutput;
-    
-    std::unordered_map<std::string, std::string> m_userRecipeOverrides;
-    std::unordered_map<std::string, std::string> m_userMachineOverrides;
-    
-    QTabWidget* m_tabWidget;
-    QComboBox* m_settingsBeltCombo;
-    QComboBox* m_settingsInserterCombo;
-    QComboBox* m_settingsAssemblerCombo;
-    
+    void populateTargets();
+    PlannerOptions currentOptions() const;
+    void requestReplan();
+    // Lock the current tree's choices before a user edit, so only that edit changes.
+    void lockCurrentChoices();
+
+    void rebuildStepsUi();
+    void rebuildInputsUi();
+    void startAlternativesSearch();
+    void showAlternatives(const std::vector<PlanAlternative>& alternatives);
+    void generateLayout();
+
+    QString itemLabel(const std::string& itemId) const;
+    static QString formatRate(double rate);
+
+    BlueprintView* m_view = nullptr;
+    QTabWidget* m_tabWidget = nullptr;
+
+    // Planner tab
+    QComboBox* m_targetCombo = nullptr;
+    QDoubleSpinBox* m_targetRateSpin = nullptr;
+    QSpinBox* m_maxDepthSpin = nullptr;
+    QCheckBox* m_hiddenRecipesCheck = nullptr;
+    QLabel* m_summaryLabel = nullptr;
+    QListWidget* m_alternativesList = nullptr;
+    QWidget* m_stepsWidget = nullptr;
+    QVBoxLayout* m_stepsLayout = nullptr;
+    QListWidget* m_inputsList = nullptr;
+
+    // Settings tab
+    QComboBox* m_settingsBeltCombo = nullptr;
+    QComboBox* m_settingsInserterCombo = nullptr;
+    QComboBox* m_settingsAssemblerCombo = nullptr;
+
+    QTextEdit* m_blueprintOutput = nullptr;
+    QTimer m_replanTimer;
+
+    // Planner state
+    ProductionPlan m_plan;
+    std::unordered_map<std::string, std::string> m_recipeChoices;  // item -> recipe
+    std::unordered_map<std::string, std::string> m_machineChoices; // recipe -> machine
+    std::unordered_set<std::string> m_suppliedItems;
+    bool m_populating = false;
+
+    // Alternatives run on a worker thread; a newer generation cancels older ones.
+    int m_generation = 0;
+    std::shared_ptr<std::atomic<int>> m_latestGeneration = std::make_shared<std::atomic<int>>(0);
+
     DataProcessor m_processor;
 };

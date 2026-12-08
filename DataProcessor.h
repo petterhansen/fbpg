@@ -4,6 +4,7 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <functional>
 #include <nlohmann/json.hpp>
 
 struct IconCoords {
@@ -67,6 +68,68 @@ struct ProductionStage {
     double targetRate = 0.0;
     std::vector<std::string> availableRecipes;
     std::vector<std::string> availableMachines;
+    std::string machineId;      // machine the planner costed this stage with
+    double machinesExact = 0.0; // fractional machine count at targetRate
+};
+
+// ---------------------------------------------------------------------------
+// Production planning
+//
+// The recipe data is an AND/OR graph: an item is made by ONE of its recipes
+// (or supplied from outside), and a recipe needs ALL of its ingredients. A
+// production line is one complete set of choices, i.e. one tree. The planner
+// finds the cheapest tree (fewest machines), and lists alternative trees that
+// differ from the current one by a single recipe choice.
+// ---------------------------------------------------------------------------
+
+// Why an item is an input to the line instead of being produced in it.
+enum class InputReason {
+    Raw,        // mined / pumped resource
+    Supplied,   // the user marked it as supplied from outside
+    DepthLimit, // below the max depth
+    NoRecipe,   // nothing in the data can produce it (with current filters)
+    Cycle       // the chosen recipes loop back to this item
+};
+
+struct PlanInput {
+    std::string itemId;
+    double rate = 0.0;
+    InputReason reason = InputReason::Raw;
+};
+
+struct PlannerOptions {
+    // Machine to prefer when a recipe allows it (blueprint name, e.g. "assembling-machine-3").
+    std::string preferredMachine;
+    int maxDepth = 8;
+    // Also offer by-product-only, recycling, crushing, matter and barrel recipes.
+    bool includeHiddenRecipes = false;
+    // Forced recipe choices (item id -> recipe id), e.g. picked by the user.
+    std::unordered_map<std::string, std::string> recipeChoices;
+    // Machine overrides (recipe id -> machine id).
+    std::unordered_map<std::string, std::string> machineChoices;
+    // Items the user supplies from outside (bus, train stop, ...).
+    std::unordered_set<std::string> suppliedItems;
+};
+
+struct ProductionPlan {
+    bool valid = false;
+    std::string error;
+    std::string targetItem;
+    double targetRate = 0.0;
+    std::vector<ProductionStage> stages; // producers first (ore side -> target)
+    std::vector<PlanInput> inputs;
+    std::unordered_map<std::string, std::string> choices; // item -> recipe actually used
+    double totalMachinesExact = 0.0;
+    int totalMachines = 0; // sum of per-stage ceil()
+};
+
+// A tree that differs from the current plan by one recipe choice.
+struct PlanAlternative {
+    std::string itemId;
+    std::string recipeId;
+    int totalMachines = 0;
+    int stageCount = 0;
+    int inputCount = 0;
 };
 
 struct StageLayoutInfo {
@@ -99,9 +162,23 @@ public:
     // Load data from JSON and build internal maps
     bool loadData(const std::string& filePath);
     
-    // Get dependency tree flattened into a topological sort
-    std::vector<ProductionStage> getDependencyStages(const std::string& finalRecipeId, double finalRate, const std::unordered_map<std::string, std::string>& recipeOverrides) const;
-    
+    // ---- Planning (ProductionPlanner.cpp) ----
+    // Items that at least one usable recipe can produce, sorted by display name.
+    std::vector<std::string> getTargetItems() const;
+    std::string getItemName(const std::string& itemId) const;
+    std::string getRecipeName(const std::string& recipeId) const;
+    // Recipes that make the item (net positive output), visible ones first.
+    std::vector<std::string> getRecipesForItem(const std::string& itemId, bool includeHidden) const;
+    bool isRawItem(const std::string& itemId) const { return m_rawItems.count(itemId) > 0; }
+    // Machine a recipe would use: the preferred one if allowed, else the first producer.
+    std::string defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine) const;
+
+    ProductionPlan planProduction(const std::string& targetItem, double rate, const PlannerOptions& options) const;
+    // Single-choice variations of `current`, cheapest first.
+    // Safe to call from a worker thread; stops early when shouldStop() returns true.
+    std::vector<PlanAlternative> findAlternatives(const ProductionPlan& current, const PlannerOptions& options, int maxResults,
+                                                  const std::function<bool()>& shouldStop = {}) const;
+
     // Calculate required machines and generate layout using column strategy
     LayoutInfo generateBlueprint(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     
@@ -123,8 +200,10 @@ private:
     
     // Quick lookup maps
     std::unordered_map<std::string, nlohmann::json> m_recipes;
-    std::unordered_map<std::string, std::string> m_itemToRecipe; // Default recipe mapping
-    std::unordered_map<std::string, std::vector<std::string>> m_itemToAllRecipes; // All valid recipes
+    std::unordered_map<std::string, std::vector<std::string>> m_itemRecipes;       // visible producing recipes
+    std::unordered_map<std::string, std::vector<std::string>> m_itemHiddenRecipes; // recycling, by-product, ...
+    std::unordered_map<std::string, std::string> m_itemNames;
+    std::unordered_set<std::string> m_rawItems;
     std::unordered_map<std::string, MachineInfo> m_machines;
     std::unordered_map<std::string, IconCoords> m_icons;
     
@@ -135,5 +214,12 @@ private:
     std::string compressAndEncode(const nlohmann::json& blueprintJson) const;
     std::string stripPrefix(const std::string& id) const;
     int computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const;
-    void computeDependenciesRecursively(const std::string& itemId, double requiredRate, std::unordered_map<std::string, double>& itemRates, std::unordered_set<std::string>& currentPath, const std::unordered_map<std::string, std::string>& recipeOverrides) const;
+    void buildRecipeIndex();
+    double netYield(const nlohmann::json& recipe, const std::string& itemId) const;
+    double machineSpeedFor(const std::string& recipeId, const PlannerOptions& options) const;
+    std::string machineFor(const std::string& recipeId, const PlannerOptions& options) const;
+
+    struct CostContext;
+    double bestCost(const std::string& itemId, int depth, CostContext& ctx) const;
+    std::string chooseRecipe(const std::string& itemId, int depth, CostContext& ctx) const;
 };

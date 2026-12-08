@@ -27,7 +27,7 @@ bool DataProcessor::loadData(const std::string& filePath) {
         m_recipes.clear();
         m_machines.clear();
         m_icons.clear();
-        m_itemToRecipe.clear();
+        m_itemNames.clear();
 
         if (m_data.contains("icons") && m_data["icons"].is_array()) {
             for (const auto& icon : m_data["icons"]) {
@@ -40,11 +40,11 @@ bool DataProcessor::loadData(const std::string& filePath) {
             }
         }
 
-        m_itemToAllRecipes.clear();
         if (m_data.contains("items") && m_data["items"].is_array()) {
             for (const auto& item : m_data["items"]) {
                 if (item.contains("id")) {
                     std::string id = item["id"].get<std::string>();
+                    m_itemNames[id] = item.value("name", stripPrefix(id));
                     if (id.find("transport-belt") != std::string::npos) {
                         m_availableBelts.push_back(stripPrefix(id));
                     }
@@ -70,52 +70,7 @@ bool DataProcessor::loadData(const std::string& filePath) {
                 if (recipe.contains("id")) {
                     std::string id = recipe["id"].get<std::string>();
                     m_recipes[id] = recipe;
-                    
-                    if (recipe.contains("out") && recipe["out"].is_object()) {
-                        for (auto el = recipe["out"].begin(); el != recipe["out"].end(); ++el) {
-                            m_itemToAllRecipes[el.key()].push_back(id);
-                        }
-                    } else if (recipe.contains("out") && recipe["out"].is_string()) {
-                        m_itemToAllRecipes[recipe["out"].get<std::string>()].push_back(id);
-                    } else if (!recipe.contains("out")) {
-                        m_itemToAllRecipes[id].push_back(id);
-                    }
                 }
-            }
-            
-            // Simplest Recipe Priority with Blacklisting
-            std::vector<std::string> blacklistedKeywords = {"crush", "recycle", "barrel", "empty", "void", "scrap", "faulty"};
-            
-            for (const auto& pair : m_itemToAllRecipes) {
-                std::string itemId = pair.first;
-                std::string bestRecipe = "";
-                int minIngredients = 999999;
-                
-                for (const auto& rId : pair.second) {
-                    const auto& r = m_recipes[rId];
-                    int ingCount = 0;
-                    if (r.contains("in") && r["in"].is_object()) {
-                        ingCount = r["in"].size();
-                    }
-                    
-                    // Apply penalty if recipe contains blacklisted keywords
-                    for (const auto& kw : blacklistedKeywords) {
-                        if (rId.find(kw) != std::string::npos) {
-                            ingCount += 1000; // Heavy penalty
-                            break;
-                        }
-                    }
-                    if (ingCount < minIngredients) {
-                        minIngredients = ingCount;
-                        bestRecipe = rId;
-                    } else if (ingCount == minIngredients) {
-                        // Tie breaker: prefer recipes whose ID exactly matches the item ID
-                        if (rId == itemId) {
-                            bestRecipe = rId;
-                        }
-                    }
-                }
-                m_itemToRecipe[itemId] = bestRecipe;
             }
         }
 
@@ -143,6 +98,7 @@ bool DataProcessor::loadData(const std::string& filePath) {
             }
         }
         
+        buildRecipeIndex(); // needs recipes and machines
         return true;
     } catch (const std::exception& e) {
         std::cerr << "JSON Parse error: " << e.what() << std::endl;
@@ -184,134 +140,13 @@ bool DataProcessor::getMachineInfo(const std::string& machineId, MachineInfo& ou
     return false;
 }
 
-void DataProcessor::computeDependenciesRecursively(const std::string& itemId, double requiredRate, std::unordered_map<std::string, double>& itemRates, std::unordered_set<std::string>& currentPath, const std::unordered_map<std::string, std::string>& recipeOverrides) const {
-    if (currentPath.find(itemId) != currentPath.end()) {
-        return; // Circular dependency detected, stop recursion
-    }
-    
-    currentPath.insert(itemId);
-    itemRates[itemId] += requiredRate;
-    
-    std::string targetRecipeId;
-    auto ovIt = recipeOverrides.find(itemId);
-    if (ovIt != recipeOverrides.end()) {
-        targetRecipeId = ovIt->second;
-    } else {
-        auto rit = m_itemToRecipe.find(itemId);
-        if (rit == m_itemToRecipe.end()) {
-            currentPath.erase(itemId);
-            return; 
-        }
-        targetRecipeId = rit->second;
-    }
-
-    auto it = m_recipes.find(targetRecipeId);
-    if (it == m_recipes.end()) {
-        currentPath.erase(itemId);
-        return;
-    }
-    const auto& recipe = it->second;
-
-    // Raw Resource check (Fix 1)
-    if (!recipe.contains("in") || (recipe["in"].is_object() && recipe["in"].empty())) {
-        // Do not recurse for raw resources.
-        currentPath.erase(itemId);
-        return;
-    }
-    double recipeYield = 1.0;
-    if (recipe.contains("out") && recipe["out"].is_object() && recipe["out"].contains(itemId)) {
-        recipeYield = recipe["out"][itemId].get<double>();
-    } else if (recipe.contains("out") && recipe["out"].is_number()) {
-        recipeYield = recipe["out"].get<double>();
-    }
-    
-    double cyclesPerSec = requiredRate / recipeYield;
-    if (recipe.contains("in") && recipe["in"].is_object()) {
-        for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
-            double ingRate = cyclesPerSec * el.value().get<double>();
-            computeDependenciesRecursively(el.key(), ingRate, itemRates, currentPath, recipeOverrides);
-        }
-    }
-    currentPath.erase(itemId);
-}
-
-std::vector<ProductionStage> DataProcessor::getDependencyStages(const std::string& finalRecipeId, double finalRate, const std::unordered_map<std::string, std::string>& recipeOverrides) const {
-    std::vector<ProductionStage> stages;
-    auto it = m_recipes.find(finalRecipeId);
-    if (it == m_recipes.end()) return stages;
-    
-    const auto& recipe = it->second;
-    std::string primaryOutput = finalRecipeId;
-    if (recipe.contains("out") && recipe["out"].is_object()) {
-        primaryOutput = recipe["out"].begin().key();
-    } else if (recipe.contains("out") && recipe["out"].is_string()) {
-        primaryOutput = recipe["out"].get<std::string>();
-    }
-    
-    std::unordered_map<std::string, double> itemRates;
-    std::unordered_set<std::string> currentPath;
-    computeDependenciesRecursively(primaryOutput, finalRate, itemRates, currentPath, recipeOverrides);
-    
-    for (const auto& pair : itemRates) {
-        std::string itemId = pair.first;
-        double rate = pair.second;
-        
-        std::string recId;
-        auto ovIt = recipeOverrides.find(itemId);
-        if (ovIt != recipeOverrides.end()) {
-            recId = ovIt->second;
-        } else {
-            auto rit = m_itemToRecipe.find(itemId);
-            if (rit != m_itemToRecipe.end()) {
-                recId = rit->second;
-            }
-        }
-        
-        if (!recId.empty()) {
-            auto recIt = m_recipes.find(recId);
-            if (recIt != m_recipes.end()) {
-                const auto& r = recIt->second;
-                // Exclude raw resources from being added as a stage
-                if (!r.contains("in") || (r["in"].is_object() && r["in"].empty())) {
-                    continue;
-                }
-            }
-            
-            ProductionStage stage;
-            stage.itemId = itemId;
-            stage.recipeId = recId;
-            stage.targetRate = rate;
-            
-            auto allRecIt = m_itemToAllRecipes.find(itemId);
-            if (allRecIt != m_itemToAllRecipes.end()) {
-                stage.availableRecipes = allRecIt->second;
-            }
-            
-            stage.availableMachines = getProducersForRecipe(recId);
-            
-            if (!stage.availableMachines.empty()) {
-                stages.push_back(stage);
-            }
-        }
-    }
-    
-    // Reverse sort stages so raw resources appear first.
-    // In actual implementation, a true topological sort is better, but this approximates depth based on string length or arbitrary map order.
-    // To ensure exact topological sorting, we rely on the left-to-right processing. We just need to ensure raw is first.
-    // Since itemRates was populated depth-first, we can just sort by number of available machines (heuristically furnaces have fewer than assemblers)
-    // Or we can just sort by recipe string. For now, we sort arbitrarily but consistently.
-    std::sort(stages.begin(), stages.end(), [](const ProductionStage& a, const ProductionStage& b) {
-        return a.recipeId > b.recipeId;
-    });
-    
-    return stages;
-}
-
 int DataProcessor::computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const {
     std::string selectedMachine = settings.defaultAssembler.empty() ? "assembling-machine-3" : settings.defaultAssembler;
     auto selIt = machineSelections.find(stage.recipeId);
     if (selIt != machineSelections.end() && !selIt->second.empty()) {
         selectedMachine = selIt->second;
+    } else if (!stage.machineId.empty()) {
+        selectedMachine = stage.machineId; // what the planner costed
     } else if (!stage.availableMachines.empty()) {
         selectedMachine = stage.availableMachines[0];
     }
@@ -321,17 +156,8 @@ int DataProcessor::computeStageMachines(const ProductionStage& stage, const nloh
         outMachine.blueprintName = stripPrefix(selectedMachine);
     }
 
-    // Use the yield of the item this stage makes, not just the first output.
-    double recipeYield = 1.0;
-    if (recipe.contains("out") && recipe["out"].is_object()) {
-        if (recipe["out"].contains(stage.itemId)) {
-            recipeYield = recipe["out"][stage.itemId].get<double>();
-        } else if (!recipe["out"].empty()) {
-            recipeYield = recipe["out"].begin().value().get<double>();
-        }
-    } else if (recipe.contains("out") && recipe["out"].is_number()) {
-        recipeYield = recipe["out"].get<double>();
-    }
+    // Net yield of the item this stage makes (output minus any consumed back).
+    double recipeYield = netYield(recipe, stage.itemId);
     double recipeTime = recipe.value("time", 0.5);
     if (recipeYield <= 0 || recipeTime <= 0 || outMachine.speed <= 0) return 0;
 
