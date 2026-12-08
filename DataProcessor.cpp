@@ -251,7 +251,9 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                 inIns.name = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
                 inIns.x = inInsX;
                 inIns.y = rowY;
-                inIns.direction = Direction::East; // pulling from left to right
+                // An inserter's direction points at its PICKUP side (confirmed in game):
+                // West = take from the belt on the left, drop into the machine on the right.
+                inIns.direction = Direction::West;
                 
                 // If it needs to reach further than 1 tile, set pickup_position
                 // Distance to the belt is `(inInsX) - (beltsStartX + b + 0.5)`.
@@ -271,7 +273,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             outIns.name = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
             outIns.x = outInsX;
             outIns.y = rowY;
-            outIns.direction = Direction::East; // pulling from left to right
+            outIns.direction = Direction::West; // take from the machine, drop on the output belt to the right
             entities.push_back(outIns);
             
             maxY = std::max(maxY, rowY + (machine.height / 2.0));
