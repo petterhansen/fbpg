@@ -180,6 +180,7 @@ struct GlobalSettings {
     std::string defaultInserter;
     std::string defaultAssembler;
     std::string defaultPole; // electric pole placed for power coverage
+    int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
 };
 
 class DataProcessor {
