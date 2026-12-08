@@ -4,6 +4,7 @@
 #include <QLabel>
 #include <QApplication>
 #include <QClipboard>
+#include "NoWheelComboBox.h"
 #include <cmath>
 #include <iostream>
 
@@ -68,7 +69,7 @@ void MainWindow::setupUi() {
     QVBoxLayout* plannerLayout = new QVBoxLayout(plannerTab);
     
     plannerLayout->addWidget(new QLabel("Recipe:"));
-    m_recipeCombo = new QComboBox();
+    m_recipeCombo = new NoWheelComboBox();
     m_recipeCombo->setEditable(true);
     m_recipeCombo->setInsertPolicy(QComboBox::NoInsert);
     connect(m_recipeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onRecipeChanged);
@@ -100,17 +101,17 @@ void MainWindow::setupUi() {
     
     settingsLayout->addWidget(new QLabel("Default Belt:"));
     // Filled by populateSettings() once data.json has loaded.
-    m_settingsBeltCombo = new QComboBox();
+    m_settingsBeltCombo = new NoWheelComboBox();
     connect(m_settingsBeltCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSettingsChanged);
     settingsLayout->addWidget(m_settingsBeltCombo);
 
     settingsLayout->addWidget(new QLabel("Default Inserter:"));
-    m_settingsInserterCombo = new QComboBox();
+    m_settingsInserterCombo = new NoWheelComboBox();
     connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSettingsChanged);
     settingsLayout->addWidget(m_settingsInserterCombo);
 
     settingsLayout->addWidget(new QLabel("Default Assembler:"));
-    m_settingsAssemblerCombo = new QComboBox();
+    m_settingsAssemblerCombo = new NoWheelComboBox();
     connect(m_settingsAssemblerCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onSettingsChanged);
     settingsLayout->addWidget(m_settingsAssemblerCombo);
     
@@ -169,7 +170,7 @@ void MainWindow::buildStagesUI() {
         QLabel* itemLbl = new QLabel("Item: " + QString::fromStdString(stage.itemId));
         m_stagesLayout->addWidget(itemLbl);
         
-        QComboBox* recipeCombo = new QComboBox();
+        QComboBox* recipeCombo = new NoWheelComboBox();
         recipeCombo->setProperty("stageIndex", (int)i);
         for (const auto& r : stage.availableRecipes) {
             recipeCombo->addItem(QString::fromStdString(r));
@@ -177,7 +178,7 @@ void MainWindow::buildStagesUI() {
         recipeCombo->setCurrentText(QString::fromStdString(stage.recipeId));
         connect(recipeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onStageRecipeChanged);
         
-        QComboBox* machineCombo = new QComboBox();
+        QComboBox* machineCombo = new NoWheelComboBox();
         machineCombo->setProperty("stageIndex", (int)i);
         for (const auto& m : stage.availableMachines) {
             machineCombo->addItem(QString::fromStdString(m));
@@ -260,8 +261,13 @@ void MainWindow::onGenerateClicked() {
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
     
     LayoutInfo info = m_processor.generateBlueprint(m_currentStages, selections, settings);
-    m_blueprintOutput->setPlainText(QString::fromStdString(info.blueprintString));
-    
+    if (!info.error.empty()) {
+        // Too large to lay out: show why, and clear the preview.
+        m_blueprintOutput->setPlainText(QString::fromStdString(info.error));
+    } else {
+        m_blueprintOutput->setPlainText(QString::fromStdString(info.blueprintString));
+    }
+
     m_view->setGridAndEntities(info);
 }
 

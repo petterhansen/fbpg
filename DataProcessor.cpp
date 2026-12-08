@@ -6,6 +6,7 @@
 #include <fstream>
 #include <algorithm>
 #include <cstring>
+#include <climits>
 
 using json = nlohmann::json;
 
@@ -306,11 +307,63 @@ std::vector<ProductionStage> DataProcessor::getDependencyStages(const std::strin
     return stages;
 }
 
+int DataProcessor::computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const {
+    std::string selectedMachine = settings.defaultAssembler.empty() ? "assembling-machine-3" : settings.defaultAssembler;
+    auto selIt = machineSelections.find(stage.recipeId);
+    if (selIt != machineSelections.end() && !selIt->second.empty()) {
+        selectedMachine = selIt->second;
+    } else if (!stage.availableMachines.empty()) {
+        selectedMachine = stage.availableMachines[0];
+    }
+
+    outMachine = MachineInfo();
+    if (!getMachineInfo(selectedMachine, outMachine)) {
+        outMachine.blueprintName = stripPrefix(selectedMachine);
+    }
+
+    // Use the yield of the item this stage makes, not just the first output.
+    double recipeYield = 1.0;
+    if (recipe.contains("out") && recipe["out"].is_object()) {
+        if (recipe["out"].contains(stage.itemId)) {
+            recipeYield = recipe["out"][stage.itemId].get<double>();
+        } else if (!recipe["out"].empty()) {
+            recipeYield = recipe["out"].begin().value().get<double>();
+        }
+    } else if (recipe.contains("out") && recipe["out"].is_number()) {
+        recipeYield = recipe["out"].get<double>();
+    }
+    double recipeTime = recipe.value("time", 0.5);
+    if (recipeYield <= 0 || recipeTime <= 0 || outMachine.speed <= 0) return 0;
+
+    double raw = stage.targetRate / ((recipeYield / recipeTime) * outMachine.speed);
+    if (!std::isfinite(raw) || raw > 1e9) return INT32_MAX;
+    return static_cast<int>(std::ceil(raw));
+}
+
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) {
     LayoutInfo info;
     std::vector<BlueprintEntity> entities;
     int entityCounter = 1;
     
+    // Size check before building anything: large chains (e.g. atomic-bomb at
+    // 10/s) need tens of thousands of machines and millions of entities,
+    // which freezes the UI. Report the size instead of laying it out.
+    {
+        long long totalMachines = 0;
+        for (const auto& stage : stages) {
+            auto rit = m_recipes.find(stage.recipeId);
+            if (rit == m_recipes.end()) continue;
+            MachineInfo m;
+            totalMachines += std::max(0, computeStageMachines(stage, rit->second, machineSelections, settings, m));
+        }
+        if (totalMachines > kMaxLayoutMachines) {
+            info.error = "This chain needs " + std::to_string(totalMachines) +
+                         " machines, more than the layout limit of " + std::to_string(kMaxLayoutMachines) +
+                         ". Lower the target rate or pick faster machines.";
+            return info;
+        }
+    }
+
     double gapX = 5.0;
     double currentX = 0.0;
     
@@ -319,29 +372,8 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         if (rit == m_recipes.end()) continue;
         const auto& recipe = rit->second;
         
-        std::string selectedMachine = settings.defaultAssembler.empty() ? "assembling-machine-3" : settings.defaultAssembler;
-        auto selIt = machineSelections.find(stage.recipeId);
-        if (selIt != machineSelections.end() && !selIt->second.empty()) {
-            selectedMachine = selIt->second;
-        } else if (!stage.availableMachines.empty()) {
-            selectedMachine = stage.availableMachines[0];
-        }
-        
         MachineInfo machine;
-        if (!getMachineInfo(selectedMachine, machine)) {
-            machine.blueprintName = stripPrefix(selectedMachine);
-        }
-        
-        double recipeYield = 1.0;
-        if (recipe.contains("out") && recipe["out"].is_object()) {
-            recipeYield = recipe["out"].begin().value().get<double>();
-        } else if (recipe.contains("out") && recipe["out"].is_number()) {
-            recipeYield = recipe["out"].get<double>();
-        }
-        double recipeTime = recipe.value("time", 0.5);
-        
-        double machinesNeededRaw = stage.targetRate / ((recipeYield / recipeTime) * machine.speed);
-        int machinesNeeded = static_cast<int>(std::ceil(machinesNeededRaw));
+        int machinesNeeded = computeStageMachines(stage, recipe, machineSelections, settings, machine);
         if (machinesNeeded <= 0) continue;
         
         std::vector<std::string> inputs;

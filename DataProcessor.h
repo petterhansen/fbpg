@@ -75,7 +75,12 @@ struct StageLayoutInfo {
 };
 
 // Represents parsed layout info returned to the UI
+// Above this many machines in one layout, generateBlueprint refuses and sets
+// LayoutInfo::error instead (layouts grow to millions of entities otherwise).
+constexpr int kMaxLayoutMachines = 2000;
+
 struct LayoutInfo {
+    std::string error; // Non-empty when no layout was generated
     std::string blueprintString;
     std::vector<StageLayoutInfo> stages;
     std::vector<BlueprintEntity> entities;
@@ -129,5 +134,6 @@ private:
     
     std::string compressAndEncode(const nlohmann::json& blueprintJson) const;
     std::string stripPrefix(const std::string& id) const;
+    int computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const;
     void computeDependenciesRecursively(const std::string& itemId, double requiredRate, std::unordered_map<std::string, double>& itemRates, std::unordered_set<std::string>& currentPath, const std::unordered_map<std::string, std::string>& recipeOverrides) const;
 };

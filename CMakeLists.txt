@@ -39,6 +39,7 @@ add_executable(FactorioBlueprintGenerator
     DataProcessor.h
     MachineGraphicsItem.cpp
     MachineGraphicsItem.h
+    NoWheelComboBox.h
 )
 
 target_link_libraries(FactorioBlueprintGenerator PRIVATE
