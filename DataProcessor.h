@@ -227,7 +227,7 @@ public:
 
 private:
     // One layout attempt; generateBlueprint picks the best of several.
-    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains);
+    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch);
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     

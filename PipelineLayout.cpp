@@ -22,7 +22,10 @@
 // A row hands items to a consumer through a "tap": a splitter for all but the
 // last tap, the belt end for the last one. Up taps branch via the spare tile
 // above the row, down taps via the spare tile below it. Where a vertical belt
-// crosses a row, the row goes underground (always <= 2 tiles).
+// crosses a row, the row goes underground. Compact and dense put rows on
+// adjacent tile rows where they can (the spare tiles then lie on the row above,
+// which hops them; a hop too long for the row's undergrounds uses a faster
+// tier's), and fall back to the two-tile pitch otherwise.
 //
 // Compactness: one column height cap applies to all stages, chosen to minimise
 // the estimated bounding box (chooseColumnCap; GlobalSettings::maxColumnHeight
@@ -260,13 +263,31 @@ std::string fmt(double v) {
 // handing over through chests saves columns but reorders stages, which can
 // pack the bus worse. The smaller bounding box wins (FBPG_NOCHAIN=1 or
 // FBPG_CHAIN=1 forces one).
+//
+// Compact and dense also try bus rows on adjacent tile rows (pitch 1, rows
+// hopping each other's taps underground) and keep the two-tile pitch where a
+// crossing cannot be resolved (FBPG_PITCH2=1 forces the two-tile pitch).
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages,
                                             const std::unordered_map<std::string, std::string>& machineSelections,
                                             const GlobalSettings& settings) {
-    if (settings.layoutMode <= 0 || std::getenv("FBPG_NOCHAIN")) return generateLayout(stages, machineSelections, settings, false);
-    LayoutInfo with = generateLayout(stages, machineSelections, settings, true);
+    auto build = [&](bool chains) {
+        if (settings.layoutMode >= 1 && !std::getenv("FBPG_PITCH2")) {
+            LayoutInfo tight = generateLayout(stages, machineSelections, settings, chains, 1);
+            bool ok = tight.error.empty() && tight.overlaps == 0;
+            for (const auto& w : tight.warnings)
+                if (w.rfind("internal:", 0) == 0) {
+                    if (ok && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 " << w << std::endl;
+                    ok = false;
+                }
+            if (tight.overlaps && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 overlaps " << tight.overlaps << std::endl;
+            if (ok) return tight;
+        }
+        return generateLayout(stages, machineSelections, settings, chains, 2);
+    };
+    if (settings.layoutMode <= 0 || std::getenv("FBPG_NOCHAIN")) return build(false);
+    LayoutInfo with = build(true);
     if (std::getenv("FBPG_CHAIN") || !with.error.empty()) return with;
-    LayoutInfo without = generateLayout(stages, machineSelections, settings, false);
+    LayoutInfo without = build(false);
     auto area = [](const LayoutInfo& l) {
         if (!l.error.empty() || l.entities.empty()) return std::numeric_limits<double>::max();
         double x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18;
@@ -281,7 +302,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
 
 LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& stages,
                                          const std::unordered_map<std::string, std::string>& machineSelections,
-                                         const GlobalSettings& settings, bool useChains) {
+                                         const GlobalSettings& settings, bool useChains, int busPitch) {
     LayoutInfo info;
     // FBPG_TIMING=1 prints phase times to stderr.
     const bool timing = std::getenv("FBPG_TIMING") != nullptr;
@@ -1144,8 +1165,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // Bus rows sit on tracks (two tiles each: spare above, belt). Rows whose
     // spans do not overlap may share a track (assigned below).
     std::vector<int> track;
-    auto rowY = [&](int r) { return busTop + 2 * track[r] + 1; };
-    auto spareY = [&](int r) { return busTop + 2 * track[r]; };
+    // Pitch 1 (compact, dense when it works out): tracks are single tile rows,
+    // a row's spare tiles lie on the track above (the row there hops them).
+    const int pitch = busPitch;
+    auto rowY = [&](int r) { return busTop + pitch * track[r] + 1; };
+    auto spareY = [&](int r) { return rowY(r) - 1; };
     std::vector<std::pair<int, int>> mergeRows; // (merge tile x, mixed row)
 
     // ---- Taps, sources and throughput ------------------------------------------
@@ -1379,6 +1403,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         track.assign(n, 0);
         const bool share = settings.layoutMode >= 1;
         std::vector<std::vector<std::pair<int, int>>> used; // per track: occupied spans
+        std::vector<std::vector<char>> usedFluid;            // per track: span is a pipe row
         int beltTracks = 0;
         for (int pass = 0; pass < 2; ++pass) { // belts first, then pipes below them
             for (int r = 0; r < n; ++r) {
@@ -1386,21 +1411,31 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 // Spacious keeps pipes below all belts; compact and dense let a
                 // pipe row take any free span (crossings go underground either way).
                 int minTrack = pass == 1 && settings.layoutMode < 1 ? beltTracks : 0;
-                for (int a : above[r]) minTrack = std::max(minTrack, track[a] + 1);
+                for (int a : above[r]) minTrack = std::max(minTrack, track[a] + (pitch == 1 ? 2 : 1));
                 int t = minTrack;
                 if (lo[r] <= hi[r]) {
                     for (;; ++t) {
-                        if (t >= static_cast<int>(used.size())) used.resize(t + 1);
+                        if (t >= static_cast<int>(used.size())) { used.resize(t + 1); usedFluid.resize(t + 1); }
                         bool free = share || used[t].empty();
                         for (const auto& [a, c] : used[t])
                             if (!(hi[r] + 2 < a || c + 2 < lo[r])) { free = false; break; }
+                        // Pitch 1: pipes on neighbouring tracks would join.
+                        if (free && pitch == 1 && rows[r].fluid)
+                            for (int nt : {t - 1, t + 1})
+                                if (nt >= 0 && nt < static_cast<int>(used.size()))
+                                    for (size_t k = 0; k < used[nt].size(); ++k)
+                                        if (usedFluid[nt][k] && !(hi[r] + 1 < used[nt][k].first || used[nt][k].second + 1 < lo[r])) free = false;
                         if (free) break;
                     }
                     used[t].push_back({lo[r], hi[r]});
+                    usedFluid.resize(used.size());
+                    usedFluid[t].push_back(rows[r].fluid);
                 } else if (!share) {
                     t = std::max(t, static_cast<int>(used.size()));
                     used.resize(t + 1);
                     used[t].push_back({0, 0});
+                    usedFluid.resize(t + 1);
+                    usedFluid[t].push_back(rows[r].fluid);
                 }
                 track[r] = t;
                 if (pass == 0) beltTracks = std::max(beltTracks, t + 1);
@@ -1439,6 +1474,22 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             dead += static_cast<long>(maxHeight - blocks[i].spanH()) * (x1 - blocks[i].zoneStart);
         }
         std::cerr << "DEAD " << dead << " stage " << static_cast<long>(maxHeight) * cursor << std::endl;
+        if (std::getenv("FBPG_STACK_DUMP")) {
+            std::cerr << "GEOM maxHeight " << maxHeight << " busTop " << busTop << " busBottom " << busBottom
+                      << " width " << cursor << " tracks " << maxT << std::endl;
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                int x1 = i + 1 < blocks.size() ? blocks[i + 1].zoneStart : cursor;
+                std::cerr << "BLK " << blocks[i].zoneStart << ' ' << x1 << ' ' << blocks[i].spanH() << ' ' << blocks[i].chainNext << std::endl;
+            }
+            for (const auto& row : rows) {
+                if (row.start == INT_MIN) continue;
+                std::cerr << "ROW " << row.fluid << ' ' << (row.external || row.fromBelow) << ' ' << row.drain << ' '
+                          << row.start;
+                for (const auto& t : row.taps) std::cerr << ' ' << t.x;
+                if (row.drain) std::cerr << ' ' << rightEdge;
+                std::cerr << std::endl;
+            }
+        }
         std::cerr << "BUS tracks " << maxT << " fluidOnly " << ft << " belt " << bt << " maxHeight " << maxHeight
                   << " padCols " << padCols << " ports " << fports << " width " << cursor << std::endl;
     }
@@ -1457,7 +1508,19 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         if (row.fromProducer) verticals.push_back({row.start, 0, spareY(r)}); // y0 refined later, conservative
         if (row.fromBelow) verticals.push_back({row.start, rowY(r) + 1, busBottom});
-        for (int jx : row.joins) verticals.push_back({jx, 0, spareY(r)});
+        for (int jx : row.joins) {
+            verticals.push_back({jx, 0, spareY(r)});
+            bool west = false;
+            for (const auto& b : blocks)
+                if (b.outX() == jx) west = b.mirror;
+            int side = west ? jx - 1 : jx + 1;
+            verticals.push_back({side, spareY(r), spareY(r)}); // turns onto the row there
+        }
+        for (size_t i = 0; i + 1 < row.taps.size(); ++i) { // splitters' second tile
+            const Tap& t = row.taps[i];
+            int y = t.up ? spareY(r) : rowY(r) + 1;
+            verticals.push_back({t.x - 1, y, y});
+        }
         for (const auto& t : row.taps) {
             if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
             else if (t.up) verticals.push_back({t.x, rowY(t.targetRow) + 1, spareY(r)});
@@ -1773,7 +1836,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (const auto& t : row.taps) keep.insert(t.x);
         for (int jx : row.joins) { keep.insert(jx); keep.insert(jx + 1); keep.insert(jx - 1); }
         auto blocked = [&](int x, int rr) { return blockedRun(x, rr, keep); };
-        int ugMax = undergroundMax.count(tier.underground) ? undergroundMax[tier.underground] : 5;
+        auto reach = [&](const std::string& ug) { return undergroundMax.count(ug) ? undergroundMax[ug] : 5; };
+        // A hop too long for the row's undergrounds uses the next faster tier's.
+        std::string hopUg = tier.underground;
         int runStart = INT_MIN;
         int endX = row.sink ? row.sinkX + 1 : row.taps.back().x;
         for (int x = row.start + 1; x < endX; ++x) {
@@ -1783,10 +1848,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 if (runStart == INT_MIN) runStart = x;
                 continue;
             }
-            if (runStart != INT_MIN && x - runStart + 1 > ugMax)
+            if (runStart != INT_MIN && x - runStart + 1 > reach(hopUg))
                 info.warnings.push_back("internal: underground belt too long at x=" + std::to_string(x));
             runStart = INT_MIN;
             if (isSplitter) {
+                if (blocked(x - 1, r)) // an underground run needs its exit before the splitter
+                    info.warnings.push_back("internal: underground ends at a splitter at x=" + std::to_string(x));
                 const Tap* t = nullptr;
                 for (const auto& tt : row.taps)
                     if (tt.x - 1 == x) t = &tt;
@@ -1800,10 +1867,18 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 info.warnings.push_back("internal: no room for underground belt ends at x=" + std::to_string(x));
                 continue;
             }
-            if (nextBlocked) add1(tier.underground, x, rowY(r), Direction::East).undergroundType = "input";
-            else if (prevBlocked) add1(tier.underground, x, rowY(r), Direction::East).undergroundType = "output";
+            if (nextBlocked) {
+                int e = x + 1;
+                while (e < endX && blocked(e, r)) ++e;
+                hopUg = tier.underground;
+                if (e - x > reach(hopUg))
+                    for (const auto& t : tiers)
+                        if (t.speed + 1e-9 >= tier.speed && reach(t.underground) >= e - x) { hopUg = t.underground; break; }
+                add1(hopUg, x, rowY(r), Direction::East).undergroundType = "input";
+            } else if (prevBlocked) add1(hopUg, x, rowY(r), Direction::East).undergroundType = "output";
             else add1(tier.belt, x, rowY(r), Direction::East);
         }
+        if (runStart != INT_MIN) info.warnings.push_back("internal: underground runs into the row end at x=" + std::to_string(endX));
         if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
         if (!row.mixed) {
             info.connections.push_back(conn);
