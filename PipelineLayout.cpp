@@ -727,15 +727,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             b.groups.clear();
             for (const auto& [rate, item] : solids) b.groups.push_back({item});
         };
-        auto consumers = [&](const std::string& item) {
-            int n = 0;
-            for (const auto& b : blocks) {
-                bool uses = false;
+        auto consumers = [&](const std::string& item) { // stages, not sub-columns
+            std::set<const ProductionStage*> n;
+            for (const auto& b : blocks)
                 for (const auto& g : b.groups)
-                    for (const auto& i : g) uses |= (i == item);
-                n += uses;
-            }
-            return n;
+                    for (const auto& i : g)
+                        if (i == item) n.insert(b.stage);
+            return static_cast<int>(n.size());
         };
         auto chestRowsNeeded = [&](double perMachine) {
             return std::max(1, static_cast<int>(std::ceil(perMachine / normalRate - 1e-9)));
@@ -767,37 +765,31 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
             return true;
         };
-        int tallest = 0;
-        for (const auto& b : blocks) tallest = std::max(tallest, b.spanH());
-        for (size_t i = 0; i + 1 < blocks.size(); ++i) {
-            Block& P = blocks[i];
-            Block& C = blocks[i + 1];
+        // Can producer P hand over to consumer C (next to it) through chests?
+        // Fills the cell shape; P keeps its cells when it is a middle stage.
+        struct Link { int a = 0, b = 0, L = 0, cells = 0; };
+        auto tryLink = [&](const Block& P, const Block& C, const Block* PP, int minCells, int tallest) {
+            Link best;
             const std::string& item = P.stage->itemId;
-            if (!P.solidOutput || P.parts != 1 || C.parts != 1 || P.totalCount != P.count || C.totalCount != C.count) continue;
-            if (!P.fluidPorts.empty() || !C.fluidPorts.empty() || P.h < 3 || C.h < 3) continue;
-            if (!C.ingredientRate.count(item) || consumers(item) != 1) continue;
-            if (P.groups.size() > (P.chainPrev ? 1u : 2u)) continue; // P's right side becomes the chest column
-            if (P.chainPrev && P.h != C.h) continue;                 // a middle stage's cells are fixed
-            {
-                bool mixed = false;
-                for (const auto& g : P.groups) mixed |= (g.size() != 1);
-                if (mixed) continue;
-            }
+            if (!P.solidOutput || P.chainNext) return best;
+            if (!P.fluidPorts.empty() || !C.fluidPorts.empty() || P.h < 3 || C.h < 3) return best;
+            if (!C.ingredientRate.count(item) || consumers(item) != 1) return best;
+            if (P.groups.size() > (P.chainPrev ? 1u : 2u)) return best; // P's right side becomes the chest column
+            if (P.chainPrev && P.h != C.h) return best;                 // a middle stage's cells are fixed
+            for (const auto& g : P.groups)
+                if (g.size() != 1) return best;
             int others = static_cast<int>(C.ingredientRate.size()) - 1;
-            if (others > 2) continue;
+            if (others > 2) return best;
             const bool cBelt = (others == 2);
             const double total = C.ingredientRate.at(item);
-            // Cell shape: a producers beside b consumers. A middle producer
-            // keeps its cells and the consumer copies them.
-            int bestA = 0, bestB = 0, bestL = 0, bestCells = 0;
             long bestH = std::numeric_limits<long>::max();
-            int chainCells = P.chainPrev ? P.count / P.perCell : 0;
             for (int a = 1; a <= 4; ++a)
                 for (int b = 1; b <= 4; ++b) {
                     if (P.chainPrev && (a != P.perCell || b != P.perCell)) continue;
                     int L = P.chainPrev ? P.cellLen : std::max(a * P.h, b * C.h);
                     if (L - a * P.h >= P.h || L - b * C.h >= C.h) continue; // no empty slot
-                    int cells = std::max((C.count + b - 1) / b, P.chainPrev ? chainCells : (P.count + a - 1) / a);
+                    int cells = std::max({(C.count + b - 1) / b, (P.count + a - 1) / a, minCells});
+                    if (P.chainPrev) cells = std::max(cells, P.count / P.perCell);
                     Block probe = C;
                     int r = chestRowsNeeded(total / (cells * b));
                     if (!placeChests(probe, a, P.h, b, L, r, cBelt)) continue;
@@ -805,37 +797,132 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     if (P.chainPrev && P.kBelt != !P.groups.empty()) {
                         // P turns into a middle stage: its other input moves onto its K belt.
                         Block probeP = P;
-                        const Block& PP = blocks[i - 1];
                         int rp = chestRowsNeeded(P.ingredientRate.at(P.chainItem) / (cells * P.perCell));
-                        if (!placeChests(probeP, PP.perCell, PP.h, P.perCell, P.cellLen, rp, true)) continue;
+                        if (!placeChests(probeP, PP->perCell, PP->h, P.perCell, P.cellLen, rp, true)) continue;
                     }
                     long height = static_cast<long>(cells) * L;
                     if (height > tallest) continue; // a taller column costs more than K saves
-                    if (height < bestH || (height == bestH && a + b < bestA + bestB)) {
-                        bestH = height; bestA = a; bestB = b; bestL = L; bestCells = cells;
+                    if (height < bestH || (height == bestH && a + b < best.a + best.b)) {
+                        bestH = height;
+                        best = {a, b, L, cells};
                     }
                 }
-            if (!bestA) continue;
-            // Apply: the whole chain gets bestCells cells.
-            size_t s0 = i;
-            while (s0 > 0 && blocks[s0].chainPrev) --s0;
-            if (!P.chainPrev) { P.perCell = bestA; P.cellLen = bestL; }
-            C.perCell = bestB;
-            C.cellLen = bestL;
-            for (size_t k = s0; k <= i + 1; ++k) blocks[k].count = blocks[k].totalCount = bestCells * blocks[k].perCell;
+            return best;
+        };
+        // Link P -> C with shape k (counts of the chain before P already set).
+        auto applyLink = [&](Block& P, Block& C, const Block* PP, const Link& k) {
+            const std::string& item = P.stage->itemId;
+            if (!P.chainPrev) { P.perCell = k.a; P.cellLen = k.L; }
+            C.perCell = k.b;
+            C.cellLen = k.L;
+            P.count = k.cells * P.perCell;
+            C.count = k.cells * C.perCell;
             P.chainNext = true;
             C.chainPrev = true;
             C.chainItem = item;
             C.pairable = P.pairable = false;
+            const bool cBelt = C.ingredientRate.size() == 3;
             regroup(C);
             if (P.chainPrev && P.kBelt != !P.groups.empty()) {
                 P.kBelt = !P.groups.empty();
-                const Block& PP = blocks[i - 1];
-                placeChests(P, PP.perCell, PP.h, P.perCell, P.cellLen,
+                placeChests(P, PP->perCell, PP->h, P.perCell, P.cellLen,
                             chestRowsNeeded(P.ingredientRate.at(P.chainItem) / P.count), P.kBelt);
             }
             C.kBelt = cBelt;
-            placeChests(C, bestA, P.h, bestB, bestL, chestRowsNeeded(total / C.count), cBelt);
+            placeChests(C, k.a, P.h, k.b, k.L, chestRowsNeeded(C.ingredientRate.at(item) / C.count), cBelt);
+        };
+        int tallest = 0;
+        for (const auto& b : blocks) tallest = std::max(tallest, b.spanH());
+
+        // Split stages: producer P in n sub-columns right before consumer C in
+        // n sub-columns are re-balanced and interleaved P0 C0 P1 C1 ..., each
+        // pair handing over through chests; only when every pair can.
+        auto resplit = [](const std::vector<Block>& parts, int n) {
+            Block whole = parts[0];
+            whole.count = 0;
+            whole.craftsPerSecond = whole.outputRate = 0.0;
+            for (auto& [item, rate] : whole.ingredientRate) rate = 0.0;
+            for (const auto& b : parts) {
+                whole.count += b.count;
+                whole.craftsPerSecond += b.craftsPerSecond;
+                whole.outputRate += b.outputRate;
+                for (const auto& [item, rate] : b.ingredientRate) whole.ingredientRate[item] += rate;
+            }
+            std::vector<Block> out;
+            for (int p = 0; p < n; ++p) {
+                Block s = whole;
+                s.count = whole.count / n + (p < whole.count % n ? 1 : 0);
+                double f = static_cast<double>(s.count) / whole.count;
+                s.craftsPerSecond *= f;
+                s.outputRate *= f;
+                for (auto& [item, rate] : s.ingredientRate) rate *= f;
+                s.part = p;
+                s.totalCount = whole.count;
+                out.push_back(std::move(s));
+            }
+            return out;
+        };
+        for (size_t i = 0; i < blocks.size();) {
+            size_t k = 1, m = 0;
+            while (i + k < blocks.size() && blocks[i + k].stage == blocks[i].stage) ++k;
+            while (i + k + m < blocks.size() && blocks[i + k + m].stage == blocks[i + k].stage) ++m;
+            if (m == 0 || (k == 1 && m == 1) || blocks[i].part != 0) { i += k; continue; }
+            if (k != m) { i += k; continue; } // re-splitting into more sub-columns costs more than K saves
+            std::vector<Block> Ps(blocks.begin() + i, blocks.begin() + i + k);
+            std::vector<Block> Cs(blocks.begin() + i + k, blocks.begin() + i + k + m);
+            int n = static_cast<int>(std::max(k, m));
+            if (std::min(Ps[0].count, Cs[0].count) * 1 < 1 || Ps[0].totalCount < n || Cs[0].totalCount < n) { i += k; continue; }
+            Ps = resplit(Ps, n);
+            Cs = resplit(Cs, n);
+            std::vector<Link> links;
+            for (int j = 0; j < n; ++j) {
+                Link l = tryLink(Ps[j], Cs[j], nullptr, 0, tallest);
+                if (!l.a) break;
+                links.push_back(l);
+            }
+            if (static_cast<int>(links.size()) != n) { i += k; continue; }
+            std::vector<Block> merged;
+            int pTotal = 0, cTotal = 0;
+            for (int j = 0; j < n; ++j) {
+                applyLink(Ps[j], Cs[j], nullptr, links[j]);
+                pTotal += Ps[j].count;
+                cTotal += Cs[j].count;
+            }
+            for (int j = 0; j < n; ++j) {
+                Ps[j].totalCount = pTotal;
+                Cs[j].totalCount = cTotal;
+                Ps[j].first = static_cast<int>(i);
+                Cs[j].first = static_cast<int>(i) + 1;
+                merged.push_back(std::move(Ps[j]));
+                merged.push_back(std::move(Cs[j]));
+            }
+            blocks.erase(blocks.begin() + i, blocks.begin() + i + k + m);
+            blocks.insert(blocks.begin() + i, std::make_move_iterator(merged.begin()), std::make_move_iterator(merged.end()));
+            i += 2 * n;
+        }
+
+        // Whole stages, chains of any length.
+        for (size_t i = 0; i + 1 < blocks.size(); ++i) {
+            Block& P = blocks[i];
+            Block& C = blocks[i + 1];
+            if (P.totalCount != P.count || C.totalCount != C.count) continue; // split stages: above
+            const Block* PP = P.chainPrev ? &blocks[i - 1] : nullptr;
+            Link l = tryLink(P, C, PP, 0, tallest);
+            if (!l.a) continue;
+            // The whole chain gets l.cells cells.
+            size_t s0 = i;
+            while (s0 > 0 && blocks[s0].chainPrev) --s0;
+            for (size_t q = s0; q < i; ++q) blocks[q].count = blocks[q].totalCount = l.cells * blocks[q].perCell;
+            applyLink(P, C, PP, l);
+            P.totalCount = P.count;
+            C.totalCount = C.count;
+        }
+    }
+    {   // Interleaving changed indices: sub-columns find their part 0 again.
+        std::unordered_map<const ProductionStage*, int> part0;
+        for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
+            if (blocks[bi].part == 0) part0[blocks[bi].stage] = bi;
+            blocks[bi].first = part0[blocks[bi].stage];
         }
     }
 
@@ -858,7 +945,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // gathers its sub-columns' outputs onto one belt.
     std::unordered_map<std::string, int> producerCount;
     for (const auto& b : blocks)
-        if (b.solidOutput) ++producerCount[b.stage->itemId];
+        if (b.solidOutput && !b.chainNext) ++producerCount[b.stage->itemId];
     for (const auto& b : blocks) {
         const std::string& item = b.stage->itemId;
         if (b.part != 0 || producerCount[item] < 2 || itemPos.count(item) || itemRow.count(item)) continue;
@@ -1011,7 +1098,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     std::unordered_map<std::string, int> producerX;              // first sub-column's Out
     std::unordered_map<std::string, std::vector<int>> producerJoins; // the others
     for (const auto& b : blocks) {
-        if (!b.solidOutput) continue;
+        if (!b.solidOutput || b.chainNext) continue;
         if (b.part == 0) producerX[b.stage->itemId] = b.outX();
         else producerJoins[b.stage->itemId].push_back(b.outX());
     }
