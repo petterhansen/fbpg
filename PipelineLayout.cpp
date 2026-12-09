@@ -102,6 +102,10 @@ struct FluidPort {
     // Compact, dense: the only port on a side with no inserters there runs its
     // line straight down that inserter column (no pipe-to-ground, no padding).
     bool inColumn = false;
+    // Compact, dense: a fluid made by one stage and used only by the next one
+    // goes straight across on a short pipe line beside the producer (no bus
+    // row). The consumer's port joins the producer's line.
+    bool local = false;
 };
 
 struct Block {
@@ -159,7 +163,7 @@ struct Block {
     }
     int padPorts(int side) const {
         int n = 0;
-        for (const auto& p : fluidPorts) n += (p.side == side && !p.inColumn);
+        for (const auto& p : fluidPorts) n += (p.side == side && !p.inColumn && !(p.local && p.input));
         return n;
     }
     // Pipe lines beside a stage: 2 apart within a pair (a pipe-to-ground end
@@ -424,9 +428,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::vector<FluidPort> ports;
     };
     // `forbid` (-1 left, +1 right) keeps that side and the bottom free of pipes
-    // (chest handoffs).
+    // (chest handoffs); `want` puts one fluid's port on a side (fluid handoffs).
+    struct Want { std::string fluid; bool input = false; int side = 2; };
     auto planPorts = [&](const std::string& machine, const std::string& recipeId, const json& recipe,
-                         int w, int h, int leftNeed, int rightNeed, bool columns, int forbid = 2) -> PortPlan {
+                         int w, int h, int leftNeed, int rightNeed, bool columns, int forbid = 2,
+                         const Want& want = Want{}) -> PortPlan {
         PortPlan plan;
         if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(machine)) {
             plan.why = m_fluidPorts.contains("machines") ? "no pipe connection data for " + machine
@@ -566,6 +572,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     for (size_t k = 0; k < active.size(); ++k) {
                         int side = cands[k][pick[k]].first, pos = cands[k][pick[k]].second;
                         if (forbid != 2 && (side == forbid || side == 0)) return;
+                        if (boxFluid[active[k]] == want.fluid && (boxIn[active[k]] != 0) == want.input && side != want.side) return;
                         if (side < 0) { L.insert(pos); ++nL; }
                         else if (side > 0) { R.insert(pos); ++nR; }
                         else {
@@ -1084,6 +1091,80 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
 
+    // ---- Fluid handoffs -----------------------------------------------------------
+    // Producer P (right port) next to its only consumer C (left port), both one
+    // sub-column: C's port goes under its belts to P's line, which only spans
+    // the ports. Kept only if that pipe-to-ground reaches.
+    if (settings.layoutMode >= 1) {
+        const int reach = m_fluidPorts.value("pipe_to_ground_max", 10);
+        auto whole = [&](size_t i) {
+            return blocks[i].count == blocks[i].totalCount &&
+                   (i == 0 || blocks[i - 1].stage != blocks[i].stage) &&
+                   (i + 1 == blocks.size() || blocks[i + 1].stage != blocks[i].stage);
+        };
+        // Re-plans b's rotation so fluid f's port (in or out) is on `side`.
+        auto replan = [&](Block& b, const std::string& f, bool input, int side) {
+            int groups = static_cast<int>(b.groups.size());
+            PortPlan pp = planPorts(b.machine.blueprintName, b.stage->recipeId, *b.recipe,
+                                    std::max(2, static_cast<int>(std::ceil(b.machine.width))),
+                                    std::max(2, static_cast<int>(std::ceil(b.machine.height))),
+                                    std::min(groups, 2), (groups == 3 ? 1 : 0) + (b.solidOutput ? 1 : 0), true, 2,
+                                    Want{f, input, side});
+            if (!pp.ok) return false;
+            std::map<std::pair<std::string, bool>, double> rate;
+            for (const auto& p : b.fluidPorts) rate[{p.fluid, p.input}] = p.rate;
+            usePlan(b, pp);
+            for (auto& p : b.fluidPorts) p.rate = rate[{p.fluid, p.input}];
+            return true;
+        };
+        for (size_t i = 0; i + 1 < blocks.size(); ++i) {
+            if (!whole(i) || !whole(i + 1)) continue;
+            if (blocks[i].chainNext || blocks[i + 1].chainPrev || blocks[i].pairable || blocks[i + 1].pairable) continue;
+            for (size_t pi = 0; pi < blocks[i].fluidPorts.size(); ++pi) {
+                if (blocks[i].fluidPorts[pi].input) continue;
+                const std::string f = blocks[i].fluidPorts[pi].fluid;
+                if (io && (io->exports.count(f) || io->imports.count(f))) continue;
+                int users = 0, makers = 0, ci = -1;
+                for (size_t j = 0; j < blocks.size(); ++j)
+                    for (size_t k = 0; k < blocks[j].fluidPorts.size(); ++k) {
+                        const FluidPort& q = blocks[j].fluidPorts[k];
+                        if (q.fluid != f) continue;
+                        if (q.input) { ++users; if (j == i + 1) ci = static_cast<int>(k); }
+                        else ++makers;
+                    }
+                if (users != 1 || makers != 1 || ci < 0) continue;
+                Block P = blocks[i], C = blocks[i + 1];
+                bool pLocal = false;
+                for (const auto& q : P.fluidPorts) pLocal |= q.local;
+                if (P.fluidPorts[pi].side != 1 && (pLocal || P.chainPrev || !replan(P, f, false, 1))) continue;
+                if (C.fluidPorts[ci].side != -1 && (C.chainNext || !replan(C, f, true, -1))) continue;
+                // Port indices may move with a new rotation.
+                int po = -1, co = -1;
+                for (size_t k = 0; k < P.fluidPorts.size(); ++k) if (!P.fluidPorts[k].input && P.fluidPorts[k].fluid == f) po = static_cast<int>(k);
+                for (size_t k = 0; k < C.fluidPorts.size(); ++k) if (C.fluidPorts[k].input && C.fluidPorts[k].fluid == f) co = static_cast<int>(k);
+                if (po < 0 || co < 0) continue;
+                FluidPort& out = P.fluidPorts[po];
+                // x of P's line and of C's machine, relative to P.x0 (as placed below).
+                bool trimR = !P.solidOutput && P.groups.size() < 3 && !P.chainNext;
+                int rightEnd = trimR ? 3 + P.w : 5 + P.w, kR = 0;
+                for (int k = 0; k < po; ++k) kR += (P.fluidPorts[k].side > 0 && !P.fluidPorts[k].inColumn);
+                bool outer = true; // C's pipe comes up beside the line: no other line of P further right
+                for (size_t k = po + 1; k < P.fluidPorts.size(); ++k) outer &= !(P.fluidPorts[k].side > 0 && !P.fluidPorts[k].inColumn);
+                if (!outer) continue;
+                int lineX = out.inColumn ? 3 + P.w : rightEnd + 3 + Block::lineOffset(kR);
+                C.fluidPorts[co].local = true;
+                bool trimL = C.groups.empty() && C.zoneWidth() == 0;
+                int cx0 = rightEnd + 1 + P.rightPad() + P.gap + C.zoneWidth() + C.leftPad() - (trimL ? 2 : 0);
+                if (cx0 + 2 - (lineX + 1) > reach) continue;
+                out.local = true;
+                C.fluidPorts[co].inColumn = false;
+                blocks[i] = std::move(P);
+                blocks[i + 1] = std::move(C);
+                break; // port indices of blocks[i] may have changed
+            }
+        }
+    }
+
     // ---- Rows -------------------------------------------------------------------
     // Item order: first use, left to right. Mixed rows go right after the
     // shallower of their two items, so X row < mixed row < Y row.
@@ -1176,7 +1257,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
     for (auto& b : blocks)
         for (auto& p : b.fluidPorts)
-            if (p.input) {
+            if (p.input && !p.local) {
                 if (!fluidRow.count(p.fluid)) fluidRow[p.fluid] = newFluidRow(p.fluid, false);
                 p.row = fluidRow[p.fluid];
             }
@@ -1184,7 +1265,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     std::map<std::pair<const ProductionStage*, std::string>, int> outRow;
     for (auto& b : blocks)
         for (auto& p : b.fluidPorts)
-            if (!p.input) {
+            if (!p.input && !p.local) {
                 auto key = std::make_pair(b.stage, p.fluid);
                 auto known = outRow.find(key);
                 if (known != outRow.end()) { p.row = known->second; continue; }
@@ -1258,7 +1339,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         int kL = 0, kR = 0;
         for (auto& p : b.fluidPorts)
-            p.lineX = p.inColumn ? (p.side < 0 ? b.X(2) : b.X(3 + b.w))
+            if (p.local && p.input) { // the producer's line, just left
+                for (const auto& q : blocks[bi - 1].fluidPorts)
+                    if (q.local && q.fluid == p.fluid) p.lineX = q.lineX;
+            } else p.lineX = p.inColumn ? (p.side < 0 ? b.X(2) : b.X(3 + b.w))
                     : p.side < 0 ? b.x0 - (b.trimLeft ? 1 : 3) - Block::lineOffset(kL++)
                     : p.side > 0 ? b.rightEnd() + 3 + Block::lineOffset(kR++) : b.x0 + 3 + p.localRow;
 
@@ -1389,6 +1473,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (r.fluid) r.start = INT_MIN;
     for (auto& b : blocks) {
         for (auto& p : b.fluidPorts) {
+            if (p.local) continue;
             int lineTop = p.side == 0 ? b.top + b.spanH() : b.top + p.localRow;
             if (p.input) {
                 Tap tap;
@@ -1947,6 +2032,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         }
         for (const auto& p : b.fluidPorts) {
+            if (p.local && !p.input) { // handoff line: from the first port to the last, P's and C's
+                std::set<int> joins;
+                for (int i = 0; i < b.count; ++i) joins.insert(b.top + b.machineOff(i) + p.localRow);
+                for (const auto& q : blocks[bi + 1].fluidPorts)
+                    if (q.local && q.fluid == p.fluid)
+                        for (int i = 0; i < blocks[bi + 1].count; ++i) joins.insert(blocks[bi + 1].top + blocks[bi + 1].machineOff(i) + q.localRow);
+                fluidColumn(p.lineX, *joins.begin(), *joins.rbegin(), false, p.rate, joins);
+            }
             if (p.row < 0) continue;
             const int y0 = p.side == 0 ? b.top + b.spanH() : b.top + p.localRow;
             const int y1 = rows[p.row].drainDown ? busBottom : spareY(p.row);
