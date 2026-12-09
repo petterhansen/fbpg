@@ -45,7 +45,10 @@
 // left or right (into the inserter columns). Each port gets a pipe-to-ground
 // pair that runs under the belts to a vertical pipe line beside the stage
 // (left: x0-3-3k, right: outX+3+3k). The lines run down into fluid rows at the
-// bottom of the bus, which cross other lines underground. Pipe connection
+// bottom of the bus, which cross other lines underground. Compact and dense:
+// external fluids come up from below the bus next to their first consumer and
+// unused by-products leave straight down through it, so no fluid row has to
+// span the whole layout. Pipe connection
 // points come from game-json/fluid-ports.json (tools/extract_fluid_ports.py).
 #include "DataProcessor.h"
 #include <algorithm>
@@ -206,7 +209,8 @@ struct Row {
     int start = INT_MIN;       // x of the first tile
     bool external = false;
     bool fromProducer = false;
-    bool fromBelow = false;    // dense: external input enters from below the bus at `start`
+    bool fromBelow = false;    // external input enters from below the bus at `start` (dense: belts; compact, dense: fluids)
+    bool drainDown = false;    // drain row that runs straight down through the bus instead of to the right edge
     bool sink = false;         // collector row of a split product nobody consumes
     int sinkX = INT_MIN;       // sink rows: x of the last tile
     std::vector<int> joins;    // Out columns of further sub-columns side-loading in
@@ -1243,11 +1247,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
 
-    // ---- Dense: raw inputs enter from below, just left of their first use ------
+    // ---- Raw inputs enter from below, just left of their first use -----------
     // Their rows then start near the first consumer instead of at the left edge,
-    // so they can share tracks. The entry column avoids every column the bus
-    // already uses vertically (and its neighbours, for underground ends).
-    if (settings.layoutMode >= 2) {
+    // so they can share tracks (fluids: compact and dense; belts: dense). The
+    // entry column avoids every column the bus already uses vertically (and its
+    // neighbours, for underground ends). Likewise a by-product fluid nobody here
+    // uses leaves straight down through the bus instead of running to the right
+    // edge, crossing the rows below it underground.
+    if (settings.layoutMode >= 1) {
         std::set<int> busyX;
         auto busy = [&](int x) { for (int d = -2; d <= 2; ++d) busyX.insert(x + d); };
         for (const auto& row : rows) {
@@ -1262,13 +1269,24 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (int t : b.zoneT) if (t >= 0) busy(t);
             for (const auto& p : b.fluidPorts) busy(p.lineX);
         }
-        // External fluid rows start at the left edge and need room to dive
-        // under a crossing; entries that would land there keep the edge entry.
-        int minX = INT_MIN;
-        for (const auto& row : rows)
-            if (row.fluid && row.external && row.start != INT_MIN) minX = std::max(minX, row.start + 2);
         for (auto& row : rows) {
-            if (row.fluid || !row.external || row.taps.empty()) continue;
+            if (!row.fluid) continue;
+            if (row.drain && row.fromProducer && row.fluidJoins.empty()) row.drainDown = true;
+            if (!row.external || row.taps.empty()) continue;
+            int x = row.taps.front().x - 2;
+            while (busyX.count(x)) --x;
+            if (x <= row.start + 1) continue;
+            row.start = x;
+            row.fromBelow = true;
+            busy(x);
+        }
+        // External fluid rows left at the left edge need room to dive under a
+        // crossing; belt entries that would land there keep the edge entry.
+        int minX = kLeftEdge + 2; // left-edge belt rows dive under entries too
+        for (const auto& row : rows)
+            if (row.fluid && row.external && !row.fromBelow && row.start != INT_MIN) minX = std::max(minX, row.start + 2);
+        for (auto& row : rows) {
+            if (settings.layoutMode < 2 || row.fluid || !row.external || row.taps.empty()) continue;
             int x = row.taps.front().x - 2;
             while (busyX.count(x)) --x;
             if (x <= minX || x <= row.start) continue;
@@ -1295,7 +1313,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (int jx : row.joins) { span(r, jx - 1); span(r, jx + 1); }
             for (const auto& j : row.fluidJoins) span(r, j.first);
             if (row.sink) span(r, row.sinkX);
-            if (row.drain) span(r, rightEdge + 1);
+            if (row.drain && !row.drainDown) span(r, rightEdge + 1);
         }
         std::vector<std::vector<int>> above(n); // rows that must be on a smaller track
         for (int r = 0; r < n; ++r) {
@@ -1341,6 +1359,31 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     int busBottom = busTop; // first tile below the last track
     for (size_t r = 0; r < rows.size(); ++r)
         if (rows[r].start != INT_MIN) busBottom = std::max(busBottom, rowY(static_cast<int>(r)) + 1);
+    if (std::getenv("FBPG_BUS_DEBUG")) {
+        int ft = 0, bt = 0, maxT = 0, padCols = 0, fports = 0;
+        std::set<int> fT, bT;
+        for (size_t r = 0; r < rows.size(); ++r) {
+            if (rows[r].start == INT_MIN) continue;
+            (rows[r].fluid ? fT : bT).insert(track[r]);
+            maxT = std::max(maxT, track[r] + 1);
+        }
+        for (int t : fT) ft += !bT.count(t);
+        bt = static_cast<int>(bT.size());
+        for (const auto& b : blocks) { padCols += b.leftPad() + b.rightPad(); fports += static_cast<int>(b.fluidPorts.size()); }
+        long ext = 0, drn = 0, prod = 0, extL = 0, drnL = 0, prodL = 0;
+        for (const auto& row : rows) {
+            if (!row.fluid || row.start == INT_MIN) continue;
+            int end = row.drain ? rightEdge : (row.taps.empty() ? row.start : row.taps.back().x);
+            long len = end - row.start;
+            if (row.drain) { ++drn; drnL += len; }
+            else if (row.external) { ++ext; extL += len; }
+            else { ++prod; prodL += len; }
+        }
+        std::cerr << "FLUIDROWS ext " << ext << " extLen " << extL << " drain " << drn << " drainLen " << drnL
+                  << " prod " << prod << " prodLen " << prodL << " width " << cursor << std::endl;
+        std::cerr << "BUS tracks " << maxT << " fluidOnly " << ft << " belt " << bt << " maxHeight " << maxHeight
+                  << " padCols " << padCols << " ports " << fports << " width " << cursor << std::endl;
+    }
 
     // ---- Vertical belts (for crossings) -----------------------------------------
     struct Span { int x, y0, y1; };
@@ -1348,7 +1391,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         if (row.fluid) {
-            if (row.fromProducer) verticals.push_back({row.start, row.lineTop, spareY(r)});
+            if (row.fromProducer) verticals.push_back({row.start, row.lineTop, row.drainDown ? busBottom : spareY(r)});
+            if (row.fromBelow) verticals.push_back({row.start, rowY(r) + 1, busBottom});
             for (const auto& j : row.fluidJoins) verticals.push_back({j.first, j.second, spareY(r)});
             for (const auto& t : row.taps) verticals.push_back({t.x, t.columnTop, spareY(r)});
             continue;
@@ -1544,7 +1588,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         for (const auto& p : b.fluidPorts) {
             if (p.row < 0) continue;
-            column(pipeName, p.lineX, p.side == 0 ? b.top + b.spanH() : b.top + p.localRow, spareY(p.row), Direction::North);
+            column(pipeName, p.lineX, p.side == 0 ? b.top + b.spanH() : b.top + p.localRow,
+                   rows[p.row].drainDown ? busBottom : spareY(p.row), Direction::North);
             if (p.side == 0) continue;
             if (std::abs((p.side > 0 ? p.lineX - 1 : p.lineX + 1) - (p.side > 0 ? b.x0 + 3 + b.w : b.x0 + 2)) > pipeToGroundMax)
                 info.warnings.push_back("internal: pipe-to-ground too long at x=" + std::to_string(p.lineX));
@@ -1556,6 +1601,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         const Row& row = rows[r];
         if (!row.fluid) continue;
         if (row.start == INT_MIN || (row.taps.empty() && !row.drain)) continue;
+        if (row.drainDown) { // the producer's line already runs down to busBottom
+            LayoutConnection conn;
+            conn.itemId = row.item;
+            conn.from = {row.start, row.lineTop};
+            addLabel(row.item, row.rate, row.start, busBottom + 1, " out");
+            info.connections.push_back(conn);
+            continue;
+        }
         int end = row.drain ? rightEdge : row.taps.back().x;
         std::set<int> keep;
         for (const auto& t : row.taps) keep.insert(t.x);
@@ -1567,7 +1620,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         conn.from = row.fromProducer ? std::make_pair(row.start, row.lineTop) : std::make_pair(row.start, rowY(r));
         for (const auto& t : row.taps) conn.to.push_back({t.x, t.columnTop});
         add1(pipeName, row.start, rowY(r), Direction::North);
-        if (row.external) addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
+        if (row.fromBelow) {
+            column(pipeName, row.start, rowY(r) + 1, busBottom, Direction::North);
+            conn.from = {row.start, busBottom};
+            addLabel(row.item, row.rate, row.start, busBottom + 1, "");
+        } else if (row.external) {
+            addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
+        }
         int runStart = INT_MIN;
         for (int x = row.start + 1; x <= end; ++x) {
             if (blockedRun(x, r, keep)) {
