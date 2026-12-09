@@ -110,6 +110,7 @@ bool DataProcessor::loadData(const std::string& filePath) {
 
                     const auto& m = item["machine"];
                     if (m.contains("speed")) mi.speed = m["speed"].get<double>();
+                    mi.entityType = m.value("entityType", std::string());
                     if (m.contains("size") && m["size"].is_array() && m["size"].size() == 2) {
                         mi.width = m["size"][0].get<double>();
                         mi.height = m["size"][1].get<double>();
@@ -125,6 +126,96 @@ bool DataProcessor::loadData(const std::string& filePath) {
         std::cerr << "JSON Parse error: " << e.what() << std::endl;
         return false;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Space Exploration surface rules
+//
+// data.json has no surface data, so these follow SE 0.7.64's prototypes:
+//  - prototypes/phase-3/space-collision.lua: the types in block_from_space
+//    (assembling-machine, furnace, lab, belts, pipes, ...) collide with the
+//    space tile layer, so they cannot stand on space tiles (scaffolding
+//    included), except names starting "se-space"/"se-deep-space", names with
+//    "storage-tank"/"valve", "beacon" and prototypes with se_allow_in_space.
+//  - se_allow_in_space is set in prototypes/phase-1/entity/*.lua,
+//    combined/*.lua and compatibility/krastorio2/entity/collisions.lua and
+//    assemblers.lua (list below).
+//  - The se-space-* machines (and kr-research-server, kr-quantum-computer)
+//    collide with ground_tile (their collision_mask in phase-1/entity/*.lua),
+//    so they cannot be placed on a planet. Their "-grounded" copies only work
+//    on a landed spaceship's floor and lose the space-* recipe categories.
+//  - "-spaced" / "-grounded" / "-_-waterless" entities are hidden swaps that
+//    control.lua makes when the base entity is built; blueprints use the base.
+//  - Space tiles: build on se-space-platform-scaffold (phase-1/tile/scaffold.lua).
+// ---------------------------------------------------------------------------
+namespace {
+bool startsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+bool has(const std::string& s, const char* p) { return s.find(p) != std::string::npos; }
+
+std::string baseEntity(std::string n) {
+    size_t p = n.find("-_-");
+    if (p != std::string::npos) n.resize(p);
+    for (const char* suffix : {"-grounded", "-spaced"}) {
+        size_t len = std::strlen(suffix);
+        if (n.size() > len && n.compare(n.size() - len, len, suffix) == 0) n.resize(n.size() - len);
+    }
+    return n;
+}
+
+// Collision mask has ground_tile: space only.
+bool spaceOnly(const std::string& n) {
+    if (n == "se-space-elevator") return false; // built on planets
+    return startsWith(n, "se-space-") || n == "kr-research-server" || n == "kr-quantum-computer" ||
+           n == "se-fluid-burner-generator";
+}
+
+// se_allow_in_space machines of blocked types (see the files named above).
+const std::unordered_set<std::string> kAllowedInSpace = {
+    "se-casting-machine", "se-recycling-facility", "se-fuel-refinery", "se-lifesupport-facility",
+    "se-delivery-cannon", "se-delivery-cannon-weapon", "se-energy-transmitter-emitter",
+    "se-energy-transmitter-injector", "se-big-turbine", "se-compact-beacon", "se-wide-beacon",
+    "kr-fuel-refinery", "kr-electrolysis-plant", "kr-matter-plant", "kr-matter-associator", "kr-fusion-reactor",
+    "kr-stabilizer-charging-station", "kr-advanced-lab", "kr-singularity-lab", "kr-singularity-beacon",
+    "kr-research-server", "kr-quantum-computer", "kr-se-loader", "kr-se-deep-space-loader-black", "recycler"};
+} // namespace
+
+bool DataProcessor::canPlaceOn(const std::string& entityName, Surface surface) const {
+    const std::string n = baseEntity(entityName);
+    if (surface == Surface::Planet) return !spaceOnly(n);
+    if (startsWith(n, "se-space") || startsWith(n, "se-deep-space") || has(n, "storage-tank") || has(n, "valve") ||
+        n == "beacon" || kAllowedInSpace.count(n))
+        return true;
+    // Logistics in block_from_space; chests, inserters, poles and pumps are fine.
+    if (has(n, "transport-belt") || has(n, "underground-belt") || has(n, "splitter") || has(n, "loader") ||
+        (has(n, "pipe") && !has(n, "heat-pipe")))
+        return false;
+    for (const char* prefix : {"item-", "entity-"}) {
+        auto it = m_machines.find(prefix + n);
+        if (it == m_machines.end()) continue;
+        const std::string& t = it->second.entityType;
+        return !(t == "assembling-machine" || t == "furnace" || t == "lab" || t == "beacon" || t == "offshore-pump");
+    }
+    return true;
+}
+
+bool DataProcessor::machineUsableOn(const std::string& machineId, Surface surface) const {
+    // entity-* machines are hidden swap variants or wrecks: nothing places them.
+    return startsWith(machineId, "item-") && canPlaceOn(stripPrefix(machineId), surface);
+}
+
+DataProcessor::PipeNames DataProcessor::pipesFor(Surface surface) const {
+    PipeNames p;
+    if (surface == Surface::Space) {
+        // Space pipe: max_underground_distance = pipe_span + 1 = 6 (SE combined/pipe.lua).
+        p.pipe = m_fluidPorts.value("space_pipe", std::string("se-space-pipe"));
+        p.toGround = m_fluidPorts.value("space_pipe_to_ground", std::string("se-space-pipe-to-ground"));
+        p.toGroundMax = m_fluidPorts.value("space_pipe_to_ground_max", 6);
+    } else {
+        p.pipe = m_fluidPorts.value("pipe", std::string("pipe"));
+        p.toGround = m_fluidPorts.value("pipe_to_ground", std::string("pipe-to-ground"));
+        p.toGroundMax = m_fluidPorts.value("pipe_to_ground_max", 10);
+    }
+    return p;
 }
 
 std::vector<std::string> DataProcessor::getAllRecipeIds() const {

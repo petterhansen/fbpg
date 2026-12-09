@@ -13,6 +13,8 @@
 #include <QTimer>
 #include <iostream>
 #include "NoWheelComboBox.h"
+#include "PlannerImportDialog.h"
+#include "LoadAnalysis.h"
 
 namespace {
 const char* reasonText(InputReason r) {
@@ -22,6 +24,7 @@ const char* reasonText(InputReason r) {
         case InputReason::DepthLimit: return "below max depth";
         case InputReason::NoRecipe: return "no usable recipe";
         case InputReason::Cycle: return "recipe loop";
+        case InputReason::OtherSurface: return "other surface, import";
     }
     return "";
 }
@@ -49,6 +52,7 @@ MainWindow::MainWindow(QWidget *parent)
                 if (s.recipeId == id) return itemLabel(s.itemId);
             return itemLabel(id);
         });
+        m_view->setLoadAnalyzer([this](const LayoutInfo& info) { return analyzeLoad(info, m_plan.stages, m_processor); });
         populateSettings();
         populateTargets();
         replan();
@@ -123,6 +127,10 @@ void MainWindow::setupUi() {
     resetBtn->setToolTip("Drop all recipe choices and let the planner pick the cheapest tree again.");
     connect(resetBtn, &QPushButton::clicked, this, &MainWindow::onResetClicked);
     summaryRow->addWidget(resetBtn);
+    QPushButton* importBtn = new QPushButton("Import plan…");
+    importBtn->setToolTip("Load a plan from Factory Planner, Helmod or YAFC.");
+    connect(importBtn, &QPushButton::clicked, this, &MainWindow::onImportClicked);
+    summaryRow->addWidget(importBtn);
     plannerLayout->addLayout(summaryRow);
 
     m_warningsLabel = new QLabel();
@@ -209,6 +217,13 @@ void MainWindow::setupUi() {
     connect(m_settingsAssemblerCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsAssemblerCombo);
 
+    settingsLayout->addWidget(new QLabel("Surface (Space Exploration):"));
+    m_settingsSurfaceCombo = new NoWheelComboBox();
+    m_settingsSurfaceCombo->addItem("Planet - no space machines", static_cast<int>(Surface::Planet));
+    m_settingsSurfaceCombo->addItem("Space - space belts and pipes, scaffolding", static_cast<int>(Surface::Space));
+    connect(m_settingsSurfaceCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsSurfaceCombo);
+
     settingsLayout->addStretch();
     m_tabWidget->addTab(settingsTab, "Settings");
 
@@ -283,6 +298,7 @@ PlannerOptions MainWindow::currentOptions() const {
     o.recipeChoices = m_recipeChoices;
     o.machineChoices = m_machineChoices;
     o.suppliedItems = m_suppliedItems;
+    o.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
     return o;
 }
 
@@ -304,6 +320,23 @@ void MainWindow::onResetClicked() {
     m_recipeChoices.clear();
     m_machineChoices.clear();
     requestReplan();
+}
+
+void MainWindow::onImportClicked() {
+    PlannerImportDialog dialog(m_processor, m_settingsAssemblerCombo->currentText().toStdString(), this);
+    if (dialog.exec() != QDialog::Accepted || !dialog.setup().valid) return;
+    const PlannerSetup& s = dialog.setup();
+    m_recipeChoices = s.options.recipeChoices;
+    m_machineChoices = s.options.machineChoices;
+    m_suppliedItems = s.options.suppliedItems;
+    m_importedModules = s.modules;
+    {
+        QSignalBlocker b1(m_targetCombo), b2(m_targetRateSpin), b3(m_maxDepthSpin);
+        m_targetCombo->setCurrentIndex(m_targetCombo->findData(QString::fromStdString(s.targetItem)));
+        m_targetRateSpin->setValue(s.rate);
+        m_maxDepthSpin->setValue(s.options.maxDepth);
+    }
+    replan();
 }
 
 void MainWindow::onAlternativeActivated(QListWidgetItem* item) {
@@ -343,6 +376,8 @@ void MainWindow::replan() {
                                     .arg(m_plan.totalMachines)
                                     .arg(m_plan.inputs.size()));
     }
+    for (const auto& w : m_plan.warnings) // surface notes (SE)
+        m_summaryLabel->setText(m_summaryLabel->text() + "<br>" + QString::fromStdString(w).toHtmlEscaped());
     rebuildStepsUi();
     rebuildInputsUi();
     generateLayout();
@@ -513,6 +548,7 @@ void MainWindow::generateLayout() {
     settings.squareFold = m_settingsFoldCheck->isChecked();
     settings.trainStations = m_settingsTrainsCheck->isChecked();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
+    settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
 
     // Refit the view for a new target or layout options; keep the view on smaller edits.
     QString key = QString::fromStdString(m_plan.targetItem) + "|" + QString::number(settings.layoutMode) + "|" +

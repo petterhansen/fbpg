@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include "BlueprintView.h"
 #include "DataProcessor.h"
+#include "PlannerImport.h"
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -33,6 +34,7 @@ private slots:
     void onCopyClicked();
     void onTargetChanged();
     void onResetClicked();
+    void onImportClicked();
     void onAlternativeActivated(QListWidgetItem* item);
     void onInputItemChanged(QListWidgetItem* item);
     void replan();
@@ -79,6 +81,7 @@ private:
     QCheckBox* m_settingsFoldCheck = nullptr;
     QCheckBox* m_settingsTrainsCheck = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
+    QComboBox* m_settingsSurfaceCombo = nullptr; // SE: planet or space
 
     QLineEdit* m_blueprintOutput = nullptr;
     QLabel* m_layoutInfoLabel = nullptr;  // size and entity count of the shown layout
@@ -91,6 +94,7 @@ private:
     std::unordered_map<std::string, std::string> m_recipeChoices;  // item -> recipe
     std::unordered_map<std::string, std::string> m_machineChoices; // recipe -> machine
     std::unordered_set<std::string> m_suppliedItems;
+    std::unordered_map<std::string, ImportedModules> m_importedModules; // recipe -> modules from the last import (not used yet)
     bool m_populating = false;
 
     // Alternatives run on a worker thread; a newer generation cancels older ones.

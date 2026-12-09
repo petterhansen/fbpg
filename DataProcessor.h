@@ -67,7 +67,15 @@ struct MachineInfo {
     double speed = 1.0;
     double width = 3.0;
     double height = 3.0;
+    std::string entityType; // prototype type, e.g. "assembling-machine", "furnace"
     IconCoords iconCoords;
+};
+
+// Where the line is built (Space Exploration). Machines and recipes are
+// limited to what can be placed there; see DataProcessor::canPlaceOn.
+enum class Surface {
+    Planet, // planet or moon ground (Nauvis-like)
+    Space   // orbit / asteroid field, on space platform scaffolding
 };
 
 struct ProductionStage {
@@ -96,7 +104,8 @@ enum class InputReason {
     Supplied,   // the user marked it as supplied from outside
     DepthLimit, // below the max depth
     NoRecipe,   // nothing in the data can produce it (with current filters)
-    Cycle       // the chosen recipes loop back to this item
+    Cycle,      // the chosen recipes loop back to this item
+    OtherSurface // only machines that cannot be placed on this surface make it
 };
 
 struct PlanInput {
@@ -117,6 +126,7 @@ struct PlannerOptions {
     std::unordered_map<std::string, std::string> machineChoices;
     // Items the user supplies from outside (bus, train stop, ...).
     std::unordered_set<std::string> suppliedItems;
+    Surface surface = Surface::Planet;
 };
 
 struct ProductionPlan {
@@ -129,6 +139,7 @@ struct ProductionPlan {
     std::unordered_map<std::string, std::string> choices; // item -> recipe actually used
     double totalMachinesExact = 0.0;
     int totalMachines = 0; // sum of per-stage ceil()
+    std::vector<std::string> warnings; // surface notes: inputs that must come from another surface
 };
 
 // A tree that differs from the current plan by one recipe choice.
@@ -222,6 +233,7 @@ struct GlobalSettings {
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
     bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block
     bool trainStations = false; // add an unloading station for the inputs and a loading one for the product
+    Surface surface = Surface::Planet; // space: space belts and pipes, scaffolding tiles under the layout
 };
 
 class DataProcessor {
@@ -240,8 +252,14 @@ public:
     // Recipes that make the item (net positive output), visible ones first.
     std::vector<std::string> getRecipesForItem(const std::string& itemId, bool includeHidden) const;
     bool isRawItem(const std::string& itemId) const { return m_rawItems.count(itemId) > 0; }
-    // Machine a recipe would use: the preferred one if allowed, else the first producer.
-    std::string defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine) const;
+    // Machine a recipe would use on the surface: the preferred one if allowed, else the
+    // fastest usable producer; "" if no producer can be placed there.
+    std::string defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine,
+                                  Surface surface = Surface::Planet) const;
+    // Space Exploration placement rules for an entity (blueprint name).
+    bool canPlaceOn(const std::string& entityName, Surface surface) const;
+    // A machine id (data.json) the planner may pick on the surface.
+    bool machineUsableOn(const std::string& machineId, Surface surface) const;
 
     ProductionPlan planProduction(const std::string& targetItem, double rate, const PlannerOptions& options) const;
     // Single-choice variations of `current`, cheapest first.
@@ -266,6 +284,10 @@ public:
     // Get the machine info
     bool getMachineInfo(const std::string& machineId, MachineInfo& outInfo) const;
 
+    // Raw data.json and fluid-ports.json (LoadAnalysis reads them as validate_layout.py does).
+    const nlohmann::json& gameData() const { return m_data; }
+    const nlohmann::json& fluidPortData() const { return m_fluidPorts; }
+
 private:
     // One layout attempt; generateBlueprint picks the best of several.
     LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
@@ -273,6 +295,8 @@ private:
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
+    struct PipeNames { std::string pipe, toGround; int toGroundMax = 10; };
+    PipeNames pipesFor(Surface surface) const;
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     

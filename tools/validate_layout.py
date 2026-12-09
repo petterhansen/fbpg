@@ -15,6 +15,9 @@ Reads JSON lines from check.exe (stdin), decodes each blueprint and checks:
     the 2x2 rail grid, wagons on the rails, inserters wagon -> chest -> belt
     (loading: belt -> chest -> wagon) with the group's item, pumps from wagons
     into pipes, every input fed from a station and every feed reaching its row
+  * surface (record "surface", Space Exploration): on a planet no space-only
+    machine; in space every entity may be placed in space and stands on
+    se-space-platform-scaffold tiles
 Usage: python validate.py data.json [--verbose] < lines
 """
 import base64, json, sys, zlib, math
@@ -48,6 +51,7 @@ import os
 _fp = os.path.join(os.path.dirname(sys.argv[1]), "fluid-ports.json")
 fports = json.load(open(_fp, encoding="utf-8")) if os.path.exists(_fp) else {"machines": {}, "recipes": {}}
 PTG_MAX = fports.get("pipe_to_ground_max", 10)
+PTG_MAXES = {fports.get("space_pipe_to_ground", "se-space-pipe-to-ground"): fports.get("space_pipe_to_ground_max", 6)}
 PIPE_EXTENT = 320
 UG_MAXES = fports.get("underground_max", {})
 
@@ -102,6 +106,28 @@ def kind(name):
     if name.endswith("-chest"): return "chest"
     return "machine"
 
+# SE placement rules, as DataProcessor::canPlaceOn (see the comment there for the SE source files).
+etype = {strip(it["id"]): it["machine"].get("entityType", "") for it in data["items"] if "machine" in it}
+SPACE_OK = {"se-casting-machine", "se-recycling-facility", "se-fuel-refinery", "se-lifesupport-facility",
+            "se-delivery-cannon", "se-delivery-cannon-weapon", "se-energy-transmitter-emitter",
+            "se-energy-transmitter-injector", "se-big-turbine", "se-compact-beacon", "se-wide-beacon",
+            "kr-fuel-refinery", "kr-electrolysis-plant", "kr-matter-plant", "kr-matter-associator", "kr-fusion-reactor",
+            "kr-stabilizer-charging-station", "kr-advanced-lab", "kr-singularity-lab", "kr-singularity-beacon",
+            "kr-research-server", "kr-quantum-computer", "kr-se-loader", "kr-se-deep-space-loader-black", "recycler"}
+
+def placeable(name, surface):
+    n = name.split("-_-")[0]
+    for suf in ("-grounded", "-spaced"):
+        if n.endswith(suf): n = n[:-len(suf)]
+    if surface != "space":
+        return not ((n.startswith("se-space-") and n != "se-space-elevator") or
+                    n in ("kr-research-server", "kr-quantum-computer", "se-fluid-burner-generator"))
+    if n.startswith(("se-space", "se-deep-space")) or "storage-tank" in n or "valve" in n or n == "beacon" or n in SPACE_OK:
+        return True
+    if any(p in n for p in ("transport-belt", "underground-belt", "splitter", "loader")) or ("pipe" in n and "heat-pipe" not in n):
+        return False
+    return etype.get(n, "") not in ("assembling-machine", "furnace", "lab", "beacon", "offshore-pump")
+
 def validate(line):
     rec = json.loads(line)
     if "skip" in rec:
@@ -134,6 +160,14 @@ def validate(line):
             if t in tiles:
                 problems.append(f"overlap at {t}: {tiles[t]['name']} / {e['name']}")
             tiles[t] = e
+
+    surface = rec.get("surface", "planet")
+    for n in sorted({e["name"] for e in ents if not placeable(e["name"], surface)}):
+        problems.append(f"{n} cannot be placed on surface {surface}")
+    if surface == "space":
+        floor = {(t["position"]["x"], t["position"]["y"]) for t in bp.get("tiles", []) if t["name"] == "se-space-platform-scaffold"}
+        off = [t for t in tiles if t not in floor]
+        if off: problems.append(f"{len(off)} entity tiles without scaffolding, e.g. {off[0]}")
 
     def step(t, d):
         dx, dy = DIRS[d]; return (t[0] + dx, t[1] + dy)
@@ -247,7 +281,7 @@ def validate(line):
             if pipe_side(t, d) and pipe_side(step(t, d), (d + 8) % 16): union(("t", t), ("t", step(t, d)))
         if e["_k"] == "ptg":
             ud = (e["_d"] + 8) % 16; cur = t
-            for _ in range(PTG_MAX):
+            for _ in range(PTG_MAXES.get(e["name"], PTG_MAX)):
                 cur = step(cur, ud); o = tiles.get(cur)
                 if o and o["_k"] == "ptg" and o["_d"] in (ud, e["_d"]):  # perpendicular ones lie on another axis
                     if o["_d"] == ud: union(("t", t), ("t", cur))
@@ -438,6 +472,17 @@ def validate(line):
             if not st["fluid"] and tuple(st["to"]) not in trace(tuple(st["from"])):
                 problems.append(f"station belt for {st['item']} from {st['from']} never reaches {st['to']}")
     slow = throughput(tiles, ents, item_at, rec, step, accepts)
+    if "tile_loads" in rec:  # layout_check with FBPG_LOADS=1: the C++ port (LoadAnalysis) must agree
+        cpp = {(x, y): (f, c) for x, y, f, c in rec["tile_loads"]}
+        py = rec["_flow"]
+        for n in set(cpp) | set(py):
+            if n not in cpp or n not in py:
+                problems.append(f"load: belt node {n} only in {'C++' if n in cpp else 'Python'}"); continue
+            f, c = cpp[n]; pf, pc = py[n]
+            if abs(f - pf) > 1e-6 * max(1, abs(pf)) or abs(c - pc) > 1e-9:
+                problems.append(f"load: {n} C++ {f:.6g}/{c:g} vs Python {pf:.6g}/{pc:g}")
+        if rec.get("pipe_segments", len(ext)) != len(ext):
+            problems.append(f"load: C++ finds {rec['pipe_segments']} pipe segments, Python {len(ext)}")
     if slow and not any("fastest belt" in w for w in rec["warnings"]):
         problems.append("belt over capacity with no warning that the line needs more than one belt can carry")
     return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"warning: {w}" for w in rec["warnings"]]
@@ -535,9 +580,11 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         down = accumulate(demand.get(it, {}), nodes, pred)  # pulled upstream
         for n in nodes: flow[n] = flow.get(n, 0) + min(up[n], down[n])
     slow = []
+    rec["_flow"] = {}  # node -> (flow, capacity), compared with the C++ loads
     for n, f in flow.items():
         e = tiles[n]
         cap = tier_speed(e["name"]) * (2 if e["_k"] == "splitter" else 1)
+        rec["_flow"][n] = (f, cap)
         if f > cap * 1.001: slow.append((f / cap, n, e["name"], f, cap))
     slow.sort(reverse=True)
     return [f"{name} at {n} carries ~{f:.1f}/s, holds {cap:g}/s" for _, n, name, f, cap in slow[:5]] +            ([f"... {len(slow) - 5} more tiles over capacity"] if len(slow) > 5 else [])

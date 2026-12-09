@@ -54,7 +54,9 @@
 // bottom of the bus, which cross other lines underground. Compact and dense:
 // external fluids come up from below the bus next to their first consumer and
 // unused by-products leave straight down through it, so no fluid row has to
-// span the whole layout. Pipe connection
+// span the whole layout. Compact and dense also hand a fluid made by one stage
+// and used only by the next straight across: the consumer's port runs under
+// its belts to the producer's line, which spans just the ports. Pipe connection
 // points come from game-json/fluid-ports.json (tools/extract_fluid_ports.py).
 //
 // Square fold (GlobalSettings::squareFold, FoldLayout.cpp): the stages are cut
@@ -102,6 +104,10 @@ struct FluidPort {
     // Compact, dense: the only port on a side with no inserters there runs its
     // line straight down that inserter column (no pipe-to-ground, no padding).
     bool inColumn = false;
+    // Compact, dense: a fluid made by one stage and used only by the next one
+    // goes straight across on a short pipe line beside the producer (no bus
+    // row). The consumer's port joins the producer's line.
+    bool local = false;
 };
 
 struct Block {
@@ -131,8 +137,11 @@ struct Block {
     // belt hopping under the chests (kBelt). Machines of different heights
     // repeat in cells of cellLen rows: perCell machines stacked from the cell
     // top (e.g. one 7-tall furnace beside two 3-tall assemblers); all stages
-    // of a chain have the same number of cells.
+    // of a chain have the same number of cells. The producer's right belt may
+    // be K too (its inserters use the rows between the chests), and stages
+    // with pipes chain when their pipes keep off the chest side.
     bool chainNext = false, chainPrev = false, kBelt = false;
+    bool kForPrev = false; // K also carries an input of the producer (its inserters share K)
     std::string chainItem; // consumer: the item its chests hold
     int chestRow0 = 0, chestRow1 = -1;
     int perCell = 1, cellLen = 0; // cellLen 0: machines stacked without gaps
@@ -158,7 +167,7 @@ struct Block {
     }
     int padPorts(int side) const {
         int n = 0;
-        for (const auto& p : fluidPorts) n += (p.side == side && !p.inColumn);
+        for (const auto& p : fluidPorts) n += (p.side == side && !p.inColumn && !(p.local && p.input));
         return n;
     }
     // Pipe lines beside a stage: 2 apart within a pair (a pipe-to-ground end
@@ -353,23 +362,29 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         t.splitter = derive("splitter", "splitter");
         return t;
     };
-    std::vector<Tier> tiers; // planet-usable belts with matching undergrounds and splitters, slowest first
+    std::vector<Tier> tiers; // belts for the surface with matching undergrounds and splitters, slowest first
     double beltSpeedOfDefault = 15.0;
     std::string defaultBelt = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
+    // Space: only space belts can be placed; deep space belts only when picked as the default.
+    const bool space = settings.surface == Surface::Space;
+    auto onSurface = [&](const std::string& name) {
+        if (!space) return name.find("space") == std::string::npos;
+        return name == "se-space-transport-belt" || (name == defaultBelt && canPlaceOn(name, Surface::Space));
+    };
     if (m_data.contains("items") && m_data["items"].is_array()) {
         for (const auto& item : m_data["items"]) {
             if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
             std::string name = stripPrefix(item.value("id", ""));
             double speed = item["belt"]["speed"].get<double>();
             if (name == defaultBelt) beltSpeedOfDefault = speed;
-            if (name.find("space") != std::string::npos || name.find("transport-belt") == std::string::npos) continue;
+            if (!onSurface(name) || name.find("transport-belt") == std::string::npos) continue;
             Tier t = tierFor(name, speed);
             if (t.underground.find(name.substr(0, name.find("transport-belt"))) == std::string::npos && name != "transport-belt") continue;
             tiers.push_back(t);
         }
     }
     std::sort(tiers.begin(), tiers.end(), [](const Tier& a, const Tier& b) { return a.speed < b.speed; });
-    if (tiers.empty()) tiers.push_back(tierFor("transport-belt", 15.0));
+    if (tiers.empty()) tiers.push_back(space ? tierFor("se-space-transport-belt", 45.0) : tierFor("transport-belt", 15.0));
     auto pickTier = [&](double need) -> Tier {
         for (const auto& t : tiers) {
             if (t.speed + 1e-9 >= beltSpeedOfDefault && t.speed + 1e-9 >= need) return t;
@@ -422,8 +437,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         int direction = 0, w = 0, h = 0;
         std::vector<FluidPort> ports;
     };
+    // `forbid` (-1 left, +1 right) keeps that side and the bottom free of pipes
+    // (chest handoffs); `want` puts one fluid's port on a side (fluid handoffs).
+    struct Want { std::string fluid; bool input = false; int side = 2; };
     auto planPorts = [&](const std::string& machine, const std::string& recipeId, const json& recipe,
-                         int w, int h, int leftNeed, int rightNeed, bool columns) -> PortPlan {
+                         int w, int h, int leftNeed, int rightNeed, bool columns, int forbid = 2,
+                         const Want& want = Want{}) -> PortPlan {
         PortPlan plan;
         if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(machine)) {
             plan.why = m_fluidPorts.contains("machines") ? "no pipe connection data for " + machine
@@ -562,6 +581,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     int nL = 0, nR = 0, nB = 0;
                     for (size_t k = 0; k < active.size(); ++k) {
                         int side = cands[k][pick[k]].first, pos = cands[k][pick[k]].second;
+                        if (forbid != 2 && (side == forbid || side == 0)) return;
+                        if (boxFluid[active[k]] == want.fluid && (boxIn[active[k]] != 0) == want.input && side != want.side) return;
                         if (side < 0) { L.insert(pos); ++nL; }
                         else if (side > 0) { R.insert(pos); ++nR; }
                         else {
@@ -601,6 +622,32 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         if (!plan.ok) plan.why = "no rotation of " + machine + " puts its pipes beside the inserters";
         return plan;
+    };
+
+    auto usePlan = [](Block& b, const PortPlan& pp) {
+        b.direction = pp.direction;
+        b.w = pp.w;
+        b.h = pp.h;
+        b.fluidPorts = pp.ports;
+        for (auto& port : b.fluidPorts) {
+            const char* side = port.input ? "in" : "out";
+            const json& recipe = *b.recipe;
+            double amount = recipe[side].contains(port.fluid) ? recipe[side][port.fluid].get<double>() : 0.0;
+            port.rate = b.craftsPerSecond * amount;
+        }
+    };
+    // Another rotation for a placed block (handoffs); keeps the port rates.
+    auto replanPorts = [&](Block& b, int leftNeed, int rightNeed, int forbid, const Want& want) {
+        PortPlan pp = planPorts(b.machine.blueprintName, b.stage->recipeId, *b.recipe,
+                                std::max(2, static_cast<int>(std::ceil(b.machine.width))),
+                                std::max(2, static_cast<int>(std::ceil(b.machine.height))),
+                                leftNeed, rightNeed, true, forbid, want);
+        if (!pp.ok) return false;
+        std::map<std::pair<std::string, bool>, double> rate;
+        for (const auto& p : b.fluidPorts) rate[{p.fluid, p.input}] = p.rate;
+        usePlan(b, pp);
+        for (auto& p : b.fluidPorts) p.rate = rate[{p.fluid, p.input}];
+        return true;
     };
 
     // ---- Blocks -----------------------------------------------------------------
@@ -667,15 +714,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 info.unpipedRecipes.push_back(stage.recipeId);
                 warnOnce(getItemName(stage.itemId) + ": fluids not piped, connect them by hand (" + pp.why + ")");
             } else {
-                b.direction = pp.direction;
-                b.w = pp.w;
-                b.h = pp.h;
-                b.fluidPorts = pp.ports;
-                for (auto& port : b.fluidPorts) {
-                    const char* side = port.input ? "in" : "out";
-                    double amount = recipe[side].contains(port.fluid) ? recipe[side][port.fluid].get<double>() : 0.0;
-                    port.rate = b.craftsPerSecond * amount;
-                }
+                usePlan(b, pp);
             }
         }
         const bool dense = settings.layoutMode >= 2;
@@ -859,19 +898,29 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         // Can producer P hand over to consumer C (next to it) through chests?
         // Fills the cell shape; P keeps its cells when it is a middle stage.
         struct Link { int a = 0, b = 0, L = 0, cells = 0; };
+        // Input belts P has without the next stage's K: A and B, or a middle
+        // stage's own K when its producer does not use it.
+        auto besideP = [](const Block& P) -> size_t { return P.chainPrev ? (P.kForPrev ? 0 : 1) : 2; };
         auto tryLink = [&](const Block& P, const Block& C, const Block* PP, int minCells, int tallest) {
             Link best;
             const std::string& item = P.stage->itemId;
+            if (!C.ingredientRate.count(item)) return best;
             if (!P.solidOutput || P.chainNext) return best;
-            if (!P.fluidPorts.empty() || !C.fluidPorts.empty() || P.h < 3 || C.h < 3) return best;
-            if (!C.ingredientRate.count(item) || consumers(item) != 1) return best;
-            if (P.groups.size() > (P.chainPrev ? 1u : 2u)) return best; // P's right side becomes the chest column
-            if (P.chainPrev && P.h != C.h) return best;                 // a middle stage's cells are fixed
-            for (const auto& g : P.groups)
-                if (g.size() != 1) return best;
+            if (P.chainPrev && !P.fluidPorts.empty()) return best;
+            for (const auto& p : P.fluidPorts) if (p.side != -1) return best;
+            for (const auto& p : C.fluidPorts) if (p.side != 1) return best;
+            if (P.h < 3 || C.h < 3) return best;
+            if (consumers(item) != 1) return best;
             int others = static_cast<int>(C.ingredientRate.size()) - 1;
             if (others > 2) return best;
-            const bool cBelt = (others == 2);
+            // P's right belt (C) is K: P may keep it when C does not need K.
+            const bool pOnK = P.groups.size() > besideP(P);
+            if (pOnK && (others == 2 || P.groups.size() > besideP(P) + 1)) return best;
+            if (P.chainPrev && P.h != C.h) return best; // a middle stage's cells are fixed
+            if (P.chainPrev)
+                for (const auto& g : P.groups)
+                    if (g.size() != 1) return best;
+            const bool cBelt = (others == 2) || pOnK;
             const double total = C.ingredientRate.at(item);
             long bestH = std::numeric_limits<long>::max();
             for (int a = 1; a <= 4; ++a)
@@ -885,7 +934,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     int r = chestRowsNeeded(total / (cells * b));
                     if (!placeChests(probe, a, P.h, b, L, r, cBelt)) continue;
                     if (!producersServed(probe, a, P.h, b, total / (cells * a))) continue;
-                    if (P.chainPrev && P.kBelt != !P.groups.empty()) {
+                    if (P.chainPrev && P.kBelt != (P.kForPrev || !P.groups.empty())) {
                         // P turns into a middle stage: its other input moves onto its K belt.
                         Block probeP = P;
                         int rp = chestRowsNeeded(P.ingredientRate.at(P.chainItem) / (cells * P.perCell));
@@ -900,6 +949,23 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 }
             return best;
         };
+        // Pipes must stay off the chest side: the producer's pipes go left, the
+        // consumer's right. Re-plans the rotation if needed (keeps port rates).
+        auto fitPorts = [&](Block& b, int forbid, int leftNeed, int rightNeed) {
+            bool ok = true;
+            for (const auto& p : b.fluidPorts) ok &= (p.side == -forbid);
+            return ok || replanPorts(b, leftNeed, rightNeed, forbid, Want{});
+        };
+        // Copies of P and C with their pipes moved off the chest side.
+        auto fitPair = [&](Block& P, Block& C) {
+            if (!P.fluidPorts.empty() && !P.chainPrev &&
+                !fitPorts(P, 1, std::min(static_cast<int>(P.groups.size()), 2), 0)) return false;
+            if (!C.fluidPorts.empty()) {
+                int others = static_cast<int>(C.ingredientRate.size()) - 1;
+                if (!fitPorts(C, -1, 0, (others >= 1 ? 1 : 0) + (C.solidOutput ? 1 : 0))) return false;
+            }
+            return true;
+        };
         // Link P -> C with shape k (counts of the chain before P already set).
         auto applyLink = [&](Block& P, Block& C, const Block* PP, const Link& k) {
             const std::string& item = P.stage->itemId;
@@ -912,10 +978,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             C.chainPrev = true;
             C.chainItem = item;
             C.pairable = P.pairable = false;
-            const bool cBelt = C.ingredientRate.size() == 3;
+            C.kForPrev = P.groups.size() > besideP(P);
+            const bool cBelt = C.ingredientRate.size() == 3 || C.kForPrev;
             regroup(C);
-            if (P.chainPrev && P.kBelt != !P.groups.empty()) {
-                P.kBelt = !P.groups.empty();
+            if (P.chainPrev && P.kBelt != (P.kForPrev || !P.groups.empty())) {
+                P.kBelt = true;
                 placeChests(P, PP->perCell, PP->h, P.perCell, P.cellLen,
                             chestRowsNeeded(P.ingredientRate.at(P.chainItem) / P.count), P.kBelt);
             }
@@ -967,6 +1034,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             Cs = resplit(Cs, n);
             std::vector<Link> links;
             for (int j = 0; j < n; ++j) {
+                if (!fitPair(Ps[j], Cs[j])) break;
                 Link l = tryLink(Ps[j], Cs[j], nullptr, 0, tallest);
                 if (!l.a) break;
                 links.push_back(l);
@@ -998,8 +1066,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             Block& C = blocks[i + 1];
             if (P.totalCount != P.count || C.totalCount != C.count) continue; // split stages: above
             const Block* PP = P.chainPrev ? &blocks[i - 1] : nullptr;
-            Link l = tryLink(P, C, PP, 0, tallest);
+            Block P2 = P, C2 = C;
+            if (!C.ingredientRate.count(P.stage->itemId) || !fitPair(P2, C2)) continue;
+            Link l = tryLink(P2, C2, PP, 0, tallest);
             if (!l.a) continue;
+            P = std::move(P2);
+            C = std::move(C2);
             // The whole chain gets l.cells cells.
             size_t s0 = i;
             while (s0 > 0 && blocks[s0].chainPrev) --s0;
@@ -1014,6 +1086,70 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
             if (blocks[bi].part == 0) part0[blocks[bi].stage] = bi;
             blocks[bi].first = part0[blocks[bi].stage];
+        }
+    }
+
+    // ---- Fluid handoffs -----------------------------------------------------------
+    // Producer P (right port) next to its only consumer C (left port), both one
+    // sub-column: C's port goes under its belts to P's line, which only spans
+    // the ports. Kept only if that pipe-to-ground reaches.
+    if (settings.layoutMode >= 1) {
+        const int reach = m_fluidPorts.value("pipe_to_ground_max", 10);
+        auto whole = [&](size_t i) {
+            return blocks[i].count == blocks[i].totalCount &&
+                   (i == 0 || blocks[i - 1].stage != blocks[i].stage) &&
+                   (i + 1 == blocks.size() || blocks[i + 1].stage != blocks[i].stage);
+        };
+        // Re-plans b's rotation so fluid f's port (in or out) is on `side`.
+        auto replan = [&](Block& b, const std::string& f, bool input, int side) {
+            int groups = static_cast<int>(b.groups.size());
+            return replanPorts(b, std::min(groups, 2), (groups == 3 ? 1 : 0) + (b.solidOutput ? 1 : 0), 2, Want{f, input, side});
+        };
+        for (size_t i = 0; i + 1 < blocks.size(); ++i) {
+            if (!whole(i) || !whole(i + 1)) continue;
+            if (blocks[i].chainNext || blocks[i + 1].chainPrev || blocks[i].pairable || blocks[i + 1].pairable) continue;
+            for (size_t pi = 0; pi < blocks[i].fluidPorts.size(); ++pi) {
+                if (blocks[i].fluidPorts[pi].input) continue;
+                const std::string f = blocks[i].fluidPorts[pi].fluid;
+                if (io && (io->exports.count(f) || io->imports.count(f))) continue;
+                int users = 0, makers = 0, ci = -1;
+                for (size_t j = 0; j < blocks.size(); ++j)
+                    for (size_t k = 0; k < blocks[j].fluidPorts.size(); ++k) {
+                        const FluidPort& q = blocks[j].fluidPorts[k];
+                        if (q.fluid != f) continue;
+                        if (q.input) { ++users; if (j == i + 1) ci = static_cast<int>(k); }
+                        else ++makers;
+                    }
+                if (users != 1 || makers != 1 || ci < 0) continue;
+                Block P = blocks[i], C = blocks[i + 1];
+                bool pLocal = false;
+                for (const auto& q : P.fluidPorts) pLocal |= q.local;
+                if (P.fluidPorts[pi].side != 1 && (pLocal || P.chainPrev || !replan(P, f, false, 1))) continue;
+                if (C.fluidPorts[ci].side != -1 && (C.chainNext || !replan(C, f, true, -1))) continue;
+                // Port indices may move with a new rotation.
+                int po = -1, co = -1;
+                for (size_t k = 0; k < P.fluidPorts.size(); ++k) if (!P.fluidPorts[k].input && P.fluidPorts[k].fluid == f) po = static_cast<int>(k);
+                for (size_t k = 0; k < C.fluidPorts.size(); ++k) if (C.fluidPorts[k].input && C.fluidPorts[k].fluid == f) co = static_cast<int>(k);
+                if (po < 0 || co < 0) continue;
+                FluidPort& out = P.fluidPorts[po];
+                // x of P's line and of C's machine, relative to P.x0 (as placed below).
+                bool trimR = !P.solidOutput && P.groups.size() < 3 && !P.chainNext;
+                int rightEnd = trimR ? 3 + P.w : 5 + P.w, kR = 0;
+                for (int k = 0; k < po; ++k) kR += (P.fluidPorts[k].side > 0 && !P.fluidPorts[k].inColumn);
+                bool outer = true; // C's pipe comes up beside the line: no other line of P further right
+                for (size_t k = po + 1; k < P.fluidPorts.size(); ++k) outer &= !(P.fluidPorts[k].side > 0 && !P.fluidPorts[k].inColumn);
+                if (!outer) continue;
+                int lineX = out.inColumn ? 3 + P.w : rightEnd + 3 + Block::lineOffset(kR);
+                C.fluidPorts[co].local = true;
+                bool trimL = C.groups.empty() && C.zoneWidth() == 0;
+                int cx0 = rightEnd + 1 + P.rightPad() + P.gap + C.zoneWidth() + C.leftPad() - (trimL ? 2 : 0);
+                if (cx0 + 2 - (lineX + 1) > reach) continue;
+                out.local = true;
+                C.fluidPorts[co].inColumn = false;
+                blocks[i] = std::move(P);
+                blocks[i + 1] = std::move(C);
+                break; // port indices of blocks[i] may have changed
+            }
         }
     }
 
@@ -1109,7 +1245,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
     for (auto& b : blocks)
         for (auto& p : b.fluidPorts)
-            if (p.input) {
+            if (p.input && !p.local) {
                 if (!fluidRow.count(p.fluid)) fluidRow[p.fluid] = newFluidRow(p.fluid, false);
                 p.row = fluidRow[p.fluid];
             }
@@ -1117,7 +1253,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     std::map<std::pair<const ProductionStage*, std::string>, int> outRow;
     for (auto& b : blocks)
         for (auto& p : b.fluidPorts)
-            if (!p.input) {
+            if (!p.input && !p.local) {
                 auto key = std::make_pair(b.stage, p.fluid);
                 auto known = outRow.find(key);
                 if (known != outRow.end()) { p.row = known->second; continue; }
@@ -1191,7 +1327,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         int kL = 0, kR = 0;
         for (auto& p : b.fluidPorts)
-            p.lineX = p.inColumn ? (p.side < 0 ? b.X(2) : b.X(3 + b.w))
+            if (p.local && p.input) { // the producer's line, just left
+                for (const auto& q : blocks[bi - 1].fluidPorts)
+                    if (q.local && q.fluid == p.fluid) p.lineX = q.lineX;
+            } else p.lineX = p.inColumn ? (p.side < 0 ? b.X(2) : b.X(3 + b.w))
                     : p.side < 0 ? b.x0 - (b.trimLeft ? 1 : 3) - Block::lineOffset(kL++)
                     : p.side > 0 ? b.rightEnd() + 3 + Block::lineOffset(kR++) : b.x0 + 3 + p.localRow;
 
@@ -1217,8 +1356,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (b.chainPrev) {
             // K carries a belt only when it must: a middle stage's one input,
             // or the second input of the last stage (the first goes on C).
-            if (b.chainNext) {
-                if (!order.empty()) b.groupColumn[order[0]] = b.X(1);
+            if (b.chainNext) { // own K unless the producer uses it, then the next stage's K
+                for (size_t k = 0; k < order.size(); ++k)
+                    b.groupColumn[order[k]] = (k == 0 && !b.kForPrev) ? b.X(1) : b.X(4 + b.w);
             } else if (order.size() == 1) {
                 b.groupColumn[order[0]] = b.X(4 + b.w);
             } else if (order.size() == 2) {
@@ -1275,7 +1415,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             tap.columnTop = b.top;
             // K belt: the stage drawing lays it between the chests; the tap
             // brings it up to just below the machines.
-            if (b.chainPrev && tap.x == b.X(1)) tap.columnTop = b.top + b.spanH();
+            if ((b.chainPrev && tap.x == b.X(1)) || (b.chainNext && tap.x == b.X(4 + b.w))) tap.columnTop = b.top + b.spanH();
             bool shared = b.pairedWithPrev && (tap.x == b.X(0) || tap.x == b.X(1));
             if (shared) {
                 // The mirrored partner (at least as tall) taps this belt.
@@ -1321,6 +1461,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (r.fluid) r.start = INT_MIN;
     for (auto& b : blocks) {
         for (auto& p : b.fluidPorts) {
+            if (p.local) continue;
             int lineTop = p.side == 0 ? b.top + b.spanH() : b.top + p.localRow;
             if (p.input) {
                 Tap tap;
@@ -1674,9 +1815,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     if (m_fluidPorts.contains("underground_max"))
         for (auto el = m_fluidPorts["underground_max"].begin(); el != m_fluidPorts["underground_max"].end(); ++el)
             undergroundMax[el.key()] = el.value().get<int>();
-    const std::string pipeName = m_fluidPorts.value("pipe", std::string("pipe"));
-    const std::string pipeToGround = m_fluidPorts.value("pipe_to_ground", std::string("pipe-to-ground"));
-    const int pipeToGroundMax = m_fluidPorts.value("pipe_to_ground_max", 10);
+    const PipeNames pipes = pipesFor(settings.surface);
+    const std::string pipeName = pipes.pipe;
+    const std::string pipeToGround = pipes.toGround;
+    const int pipeToGroundMax = pipes.toGroundMax;
 
     // ---- Entities -------------------------------------------------------------
     std::vector<BlueprintEntity> entities;
@@ -1743,7 +1885,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     const std::string chestName = exists("steel-chest") ? "steel-chest" : "iron-chest";
     // Machines and inserters. Each side of a machine has h inserter slots; the
     // busiest belt on a side gets extra inserters if one is too slow.
-    for (const auto& b : blocks) {
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const Block& b = blocks[bi];
+        const Block* next = b.chainNext ? &blocks[bi + 1] : nullptr;
+        const Block* prev = b.chainPrev ? &blocks[bi - 1] : nullptr;
         if (b.part == 0) {
             StageLayoutInfo sli;
             sli.machine = b.machine;
@@ -1821,8 +1966,21 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (size_t f = 0; f < left.size(); ++f)
                 for (int k = 0; k < nLeft[f] && slot < freeL.size(); ++k) add1(left[f].name, b.X(2), top + freeL[slot++], left[f].dir);
             slot = 0;
+            std::vector<int> rowsR = freeR, nR = nRight;
+            if (next && !right.empty()) { // the next stage's chests take some rows of the right column
+                rowsR.clear();
+                for (int y : freeR) {
+                    bool chest = false;
+                    for (int j = 0; j < next->count && !chest; ++j) {
+                        int k = top + y - next->top - next->machineOff(j);
+                        chest = k >= next->chestRow0 && k <= next->chestRow1;
+                    }
+                    if (!chest) rowsR.push_back(y);
+                }
+                nR = allocate(right, static_cast<int>(rowsR.size()));
+            }
             for (size_t f = 0; f < right.size(); ++f)
-                for (int k = 0; k < nRight[f] && slot < freeR.size(); ++k) add1(right[f].name, b.X(3 + b.w), top + freeR[slot++], right[f].dir);
+                for (int k = 0; k < nR[f] && slot < rowsR.size(); ++k) add1(right[f].name, b.X(3 + b.w), top + rowsR[slot++], right[f].dir);
             if (b.chainPrev) // chest, the inserter filling it (producer's side) and the one emptying it
                 for (int k = b.chestRow0; k <= b.chestRow1; ++k) {
                     add1(inserterName, b.X(0), top + k, Direction::West);
@@ -1846,11 +2004,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (b.chainPrev && b.kBelt) {
             // K belt: North through the whole column, hopping under each chest group.
             std::string kBeltName, kUnderground;
-            for (size_t gi = 0; gi < b.groups.size(); ++gi)
-                if (b.groupColumn[gi] == b.X(1)) {
-                    kBeltName = rows[b.groupRow[gi]].tier.belt;
-                    kUnderground = rows[b.groupRow[gi]].tier.underground;
-                }
+            for (const Block* o : {&b, prev}) // K carries this stage's input or the producer's
+                for (size_t gi = 0; gi < o->groups.size(); ++gi)
+                    if (o->groupColumn[gi] == b.X(1)) {
+                        kBeltName = rows[o->groupRow[gi]].tier.belt;
+                        kUnderground = rows[o->groupRow[gi]].tier.underground;
+                    }
             std::vector<char> chest(b.spanH(), 0);
             for (int i = 0; i < b.count; ++i)
                 for (int k = b.chestRow0; k <= b.chestRow1; ++k) chest[b.machineOff(i) + k] = 1;
@@ -1862,6 +2021,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         }
         for (const auto& p : b.fluidPorts) {
+            if (p.local && !p.input) { // handoff line: from the first port to the last, P's and C's
+                std::set<int> joins;
+                for (int i = 0; i < b.count; ++i) joins.insert(b.top + b.machineOff(i) + p.localRow);
+                for (const auto& q : blocks[bi + 1].fluidPorts)
+                    if (q.local && q.fluid == p.fluid)
+                        for (int i = 0; i < blocks[bi + 1].count; ++i) joins.insert(blocks[bi + 1].top + blocks[bi + 1].machineOff(i) + q.localRow);
+                fluidColumn(p.lineX, *joins.begin(), *joins.rbegin(), false, p.rate, joins);
+            }
             if (p.row < 0) continue;
             const int y0 = p.side == 0 ? b.top + b.spanH() : b.top + p.localRow;
             const int y1 = rows[p.row].drainDown ? busBottom : spareY(p.row);
@@ -2375,6 +2542,17 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         info.warnings.push_back("internal: " + std::to_string(info.overlaps) + " overlapping tiles in the layout");
     }
 
+    // ---- Surface ----------------------------------------------------------------
+    // Flag what the surface does not allow (the planner should not pick it).
+    {
+        std::set<std::string> bad;
+        for (const auto& e : entities)
+            if (!canPlaceOn(e.name, settings.surface)) bad.insert(e.name);
+        for (const auto& n : bad)
+            info.warnings.push_back(n + (settings.surface == Surface::Space ? ": cannot be placed in space"
+                                                                         : ": space only, cannot be placed on a planet"));
+    }
+
     // ---- Blueprint JSON -------------------------------------------------------
     json bp;
     bp["blueprint"]["item"] = "blueprint";
@@ -2398,6 +2576,18 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             e["show_in_chart"] = true;
         }
         bp["blueprint"]["entities"].push_back(e);
+    }
+    if (settings.surface == Surface::Space && !rects.empty()) {
+        // Space: scaffolding under the whole bounding box (SE tile se-space-platform-scaffold).
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        for (const Rect& r : rects) {
+            x0 = std::min(x0, r.x); y0 = std::min(y0, r.y);
+            x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
+        }
+        json tiles = json::array();
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) tiles.push_back({{"name", "se-space-platform-scaffold"}, {"position", {{"x", x}, {"y", y}}}});
+        bp["blueprint"]["tiles"] = std::move(tiles);
     }
     if (!wires.empty()) {
         // [entity, connector, entity, connector]; connector 5 = pole copper wire

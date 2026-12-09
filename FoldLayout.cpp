@@ -544,9 +544,10 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         stripSettings.maxColumnHeight = cap;
     }
 
-    const std::string pipe = m_fluidPorts.value("pipe", std::string("pipe"));
-    const std::string ptg = m_fluidPorts.value("pipe_to_ground", std::string("pipe-to-ground"));
-    const int ptgReach = m_fluidPorts.value("pipe_to_ground_max", 10);
+    const PipeNames pipes = pipesFor(settings.surface);
+    const std::string pipe = pipes.pipe;
+    const std::string ptg = pipes.toGround;
+    const int ptgReach = pipes.toGroundMax;
     auto ugReach = [&](const std::string& ug) {
         if (m_fluidPorts.contains("underground_max") && m_fluidPorts["underground_max"].contains(ug))
             return m_fluidPorts["underground_max"][ug].get<int>();
