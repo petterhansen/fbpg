@@ -15,6 +15,7 @@ Output:
             plus in_box / out_box: fluid -> 1-based box index among input (output) boxes
             when the recipe pins it (fluidbox_index)
   pipe, pipe_to_ground, pipe_to_ground_max: entities used for routing
+  space_pipe, space_pipe_to_ground, space_pipe_to_ground_max: the same in space (SE)
   underground_max: underground belt name -> max_distance
   poles:    name -> {size, supply, wire} for grid-placed electric poles that supply power
   electric: names of crafting machines and inserters that need electric power
@@ -52,11 +53,13 @@ for name, r in d.get("recipe", {}).items():
             if pinned:
                 recipes[name][key] = pinned
 
-ptg = d.get("pipe-to-ground", {}).get("pipe-to-ground", {})
-ptg_max = 10
-for pc in ptg.get("fluid_box", {}).get("pipe_connections", []):
-    if pc.get("connection_type") == "underground":
-        ptg_max = pc.get("max_underground_distance", 10)
+def ptg_reach(name, default):
+    ptg = d.get("pipe-to-ground", {}).get(name, {})
+    for pc in ptg.get("fluid_box", {}).get("pipe_connections", []):
+        if pc.get("connection_type") == "underground":
+            return pc.get("max_underground_distance", default)
+    return default
+ptg_max = ptg_reach("pipe-to-ground", 10)
 
 poles = {}
 for name, e in d.get("electric-pole", {}).items():
@@ -76,6 +79,9 @@ out = {
     "pipe": "pipe",
     "pipe_to_ground": "pipe-to-ground",
     "pipe_to_ground_max": ptg_max,
+    "space_pipe": "se-space-pipe",  # SE: plain pipes cannot be placed in space
+    "space_pipe_to_ground": "se-space-pipe-to-ground",
+    "space_pipe_to_ground_max": ptg_reach("se-space-pipe-to-ground", 6),
     "poles": poles,
     "electric": electric,
     "underground_max": {n: e.get("max_distance", 5) for n, e in d.get("underground-belt", {}).items()},
