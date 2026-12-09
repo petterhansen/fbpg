@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <iostream>
 #include "NoWheelComboBox.h"
+#include "LoadAnalysis.h"
 
 namespace {
 const char* reasonText(InputReason r) {
@@ -49,6 +50,7 @@ MainWindow::MainWindow(QWidget *parent)
                 if (s.recipeId == id) return itemLabel(s.itemId);
             return itemLabel(id);
         });
+        m_view->setLoadAnalyzer([this](const LayoutInfo& info) { return analyzeLoad(info, m_plan.stages, m_processor); });
         populateSettings();
         populateTargets();
         replan();

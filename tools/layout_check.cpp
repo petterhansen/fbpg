@@ -4,8 +4,10 @@
 //   layout_check.exe all | python tools/validate_layout.py game-json/data.json
 //   layout_check.exe item-electronic-circuit | python tools/validate_layout.py game-json/data.json --verbose
 //   layout_check.exe --list   (all target ids; tools/run_checks.py runs them in parallel)
+//   FBPG_LOADS=1 adds the C++ belt loads (LoadAnalysis); validate_layout.py compares them with its own
 
 #include "DataProcessor.h"
+#include "LoadAnalysis.h"
 #include <iostream>
 using json = nlohmann::json;
 int main(int argc, char** argv) {
@@ -44,6 +46,12 @@ int main(int argc, char** argv) {
         out["unpiped"] = info.unpipedRecipes;
         out["load"] = json::object(); // recipe -> planned machines (fractional), for throughput checks
         for (auto& s : plan.stages) out["load"][s.recipeId] = s.machinesExact;
+        if (std::getenv("FBPG_LOADS")) {
+            auto rep = analyzeLoad(info, plan.stages, p);
+            out["tile_loads"] = json::array(); // [x, y, flow, capacity] per belt node
+            for (const auto& b : rep.belts) out["tile_loads"].push_back({b.x, b.y, b.flow, b.cap});
+            out["pipe_segments"] = rep.pipeSegments;
+        }
         out["merges"] = json::array();
         for (auto& m : info.merges) out["merges"].push_back({{"tile", {m.tile.first, m.tile.second}}, {"a", m.itemA}, {"b", m.itemB}});
         std::cout << out.dump() << "\n";

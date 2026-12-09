@@ -252,6 +252,10 @@ public:
     // Get the machine info
     bool getMachineInfo(const std::string& machineId, MachineInfo& outInfo) const;
 
+    // Raw data.json and fluid-ports.json (LoadAnalysis reads them as validate_layout.py does).
+    const nlohmann::json& gameData() const { return m_data; }
+    const nlohmann::json& fluidPortData() const { return m_fluidPorts; }
+
 private:
     // One layout attempt; generateBlueprint picks the best of several.
     LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
