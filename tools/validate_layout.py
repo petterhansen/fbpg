@@ -31,6 +31,7 @@ for it in data["items"]:
     if "machine" in it and "size" in it["machine"]:
         sizes[it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]] = it["machine"]["size"]
 recipes = {r["id"]: r for r in data["recipes"]}
+item_names = {it["id"]: it.get("name", it["id"]) for it in data["items"]}
 speeds = {}  # machine -> crafting speed
 belt_speed = {}  # belt name -> items/s (both lanes)
 for it in data["items"]:
@@ -424,7 +425,11 @@ def validate(line):
     if stations:
         unload_from = {tuple(st["from"]) for st in stations if not st["loading"]}
         for c in rec["connections"] + fluid_conns:
-            if c["external"] and tuple(c["from"]) not in unload_from and not any("Train station" in w for w in rec["warnings"]):
+            # a warning names an unrouted input (ASCII only: pipes on Windows mangle the rest)
+            ascii_ = lambda t: "".join(ch for ch in t if ord(ch) < 128)
+            named = ascii_(f" for {item_names.get(c['item'], c['item'])};")
+            if c["external"] and tuple(c["from"]) not in unload_from and \
+               not any(w.startswith("Train station") and named in ascii_(w) for w in rec["warnings"]):
                 problems.append(f"input {c['item']} at {c['from']} is not fed from a station")
         for st in stations:
             if not st["fluid"] and tuple(st["to"]) not in trace(tuple(st["from"])):

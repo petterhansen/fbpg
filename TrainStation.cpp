@@ -258,6 +258,9 @@ std::vector<Piece> routeOnce(const Board& B, const std::vector<char>& ban, const
         }
         goal = goalFrom;
     } else if (goal < 0) {
+        if (std::getenv("FBPG_TRAIN_DEBUG"))
+            std::cerr << "route " << R.sx << "," << R.sy << " -> " << R.gx << "," << R.gy << " failed after " << expanded
+                      << " (start flags " << int(B.f(R.sx, R.sy)) << ", goal flags " << int(B.f(R.gx, R.gy)) << ")\n";
         return {};
     } else {
         int cell = goal / 4;
@@ -686,6 +689,13 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
         reserve(f->sx, f->sy, 0);
         reserve(f->gx, f->gy, 0);
         auto path = route(B, reserved, R);
+        if (path.empty() && !f->fluid) { // longer hops with the longest-reaching undergrounds
+            for (const auto& t : tiers) {
+                int reach = ugMax.count(t.ug) ? ugMax[t.ug] : 5;
+                if (reach > R.ugReach) { R.ug = t.ug; R.ugReach = reach; }
+            }
+            if (R.ug != tier.ug) path = route(B, reserved, R);
+        }
         if (path.empty()) {
             info.warnings.push_back("Train station: no room to lay the " + std::string(f->fluid ? "pipe" : "belt") + " for " +
                                     getItemName(f->item) + "; connect it by hand");
