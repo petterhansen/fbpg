@@ -226,6 +226,8 @@ public:
     bool getMachineInfo(const std::string& machineId, MachineInfo& outInfo) const;
 
 private:
+    // One layout attempt; generateBlueprint picks the best of several.
+    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains);
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     
