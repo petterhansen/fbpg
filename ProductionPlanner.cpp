@@ -117,6 +117,15 @@ std::string DataProcessor::getItemName(const std::string& itemId) const {
     return it != m_itemNames.end() ? it->second : stripPrefix(itemId);
 }
 
+bool DataProcessor::getItemIcon(const std::string& itemId, IconCoords& out) const {
+    auto ref = m_itemIconRef.find(itemId);
+    if (ref == m_itemIconRef.end()) return false;
+    auto it = m_icons.find(ref->second);
+    if (it == m_icons.end()) return false;
+    out = it->second;
+    return true;
+}
+
 std::string DataProcessor::getRecipeName(const std::string& recipeId) const {
     auto it = m_recipes.find(recipeId);
     if (it != m_recipes.end() && it->second.contains("name") && it->second["name"].is_string()) {

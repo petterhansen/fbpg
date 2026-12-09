@@ -9,6 +9,8 @@
 #include <QThreadPool>
 #include <QSplitter>
 #include <cmath>
+#include <climits>
+#include <QTimer>
 #include <iostream>
 #include "NoWheelComboBox.h"
 
@@ -36,6 +38,17 @@ MainWindow::MainWindow(QWidget *parent)
 
     if (m_processor.loadData("e:/Projects/FBPG/game-json/data.json")) {
         m_view->loadSpritesheet("e:/Projects/FBPG/game-json/icons.png");
+        // Machines show what their recipe makes (the plan's step for that recipe).
+        m_view->setIconLookup([this](const std::string& recipe, IconCoords& c) {
+            for (const auto& s : m_plan.stages)
+                if (s.recipeId == recipe) return m_processor.getItemIcon(s.itemId, c);
+            return m_processor.getItemIcon(recipe, c); // an item or fluid id
+        });
+        m_view->setNameLookup([this](const std::string& id) {
+            for (const auto& s : m_plan.stages)
+                if (s.recipeId == id) return itemLabel(s.itemId);
+            return itemLabel(id);
+        });
         populateSettings();
         populateTargets();
         replan();
@@ -201,20 +214,26 @@ void MainWindow::setupUi() {
     leftDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
     addDockWidget(Qt::LeftDockWidgetArea, leftDock);
 
-    // ---- Export ----
-    QDockWidget* bottomDock = new QDockWidget("Export", this);
+    // ---- Export: one row under the view ----
+    QDockWidget* bottomDock = new QDockWidget("Blueprint", this);
     QWidget* bottomWidget = new QWidget();
-    QVBoxLayout* bottomLayout = new QVBoxLayout(bottomWidget);
-    m_blueprintOutput = new QTextEdit();
+    QHBoxLayout* bottomLayout = new QHBoxLayout(bottomWidget);
+    bottomLayout->setContentsMargins(6, 4, 6, 6);
+    m_layoutInfoLabel = new QLabel();
+    m_layoutInfoLabel->setToolTip("Layout view: drag to pan, wheel to zoom, F or double-click to fit");
+    bottomLayout->addWidget(m_layoutInfoLabel);
+    m_blueprintOutput = new QLineEdit();
     m_blueprintOutput->setReadOnly(true);
-    bottomLayout->addWidget(m_blueprintOutput);
-    QPushButton* copyBtn = new QPushButton("Copy to Clipboard");
-    connect(copyBtn, &QPushButton::clicked, this, &MainWindow::onCopyClicked);
-    bottomLayout->addWidget(copyBtn);
+    m_blueprintOutput->setPlaceholderText("No blueprint");
+    bottomLayout->addWidget(m_blueprintOutput, 1);
+    m_copyButton = new QPushButton("Copy blueprint");
+    m_copyButton->setDefault(true);
+    m_copyButton->setMinimumWidth(130);
+    connect(m_copyButton, &QPushButton::clicked, this, &MainWindow::onCopyClicked);
+    bottomLayout->addWidget(m_copyButton);
     bottomDock->setWidget(bottomWidget);
     bottomDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
     addDockWidget(Qt::BottomDockWidgetArea, bottomDock);
-    resizeDocks({bottomDock}, {170}, Qt::Vertical);
 }
 
 void MainWindow::populateSettings() {
@@ -471,7 +490,8 @@ void MainWindow::showAlternatives(const std::vector<PlanAlternative>& alternativ
 
 void MainWindow::generateLayout() {
     if (!m_plan.valid) {
-        m_blueprintOutput->setPlainText(QString::fromStdString(m_plan.error));
+        m_blueprintOutput->setText(QString::fromStdString(m_plan.error));
+        m_layoutInfoLabel->clear();
         m_view->setGridAndEntities(LayoutInfo{});
         m_warningsLabel->hide();
         return;
@@ -488,21 +508,43 @@ void MainWindow::generateLayout() {
     settings.squareFold = m_settingsFoldCheck->isChecked();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
 
+    QApplication::setOverrideCursor(Qt::WaitCursor); // the square fold can take a few seconds
     LayoutInfo info = m_processor.generateBlueprint(m_plan.stages, selections, settings);
-    m_blueprintOutput->setPlainText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
-    m_view->setGridAndEntities(info);
+    QApplication::restoreOverrideCursor();
+    m_blueprintOutput->setText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
+    m_blueprintOutput->setCursorPosition(0);
+    m_copyButton->setText("Copy blueprint");
+
+    // Refit the view for a new target or layout options; keep the view on smaller edits.
+    QString key = QString::fromStdString(m_plan.targetItem) + "|" + QString::number(settings.layoutMode) + "|" +
+                  QString::number(settings.squareFold);
+    m_view->setGridAndEntities(info, key != m_lastLayoutKey);
+    m_lastLayoutKey = key;
+
+    if (info.footprints.empty()) {
+        m_layoutInfoLabel->clear();
+    } else {
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        for (const auto& f : info.footprints) {
+            x0 = std::min(x0, f[0]);
+            y0 = std::min(y0, f[1]);
+            x1 = std::max(x1, f[0] + f[2]);
+            y1 = std::max(y1, f[1] + f[3]);
+        }
+        m_layoutInfoLabel->setText(QString("<b>%1 × %2</b> tiles · %3 entities").arg(x1 - x0).arg(y1 - y0).arg(info.entities.size()));
+    }
 
     // Things the layout could not connect (fluids, >3 ingredients, loops).
     if (info.warnings.empty()) {
         m_warningsLabel->hide();
     } else {
         QStringList lines;
-        const int shown = 6;
+        const int shown = 3; // the rest in the tooltip; the steps need the room
         for (int i = 0; i < static_cast<int>(info.warnings.size()) && i < shown; ++i) {
             lines << QString::fromStdString(info.warnings[i]);
         }
         if (static_cast<int>(info.warnings.size()) > shown) {
-            lines << QString("… and %1 more").arg(info.warnings.size() - shown);
+            lines << QString("… and %1 more (hover to see all)").arg(info.warnings.size() - shown);
         }
         QStringList all;
         for (const auto& w : info.warnings) all << QString::fromStdString(w);
@@ -513,5 +555,7 @@ void MainWindow::generateLayout() {
 }
 
 void MainWindow::onCopyClicked() {
-    QApplication::clipboard()->setText(m_blueprintOutput->toPlainText());
+    QApplication::clipboard()->setText(m_blueprintOutput->text());
+    m_copyButton->setText("Copied ✓");
+    QTimer::singleShot(1500, m_copyButton, [b = m_copyButton] { b->setText("Copy blueprint"); });
 }

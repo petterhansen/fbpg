@@ -46,6 +46,7 @@ bool DataProcessor::loadData(const std::string& filePath) {
         m_recipes.clear();
         m_machines.clear();
         m_icons.clear();
+        m_itemIconRef.clear();
         m_itemNames.clear();
 
         if (m_data.contains("icons") && m_data["icons"].is_array()) {
@@ -64,6 +65,7 @@ bool DataProcessor::loadData(const std::string& filePath) {
                 if (item.contains("id")) {
                     std::string id = item["id"].get<std::string>();
                     m_itemNames[id] = item.value("name", stripPrefix(id));
+                    if (item.contains("icon") && item["icon"].is_string()) m_itemIconRef[id] = item["icon"].get<std::string>();
                     if (id.find("transport-belt") != std::string::npos) {
                         m_availableBelts.push_back(stripPrefix(id));
                     }

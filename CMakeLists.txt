@@ -43,7 +43,11 @@ add_executable(FactorioBlueprintGenerator
     ProductionPlanner.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    resources/resources.qrc
 )
+if(WIN32)
+    target_sources(FactorioBlueprintGenerator PRIVATE resources/app.rc)
+endif()
 
 target_link_libraries(FactorioBlueprintGenerator PRIVATE
     Qt6::Core

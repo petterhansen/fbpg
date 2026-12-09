@@ -9,6 +9,8 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QTextEdit>
+#include <QLineEdit>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
 #include <QTabWidget>
@@ -76,7 +78,10 @@ private:
     QCheckBox* m_settingsFoldCheck = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
 
-    QTextEdit* m_blueprintOutput = nullptr;
+    QLineEdit* m_blueprintOutput = nullptr;
+    QLabel* m_layoutInfoLabel = nullptr;  // size and entity count of the shown layout
+    QPushButton* m_copyButton = nullptr;
+    QString m_lastLayoutKey;              // target + layout options: refit the view when it changes
     QTimer m_replanTimer;
 
     // Planner state

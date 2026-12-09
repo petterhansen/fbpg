@@ -219,6 +219,7 @@ public:
     std::vector<std::string> getTargetItems() const;
     std::string getItemName(const std::string& itemId) const;
     std::string getRecipeName(const std::string& recipeId) const;
+    bool getItemIcon(const std::string& itemId, IconCoords& out) const; // pixel position of its 64 px sprite
     // Recipes that make the item (net positive output), visible ones first.
     std::vector<std::string> getRecipesForItem(const std::string& itemId, bool includeHidden) const;
     bool isRawItem(const std::string& itemId) const { return m_rawItems.count(itemId) > 0; }
@@ -265,6 +266,7 @@ private:
     std::unordered_set<std::string> m_rawItems;
     std::unordered_map<std::string, MachineInfo> m_machines;
     std::unordered_map<std::string, IconCoords> m_icons;
+    std::unordered_map<std::string, std::string> m_itemIconRef; // item/fluid id -> its "icons" entry
     
     std::vector<std::string> m_availableBelts;
     std::vector<std::string> m_availableInserters;

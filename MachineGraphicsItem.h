@@ -3,17 +3,16 @@
 #include <QGraphicsRectItem>
 #include <QPixmap>
 #include <QColor>
-#include "DataProcessor.h"
 
+// A machine: a coloured box with an icon (what it makes, or the machine).
 class MachineGraphicsItem : public QGraphicsRectItem {
 public:
-    MachineGraphicsItem(const MachineInfo& info, const QPixmap* spriteSheet, qreal x, qreal y, qreal width, qreal height, QGraphicsItem* parent = nullptr);
+    MachineGraphicsItem(const QRectF& rect, const QColor& color, const QPixmap& icon, QGraphicsItem* parent = nullptr);
 
 protected:
     void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override;
 
 private:
-    MachineInfo m_info;
-    const QPixmap* m_spriteSheet;
-    QColor getCategoryColor(const std::string& category) const;
+    QColor m_color;
+    QPixmap m_icon;
 };
