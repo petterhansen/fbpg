@@ -43,6 +43,7 @@ import os
 _fp = os.path.join(os.path.dirname(sys.argv[1]), "fluid-ports.json")
 fports = json.load(open(_fp, encoding="utf-8")) if os.path.exists(_fp) else {"machines": {}, "recipes": {}}
 PTG_MAX = fports.get("pipe_to_ground_max", 10)
+PIPE_EXTENT = 320
 UG_MAXES = fports.get("underground_max", {})
 
 def box_fluids(machine, recipe_id):
@@ -79,11 +80,12 @@ def strip(i):
     return i
 
 POLES = fports.get("poles", {})
-ELECTRIC = set(fports.get("electric", []))
+ELECTRIC = set(fports.get("electric", [])) | {"pump", "kr-steel-pump"}
 
 def kind(name):
     if name in POLES: return "pole"
     if name == "display-panel": return "label"
+    if name in ("pump", "kr-steel-pump"): return "pump"
     if "pipe-to-ground" in name: return "ptg"
     if name.endswith("pipe") or name == "pipe": return "pipe"
     if "underground-belt" in name: return "ug"
@@ -107,6 +109,8 @@ def validate(line):
         if k == "splitter":
             occ = [(math.floor(x), math.floor(y) - 1), (math.floor(x), math.floor(y))] if d in (4, 12) else \
                   [(math.floor(x) - 1, math.floor(y)), (math.floor(x), math.floor(y))]
+        elif k == "pump":  # 1x2 along its direction
+            occ = [(math.floor(x - 1), math.floor(y)), (math.floor(x), math.floor(y))] if d in (4, 12) else                   [(math.floor(x), math.floor(y - 1)), (math.floor(x), math.floor(y))]
         elif k == "pole":
             sz = POLES[e["name"]]["size"]
             occ = [(math.floor(x - sz / 2) + i, math.floor(y - sz / 2) + j) for i in range(sz) for j in range(sz)]
@@ -220,6 +224,26 @@ def validate(line):
                 if o and o["_k"] == "ptg" and o["_d"] in (ud, e["_d"]):  # perpendicular ones lie on another axis
                     if o["_d"] == ud: union(("t", t), ("t", cur))
                     break
+    # Factorio 2.0: a pipe network (pumps split them; machines too) must fit
+    # in a 320x320 box, or it carries no fluid ("pipeline overextended").
+    ext = {}
+    for t, e in tiles.items():
+        if e["_k"] not in ("pipe", "ptg"): continue
+        r = find(("t", t)); b = ext.get(r)
+        ext[r] = [t[0], t[1], t[0], t[1]] if b is None else [min(b[0], t[0]), min(b[1], t[1]), max(b[2], t[0]), max(b[3], t[1])]
+    for r, b in ext.items():
+        side = max(b[2] - b[0], b[3] - b[1]) + 1
+        if side > PIPE_EXTENT and not any("pump" in w for w in rec["warnings"]): problems.append(f"pipe network from {tuple(b[:2])} to {tuple(b[2:])} spans {side} tiles, over the {PIPE_EXTENT} limit")
+    # Pumps pass fluid on (one way): join what is behind to what is in front.
+    for e in ents:
+        if e["_k"] != "pump": continue
+        a, b = sorted(e["_occ"])
+        dx, dy = DIRS[e["_d"]]
+        back, front = (a, b) if (b[0] - a[0], b[1] - a[1]) == (dx, dy) else (b, a)
+        bt, ft = (back[0] - dx, back[1] - dy), (front[0] + dx, front[1] + dy)
+        if pipe_side(bt, e["_d"]) and pipe_side(ft, (e["_d"] + 8) % 16): union(("t", bt), ("t", ft))
+        elif not pipe_side(bt, e["_d"]) or not pipe_side(ft, (e["_d"] + 8) % 16):
+            problems.append(f"pump at {a}: not between two pipes")
     ports = []  # (node, kind, fluid, machine tile)
     for e in ents:
         if e["_k"] != "machine" or "recipe" not in e: continue

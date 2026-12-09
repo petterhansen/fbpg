@@ -1671,6 +1671,33 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (ic != m_icons.end()) e.beltIcons.push_back(ic->second);
     };
 
+    // A vertical fluid pipe from y0 to y1, with pumps if it is tall (Factorio 2.0:
+    // each pipe network must fit in 320 tiles). Pumps point the way the fluid
+    // flows and keep off the ends and the rows in `joins`, where something
+    // connects from the side. Crossing rows pass underneath, so they don't mind.
+    auto fluidColumn = [&](int x, int y0, int y1, bool up, double rate, const std::set<int>& joins) {
+        std::set<int> pumpAt;
+        auto ok = [&](int y) { return y > y0 && y + 1 < y1 && !joins.count(y) && !joins.count(y + 1); };
+        int last = y0;
+        while (y1 - last > 240) {
+            int pick = INT_MIN;
+            for (int y = last + 240; y > last + 40 && pick == INT_MIN; --y)
+                if (ok(y)) pick = y;
+            if (pick == INT_MIN) break;
+            pumpAt.insert(pick);
+            last = pick + 1;
+        }
+        const std::string pumpName = rate > 1200 && exists("kr-steel-pump") ? "kr-steel-pump" : "pump";
+        for (int y = y0; y <= y1; ++y) {
+            if (pumpAt.count(y)) {
+                add(pumpName, x + 0.5, y + 1.0, up ? Direction::North : Direction::South, x, y, 1, 2);
+                ++y;
+            } else {
+                add1(pipeName, x, y, Direction::North);
+            }
+        }
+    };
+
     const std::string chestName = exists("steel-chest") ? "steel-chest" : "iron-chest";
     // Machines and inserters. Each side of a machine has h inserter slots; the
     // busiest belt on a side gets extra inserters if one is too slow.
@@ -1794,8 +1821,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         for (const auto& p : b.fluidPorts) {
             if (p.row < 0) continue;
-            column(pipeName, p.lineX, p.side == 0 ? b.top + b.spanH() : b.top + p.localRow,
-                   rows[p.row].drainDown ? busBottom : spareY(p.row), Direction::North);
+            const int y0 = p.side == 0 ? b.top + b.spanH() : b.top + p.localRow;
+            const int y1 = rows[p.row].drainDown ? busBottom : spareY(p.row);
+            std::set<int> joins; // where the machines' pipes-to-ground come up
+            if (p.side != 0)
+                for (int i = 0; i < b.count; ++i) joins.insert(b.top + b.machineOff(i) + p.localRow);
+            fluidColumn(p.lineX, y0, y1, p.input, p.rate, joins);
             if (p.side == 0 || p.inColumn) continue;
             if (std::abs((p.side > 0 ? p.lineX - 1 : p.lineX + 1) - (p.side > 0 ? b.x0 + 3 + b.w : b.x0 + 2)) > pipeToGroundMax)
                 info.warnings.push_back("internal: pipe-to-ground too long at x=" + std::to_string(p.lineX));
@@ -1827,7 +1858,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (const auto& t : row.taps) conn.to.push_back({t.x, t.columnTop});
         add1(pipeName, row.start, rowY(r), Direction::North);
         if (row.fromBelow) {
-            column(pipeName, row.start, rowY(r) + 1, busBottom, Direction::North);
+            fluidColumn(row.start, rowY(r) + 1, busBottom, true, row.rate, {});
             conn.from = {row.start, busBottom};
             addLabel(row.item, row.rate, row.start, busBottom + 1, "");
         } else if (row.imported) {
@@ -1835,8 +1866,56 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         } else if (row.external) {
             addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
         }
+        // Pumps cut the row into pipe networks Factorio 2.0 lets flow: each must
+        // fit in a 320-tile box. Rows run east from their source; a pump may not
+        // sit between a consumer and a producer that joins further east. Fold
+        // strips also get one next to each strip port, so the transfer routes
+        // between strips are networks of their own.
+        std::set<int> pumpAt; // west tile of each pump
+        {
+            int lastJoin = INT_MIN, firstTap = INT_MAX;
+            for (const auto& j : row.fluidJoins) lastJoin = std::max(lastJoin, j.first);
+            for (const auto& t : row.taps) firstTap = std::min(firstTap, t.x);
+            auto ok = [&](int x) {
+                if (x <= row.start || x + 1 >= end) return false;
+                for (int t = x - 1; t <= x + 2; ++t)
+                    if (blockedRun(t, r, keep)) return false;
+                if (keep.count(x) || keep.count(x + 1)) return false;
+                if (lastJoin > x && firstTap < x) return false; // would cut a consumer off from a producer east of it
+                return true;
+            };
+            constexpr int kSpan = 240; // pipe run per network, leaving room for the vertical taps
+            int last = row.start, long_ = 0; // longest stretch left without a pump
+            if (row.imported)
+                for (int x = row.start + 1; x <= row.start + 40; ++x)
+                    if (ok(x)) { pumpAt.insert(x); last = x + 1; break; }
+            while (end - last > kSpan) {
+                int pick = INT_MIN;
+                for (int x = last + kSpan; x > last + 40 && pick == INT_MIN; --x)
+                    if (ok(x)) pick = x;
+                for (int x = last + kSpan + 1; x < end && pick == INT_MIN; ++x)
+                    if (ok(x)) pick = x;
+                if (pick == INT_MIN) break;
+                if (pick - last > 300) long_ = std::max(long_, pick - last);
+                pumpAt.insert(pick);
+                last = pick + 1;
+            }
+            if (end - last > 300) long_ = std::max(long_, end - last);
+            if (long_ > 0)
+                info.warnings.push_back(getItemName(row.item) + ": pipe runs " + std::to_string(long_) +
+                                        " tiles with no place for a pump; Factorio 2.0 needs one at least every 320 tiles");
+            if (row.exportRight && end - last > 40) // none near the port yet
+                for (int x = end - 2; x > last + 1 && x > end - 40; --x)
+                    if (ok(x)) { pumpAt.insert(x); break; }
+        }
+        const std::string pumpName = row.rate > 1200 && exists("kr-steel-pump") ? "kr-steel-pump" : "pump";
         int runStart = INT_MIN;
         for (int x = row.start + 1; x <= end; ++x) {
+            if (pumpAt.count(x)) {
+                add(pumpName, x + 1.0, rowY(r) + 0.5, Direction::East, x, rowY(r), 2, 1);
+                ++x;
+                continue;
+            }
             if (blockedRun(x, r, keep)) {
                 if (runStart == INT_MIN) runStart = x;
                 continue;
@@ -2062,6 +2141,8 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         std::set<std::string> electric;
         if (m_fluidPorts.contains("electric"))
             for (const auto& n : m_fluidPorts["electric"]) electric.insert(n.get<std::string>());
+        electric.insert("pump");
+        electric.insert("kr-steel-pump");
         if (poleName.empty() || electric.empty()) {
             info.warnings.push_back("Power: no pole data (game-json/fluid-ports.json); place electric poles by hand");
         } else {

@@ -323,6 +323,104 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
     return out;
 }
 
+// Factorio 2.0 stops a pipe network that does not fit in 320x320 tiles. Put a
+// pump (two tiles, pointing downstream) into the path whenever the stretch
+// since the last one would get wider than `span`: on two plain pipes in line,
+// or at the end of a pipe-to-ground hop shortened by two tiles where those are
+// free. The path runs from the import back to the export; fluid flows the
+// other way.
+std::vector<Placed> withPumps(const std::vector<Placed>& path, const std::string& pipe, const std::string& pump,
+                              const std::function<bool(int, int)>& freeTile, bool& complete, int span = 230) {
+    complete = true;
+    std::vector<Placed> f(path.rbegin(), path.rend());
+    const int n = static_cast<int>(f.size());
+    auto plain = [&](int i) { return i >= 1 && i < n - 1 && f[i].name == pipe; };
+    auto dirOf = [&](int a, int b, int& dx, int& dy) { // unit direction a -> b, if in line
+        dx = (f[b].x > f[a].x) - (f[b].x < f[a].x);
+        dy = (f[b].y > f[a].y) - (f[b].y < f[a].y);
+        return (dx == 0) != (dy == 0);
+    };
+    auto adjacent = [&](int a, int b, int dx, int dy) { return f[b].x - f[a].x == dx && f[b].y - f[a].y == dy; };
+    // 1: pump on f[j], f[j+1]. 2: f[j] is a hop's exit; move it back two tiles, pump on the two freed.
+    auto spot = [&](int j) {
+        if (j < 1 || j + 1 >= n) return 0;
+        int dx, dy;
+        if (plain(j) && plain(j + 1) && j + 2 < n && dirOf(j, j + 1, dx, dy) && adjacent(j, j + 1, dx, dy) &&
+            adjacent(j - 1, j, dx, dy) && adjacent(j + 1, j + 2, dx, dy))
+            return 1;
+        if (f[j].name != pipe && f[j - 1].name == f[j].name && !f[j].ugType.size() && dirOf(j - 1, j, dx, dy) &&
+            std::abs(f[j].x - f[j - 1].x) + std::abs(f[j].y - f[j - 1].y) >= 3 && adjacent(j, j + 1, dx, dy) &&
+            freeTile(f[j].x - dx, f[j].y - dy) && freeTile(f[j].x - 2 * dx, f[j].y - 2 * dy))
+            return 2;
+        return 0;
+    };
+    std::vector<std::pair<int, int>> pumps; // (index, kind)
+    int start = 0;
+    // A long route also gets a pump near each end, so it never joins the rows
+    // it links into one network (their own pumps may be far from the ports).
+    int bx0 = INT_MAX, by0 = INT_MAX, bx1 = INT_MIN, by1 = INT_MIN;
+    for (const auto& p : f) { bx0 = std::min(bx0, p.x); bx1 = std::max(bx1, p.x); by0 = std::min(by0, p.y); by1 = std::max(by1, p.y); }
+    const bool longRoute = n > 0 && std::max(bx1 - bx0, by1 - by0) >= 60;
+    if (longRoute)
+        for (int j = 1; j < std::min(n - 1, 40); ++j)
+            if (int kind = spot(j)) { pumps.push_back({j, kind}); start = kind == 1 ? j + 1 : j; break; }
+    int x0 = f.empty() ? 0 : f[start].x, x1 = x0, y0 = f.empty() ? 0 : f[start].y, y1 = y0;
+    for (int i = start; i < n; ++i) {
+        x0 = std::min(x0, f[i].x); x1 = std::max(x1, f[i].x);
+        y0 = std::min(y0, f[i].y); y1 = std::max(y1, f[i].y);
+        if (std::max(x1 - x0, y1 - y0) < span) continue;
+        int pick = -1, kind = 0;
+        for (int j = i - 1; j > start + 1 && pick < 0; --j)
+            if ((kind = spot(j))) pick = j;
+        for (int j = i; j < n && pick < 0; ++j)
+            if ((kind = spot(j))) pick = j;
+        if (pick < 0) { complete = false; break; }
+        { // a spot found only past the span still leaves this stretch too long
+            int sx0 = f[start].x, sx1 = sx0, sy0 = f[start].y, sy1 = sy0;
+            for (int j = start; j <= pick + 1 && j < n; ++j) {
+                sx0 = std::min(sx0, f[j].x); sx1 = std::max(sx1, f[j].x);
+                sy0 = std::min(sy0, f[j].y); sy1 = std::max(sy1, f[j].y);
+            }
+            if (std::max(sx1 - sx0, sy1 - sy0) > 300) complete = false;
+        }
+        pumps.push_back({pick, kind});
+        start = kind == 1 ? pick + 1 : pick;
+        i = start;
+        x0 = x1 = f[i].x; y0 = y1 = f[i].y;
+    }
+    if (longRoute && complete) {
+        bool tail = false;
+        for (int j = n - 3; j > start + 1 && j > n - 40 && !tail; --j)
+            if (int kind = spot(j)) { pumps.push_back({j, kind}); tail = true; }
+        if (pumps.empty() || !tail) complete = false;
+    }
+    if (std::getenv("FBPG_FOLD_DEBUG")) {
+        std::cerr << "PUMPS n=" << n << " box " << bx0 << "," << by0 << "-" << bx1 << "," << by1 << " complete " << complete << " at";
+        for (auto& p : pumps) std::cerr << " " << f[p.first].x << "," << f[p.first].y << "/" << p.second;
+        std::cerr << std::endl;
+    }
+    if (pumps.empty()) return path;
+    std::vector<Placed> out;
+    size_t pi = 0;
+    for (int i = 0; i < n; ++i) {
+        if (pi < pumps.size() && pumps[pi].first == i) {
+            int dx, dy;
+            const int kind = pumps[pi++].second;
+            if (kind == 1) dirOf(i, i + 1, dx, dy);
+            else dirOf(i - 1, i, dx, dy);
+            int dir = dx > 0 ? Direction::East : dx < 0 ? Direction::West : dy > 0 ? Direction::South : Direction::North;
+            int ax = kind == 1 ? f[i].x : f[i].x - dx, ay = kind == 1 ? f[i].y : f[i].y - dy; // the pump's tiles: a, a + d
+            int bx = ax + dx, by = ay + dy;
+            if (kind == 2) out.push_back({f[i].name, f[i].x - 2 * dx, f[i].y - 2 * dy, f[i].dir, ""});
+            out.push_back({pump, std::min(ax, bx), std::min(ay, by), dir, ""});
+            if (kind == 1) ++i;
+        } else {
+            out.push_back(f[i]);
+        }
+    }
+    return out;
+}
+
 // A* may lay a path across itself (same tile, other direction); ban the
 // tiles of such a loop and try again.
 std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPort& to, bool fluid,
@@ -598,12 +696,15 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         auto place = [&](const Placed& p) {
             BlueprintEntity e{};
             e.name = p.name;
-            e.x = p.x + 0.5;
-            e.y = p.y + 0.5;
+            const bool pump = p.name == "pump";
+            const bool across = p.dir == Direction::East || p.dir == Direction::West;
+            const int w = pump && across ? 2 : 1, h = pump && !across ? 2 : 1;
+            e.x = p.x + w / 2.0;
+            e.y = p.y + h / 2.0;
             e.direction = p.dir;
             e.undergroundType = p.ugType;
             out.entities.push_back(e);
-            std::array<int, 4> f{p.x, p.y, 1, 1};
+            std::array<int, 4> f{p.x, p.y, w, h};
             out.footprints.push_back(f);
             B.addEntity(e, f);
         };
@@ -836,6 +937,13 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                     std::cerr << "FOLD routed " << ex.item << " " << ex.x << "," << ex.y << " -> " << im.x << "," << im.y << ":";
                     for (const auto& p : path) std::cerr << " " << p.x << "," << p.y;
                     std::cerr << std::endl;
+                }
+                if (ex.fluid) {
+                    bool complete = true;
+                    path = withPumps(path, pipe, "pump", [&](int x, int y) { return B.in(x, y) && !(B.f(x, y) & Board::Occupied); }, complete);
+                    if (!complete)
+                        out.warnings.push_back("Square fold: the " + ex.item.substr(ex.item.find('-') + 1) +
+                                               " pipe between strips has no room for a pump; Factorio 2.0 needs one at least every 320 tiles, add it by hand");
                 }
                 for (const auto& p : path) place(p);
             }
