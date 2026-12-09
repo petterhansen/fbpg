@@ -106,12 +106,18 @@ struct Block {
     // Chest handoff (compact, dense): a stage whose whole output goes to the
     // next stage hands it over through chests instead of the bus:
     //   [A][B][insL][producer][ins][K][ins][consumer][insR][C][Out]
-    // K is the consumer's B column: a chest beside each machine pair (local
+    // K is the consumer's B column: chests beside each consumer machine (local
     // rows chestRow0..chestRow1) and, when the consumer has a belt there, a
-    // belt hopping under the chests (kBelt). Both stages have the same count.
+    // belt hopping under the chests (kBelt). Machines of different heights
+    // repeat in cells of cellLen rows: perCell machines stacked from the cell
+    // top (e.g. one 7-tall furnace beside two 3-tall assemblers); all stages
+    // of a chain have the same number of cells.
     bool chainNext = false, chainPrev = false, kBelt = false;
     std::string chainItem; // consumer: the item its chests hold
     int chestRow0 = 0, chestRow1 = -1;
+    int perCell = 1, cellLen = 0; // cellLen 0: machines stacked without gaps
+    int machineOff(int i) const { return cellLen ? (i / perCell) * cellLen + (i % perCell) * h : i * h; }
+    int spanH() const { return cellLen ? (count / perCell) * cellLen : count * h; }
     int gap = kStageGap;
     // Column `local` of the normal order [A B insL machine.. insR C Out] -> x.
     int X(int local) const { return mirror ? x0 + 5 + w - local : x0 + local; }
@@ -731,58 +737,105 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
             return n;
         };
-        auto chestRowsFor = [&](const Block& c, double perMachine, bool belt) {
-            int need = std::max(1, static_cast<int>(std::ceil(perMachine / normalRate - 1e-9)));
-            int room = c.h - (belt ? 2 : 0);
-            return need <= room ? need : -1;
+        auto chestRowsNeeded = [&](double perMachine) {
+            return std::max(1, static_cast<int>(std::ceil(perMachine / normalRate - 1e-9)));
         };
+        // Chest rows of consumer C (layout b per cell, cell L) beside producer
+        // stack P (a machines per cell): every chest must lie beside a
+        // producer, with a belt row above and below when K carries a belt.
+        auto placeChests = [&](Block& C, int a, int hP, int b, int L, int r, bool belt) {
+            int lo = belt ? 1 : 0;
+            int hi = C.h - (belt ? 1 : 0);
+            for (int j = 0; j < b; ++j) hi = std::min(hi, a * hP - j * C.h);
+            hi -= r;
+            if (hi < lo || b * C.h > L) return false;
+            C.chestRow0 = std::max(lo, std::min(hi, (C.h - r) / 2));
+            C.chestRow1 = C.chestRow0 + r - 1;
+            return true;
+        };
+        // Every producer machine needs enough chest rows beside it.
+        auto producersServed = [&](const Block& C, int a, int hP, int b, double perProducer) {
+            int need = chestRowsNeeded(perProducer);
+            for (int i = 0; i < a; ++i) {
+                int n = 0;
+                for (int j = 0; j < b; ++j)
+                    for (int k = C.chestRow0; k <= C.chestRow1; ++k) {
+                        int y = j * C.h + k;
+                        n += (y >= i * hP && y < (i + 1) * hP);
+                    }
+                if (n < need) return false;
+            }
+            return true;
+        };
+        int tallest = 0;
+        for (const auto& b : blocks) tallest = std::max(tallest, b.spanH());
         for (size_t i = 0; i + 1 < blocks.size(); ++i) {
             Block& P = blocks[i];
             Block& C = blocks[i + 1];
             const std::string& item = P.stage->itemId;
             if (!P.solidOutput || P.parts != 1 || C.parts != 1 || P.totalCount != P.count || C.totalCount != C.count) continue;
-            if (!P.fluidPorts.empty() || !C.fluidPorts.empty() || P.h != C.h || P.h < 3) continue;
+            if (!P.fluidPorts.empty() || !C.fluidPorts.empty() || P.h < 3 || C.h < 3) continue;
             if (!C.ingredientRate.count(item) || consumers(item) != 1) continue;
             if (P.groups.size() > (P.chainPrev ? 1u : 2u)) continue; // P's right side becomes the chest column
-            for (const auto& g : P.groups) if (g.size() != 1) goto next;
+            if (P.chainPrev && P.h != C.h) continue;                 // a middle stage's cells are fixed
             {
-                int others = static_cast<int>(C.ingredientRate.size()) - 1;
-                if (others > 2) continue;
-                // P becomes a middle stage when it already takes from a chest:
-                // its one other input then sits on its K belt.
-                int n = std::max(P.count, C.count);
-                if (P.chainPrev) {
-                    if (chestRowsFor(P, P.ingredientRate.at(P.chainItem) / n, !P.groups.empty()) < 0) continue;
-                }
-                int rows = chestRowsFor(C, C.ingredientRate.at(item) / n, others == 2);
-                if (rows < 0) continue;
-                // Same machine count along the whole chain.
-                size_t s0 = i;
-                while (s0 > 0 && blocks[s0].chainPrev) --s0;
-                for (size_t k = s0; k <= i + 1; ++k) {
-                    Block& b = blocks[k];
-                    if (b.count != n) {
-                        double f = static_cast<double>(n) / b.count;
-                        (void)f; // rates stay per stage; machines just run slower
-                        b.count = b.totalCount = n;
+                bool mixed = false;
+                for (const auto& g : P.groups) mixed |= (g.size() != 1);
+                if (mixed) continue;
+            }
+            int others = static_cast<int>(C.ingredientRate.size()) - 1;
+            if (others > 2) continue;
+            const bool cBelt = (others == 2);
+            const double total = C.ingredientRate.at(item);
+            // Cell shape: a producers beside b consumers. A middle producer
+            // keeps its cells and the consumer copies them.
+            int bestA = 0, bestB = 0, bestL = 0, bestCells = 0;
+            long bestH = std::numeric_limits<long>::max();
+            int chainCells = P.chainPrev ? P.count / P.perCell : 0;
+            for (int a = 1; a <= 4; ++a)
+                for (int b = 1; b <= 4; ++b) {
+                    if (P.chainPrev && (a != P.perCell || b != P.perCell)) continue;
+                    int L = P.chainPrev ? P.cellLen : std::max(a * P.h, b * C.h);
+                    if (L - a * P.h >= P.h || L - b * C.h >= C.h) continue; // no empty slot
+                    int cells = std::max((C.count + b - 1) / b, P.chainPrev ? chainCells : (P.count + a - 1) / a);
+                    Block probe = C;
+                    int r = chestRowsNeeded(total / (cells * b));
+                    if (!placeChests(probe, a, P.h, b, L, r, cBelt)) continue;
+                    if (!producersServed(probe, a, P.h, b, total / (cells * a))) continue;
+                    if (P.chainPrev && P.kBelt != !P.groups.empty()) {
+                        // P turns into a middle stage: its other input moves onto its K belt.
+                        Block probeP = P;
+                        const Block& PP = blocks[i - 1];
+                        int rp = chestRowsNeeded(P.ingredientRate.at(P.chainItem) / (cells * P.perCell));
+                        if (!placeChests(probeP, PP.perCell, PP.h, P.perCell, P.cellLen, rp, true)) continue;
+                    }
+                    long height = static_cast<long>(cells) * L;
+                    if (height > tallest) continue; // a taller column costs more than K saves
+                    if (height < bestH || (height == bestH && a + b < bestA + bestB)) {
+                        bestH = height; bestA = a; bestB = b; bestL = L; bestCells = cells;
                     }
                 }
-                P.chainNext = true;
-                C.chainPrev = true;
-                C.chainItem = item;
-                C.pairable = P.pairable = false;
-                regroup(C);
-                if (P.chainPrev) {
-                    P.kBelt = !P.groups.empty();
-                    int pr = chestRowsFor(P, P.ingredientRate.at(P.chainItem) / n, P.kBelt);
-                    P.chestRow0 = (P.h - pr) / 2;
-                    P.chestRow1 = P.chestRow0 + pr - 1;
-                }
-                C.kBelt = (C.groups.size() == 2);
-                C.chestRow0 = (C.h - rows) / 2;
-                C.chestRow1 = C.chestRow0 + rows - 1;
+            if (!bestA) continue;
+            // Apply: the whole chain gets bestCells cells.
+            size_t s0 = i;
+            while (s0 > 0 && blocks[s0].chainPrev) --s0;
+            if (!P.chainPrev) { P.perCell = bestA; P.cellLen = bestL; }
+            C.perCell = bestB;
+            C.cellLen = bestL;
+            for (size_t k = s0; k <= i + 1; ++k) blocks[k].count = blocks[k].totalCount = bestCells * blocks[k].perCell;
+            P.chainNext = true;
+            C.chainPrev = true;
+            C.chainItem = item;
+            C.pairable = P.pairable = false;
+            regroup(C);
+            if (P.chainPrev && P.kBelt != !P.groups.empty()) {
+                P.kBelt = !P.groups.empty();
+                const Block& PP = blocks[i - 1];
+                placeChests(P, PP.perCell, PP.h, P.perCell, P.cellLen,
+                            chestRowsNeeded(P.ingredientRate.at(P.chainItem) / P.count), P.kBelt);
             }
-        next:;
+            C.kBelt = cBelt;
+            placeChests(C, bestA, P.h, bestB, bestL, chestRowsNeeded(total / C.count), cBelt);
         }
     }
 
@@ -944,8 +997,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     const int rightEdge = cursor;
 
     int maxHeight = 0;
-    for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.count * b.h);
-    for (auto& b : blocks) b.top = maxHeight - b.count * b.h; // bottom-aligned
+    for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.spanH());
+    for (auto& b : blocks) b.top = maxHeight - b.spanH(); // bottom-aligned
     const int busTop = maxHeight + 1;
     // Bus rows sit on tracks (two tiles each: spare above, belt). Rows whose
     // spans do not overlap may share a track (assigned below).
@@ -973,7 +1026,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             tap.columnTop = b.top;
             // K belt: the stage drawing lays it between the chests; the tap
             // brings it up to just below the machines.
-            if (b.chainPrev && tap.x == b.X(1)) tap.columnTop = b.top + b.count * b.h;
+            if (b.chainPrev && tap.x == b.X(1)) tap.columnTop = b.top + b.spanH();
             bool shared = b.pairedWithPrev && (tap.x == b.X(0) || tap.x == b.X(1));
             if (shared) {
                 // The mirrored partner (at least as tall) taps this belt.
@@ -1019,7 +1072,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (r.fluid) r.start = INT_MIN;
     for (auto& b : blocks) {
         for (auto& p : b.fluidPorts) {
-            int lineTop = p.side == 0 ? b.top + b.count * b.h : b.top + p.localRow;
+            int lineTop = p.side == 0 ? b.top + b.spanH() : b.top + p.localRow;
             if (p.input) {
                 Tap tap;
                 tap.x = p.lineX;
@@ -1344,7 +1397,6 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             return n;
         };
         // Chest handoff: the chest rows belong to the chests on both sides.
-        const Block* nextB = b.chainNext ? &b + 1 : nullptr;
         if (b.chainPrev) {
             std::vector<int> keepRows;
             for (int y : freeL) if (y < b.chestRow0 || y > b.chestRow1) keepRows.push_back(y);
@@ -1354,7 +1406,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::vector<int> nRight = allocate(right, static_cast<int>(freeR.size()));
 
         for (int i = 0; i < b.count; ++i) {
-            int top = b.top + i * b.h;
+            int top = b.top + b.machineOff(i);
             BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.h / 2.0, b.direction,
                                      b.x0 + 3, top, b.w, b.h);
             m.recipe = b.stage->recipeId;
@@ -1365,28 +1417,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             slot = 0;
             for (size_t f = 0; f < right.size(); ++f)
                 for (int k = 0; k < nRight[f] && slot < freeR.size(); ++k) add1(right[f].name, b.X(3 + b.w), top + freeR[slot++], right[f].dir);
-            if (nextB) // output inserters into the next stage's chests
-                for (int k = nextB->chestRow0; k <= nextB->chestRow1; ++k) add1(inserterName, b.X(3 + b.w), top + k, Direction::West);
-            if (b.chainPrev) {
-                // K: chests, and the belt hopping under them when it carries an input.
-                std::string kBeltName, kUnderground;
-                for (size_t gi = 0; gi < b.groups.size(); ++gi)
-                    if (b.groupColumn[gi] == b.X(1)) {
-                        kBeltName = rows[b.groupRow[gi]].tier.belt;
-                        kUnderground = rows[b.groupRow[gi]].tier.underground;
-                    }
-                for (int k = 0; k < b.h; ++k) {
-                    int y = top + k;
-                    if (k >= b.chestRow0 && k <= b.chestRow1) {
-                        add1(chestName, b.X(1), y, Direction::North);
-                        add1(inserterName, b.X(2), y, Direction::West); // from the chest
-                    } else if (b.kBelt) {
-                        if (k == b.chestRow1 + 1) add1(kUnderground, b.X(1), y, Direction::North).undergroundType = "input";
-                        else if (k == b.chestRow0 - 1) add1(kUnderground, b.X(1), y, Direction::North).undergroundType = "output";
-                        else add1(kBeltName, b.X(1), y, Direction::North);
-                    }
+            if (b.chainPrev) // chest, the inserter filling it (producer's side) and the one emptying it
+                for (int k = b.chestRow0; k <= b.chestRow1; ++k) {
+                    add1(inserterName, b.X(0), top + k, Direction::West);
+                    add1(chestName, b.X(1), top + k, Direction::North);
+                    add1(inserterName, b.X(2), top + k, Direction::West);
                 }
-            }
             // Pipes: a pipe-to-ground pair from the port, under the belts, to the line.
             // A pipe-to-ground's direction is the side of its above-ground connection.
             for (const auto& p : b.fluidPorts) {
@@ -1401,9 +1437,27 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 }
             }
         }
+        if (b.chainPrev && b.kBelt) {
+            // K belt: North through the whole column, hopping under each chest group.
+            std::string kBeltName, kUnderground;
+            for (size_t gi = 0; gi < b.groups.size(); ++gi)
+                if (b.groupColumn[gi] == b.X(1)) {
+                    kBeltName = rows[b.groupRow[gi]].tier.belt;
+                    kUnderground = rows[b.groupRow[gi]].tier.underground;
+                }
+            std::vector<char> chest(b.spanH(), 0);
+            for (int i = 0; i < b.count; ++i)
+                for (int k = b.chestRow0; k <= b.chestRow1; ++k) chest[b.machineOff(i) + k] = 1;
+            for (int y = 0; y < b.spanH(); ++y) {
+                if (chest[y]) continue;
+                if (y + 1 < b.spanH() && chest[y + 1]) add1(kUnderground, b.X(1), b.top + y, Direction::North).undergroundType = "output";
+                else if (y > 0 && chest[y - 1]) add1(kUnderground, b.X(1), b.top + y, Direction::North).undergroundType = "input";
+                else add1(kBeltName, b.X(1), b.top + y, Direction::North);
+            }
+        }
         for (const auto& p : b.fluidPorts) {
             if (p.row < 0) continue;
-            column(pipeName, p.lineX, p.side == 0 ? b.top + b.count * b.h : b.top + p.localRow, spareY(p.row), Direction::North);
+            column(pipeName, p.lineX, p.side == 0 ? b.top + b.spanH() : b.top + p.localRow, spareY(p.row), Direction::North);
             if (p.side == 0) continue;
             if (std::abs((p.side > 0 ? p.lineX - 1 : p.lineX + 1) - (p.side > 0 ? b.x0 + 3 + b.w : b.x0 + 2)) > pipeToGroundMax)
                 info.warnings.push_back("internal: pipe-to-ground too long at x=" + std::to_string(p.lineX));
