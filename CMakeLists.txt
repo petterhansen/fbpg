@@ -43,6 +43,10 @@ add_executable(FactorioBlueprintGenerator
     ProductionPlanner.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    PlannerImport.cpp
+    PlannerImport.h
+    PlannerImportDialog.cpp
+    PlannerImportDialog.h
     resources/resources.qrc
 )
 if(WIN32)
@@ -85,6 +89,7 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     ProductionPlanner.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    PlannerImport.cpp
 )
 target_include_directories(layout_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(layout_check PRIVATE Qt6::Core nlohmann_json::nlohmann_json zlibstatic)

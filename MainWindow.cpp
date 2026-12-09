@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <iostream>
 #include "NoWheelComboBox.h"
+#include "PlannerImportDialog.h"
 
 namespace {
 const char* reasonText(InputReason r) {
@@ -124,6 +125,10 @@ void MainWindow::setupUi() {
     resetBtn->setToolTip("Drop all recipe choices and let the planner pick the cheapest tree again.");
     connect(resetBtn, &QPushButton::clicked, this, &MainWindow::onResetClicked);
     summaryRow->addWidget(resetBtn);
+    QPushButton* importBtn = new QPushButton("Import plan…");
+    importBtn->setToolTip("Load a plan from Factory Planner, Helmod or YAFC.");
+    connect(importBtn, &QPushButton::clicked, this, &MainWindow::onImportClicked);
+    summaryRow->addWidget(importBtn);
     plannerLayout->addLayout(summaryRow);
 
     m_warningsLabel = new QLabel();
@@ -310,6 +315,23 @@ void MainWindow::onResetClicked() {
     m_recipeChoices.clear();
     m_machineChoices.clear();
     requestReplan();
+}
+
+void MainWindow::onImportClicked() {
+    PlannerImportDialog dialog(m_processor, m_settingsAssemblerCombo->currentText().toStdString(), this);
+    if (dialog.exec() != QDialog::Accepted || !dialog.setup().valid) return;
+    const PlannerSetup& s = dialog.setup();
+    m_recipeChoices = s.options.recipeChoices;
+    m_machineChoices = s.options.machineChoices;
+    m_suppliedItems = s.options.suppliedItems;
+    m_importedModules = s.modules;
+    {
+        QSignalBlocker b1(m_targetCombo), b2(m_targetRateSpin), b3(m_maxDepthSpin);
+        m_targetCombo->setCurrentIndex(m_targetCombo->findData(QString::fromStdString(s.targetItem)));
+        m_targetRateSpin->setValue(s.rate);
+        m_maxDepthSpin->setValue(s.options.maxDepth);
+    }
+    replan();
 }
 
 void MainWindow::onAlternativeActivated(QListWidgetItem* item) {

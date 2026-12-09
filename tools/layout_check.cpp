@@ -6,9 +6,52 @@
 //   layout_check.exe --list   (all target ids; tools/run_checks.py runs them in parallel)
 //   FBPG_SURFACE=space: plan and lay out for space (SE rules, scaffolding tiles)
 
+//   layout_check.exe --import FILE [TARGET]   (parse a planner export, print the plan)
+
 #include "DataProcessor.h"
+#include "PlannerImport.h"
+#include <fstream>
 #include <iostream>
+#include <sstream>
 using json = nlohmann::json;
+
+// Prints every plan of the export and the stages planned for its first (or the given) target.
+static int importCheck(const DataProcessor& p, const char* file, const std::string& wanted) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) { std::cout << "cannot open " << file << "\n"; return 2; }
+    std::stringstream ss; ss << in.rdbuf();
+    ImportResult r = parsePlannerExport(ss.str());
+    std::cout << "format: " << (r.format.empty() ? "?" : r.format) << "\n";
+    if (!r.error.empty()) { std::cout << "error: " << r.error << "\n"; return 1; }
+    int failures = 0;
+    for (const auto& plan : r.plans) {
+        std::cout << "\nplan: " << plan.name << " (" << plan.lines.size() << " lines)\n";
+        for (const auto& t : plan.targets)
+            std::cout << "  target " << t.name << (t.fluid ? " (fluid)" : "") << " rate " << t.rate << " machines " << t.machines
+                      << " belts " << t.belts << (t.beltName.empty() ? "" : " " + t.beltName) << "\n";
+        for (const auto& l : plan.lines) {
+            std::cout << "  line " << l.recipe << " @ " << (l.machine.empty() ? "-" : l.machine) << (l.skip ? " [skip]" : "")
+                      << (l.enabled ? "" : " [off]");
+            for (const auto& m : l.modules) std::cout << " " << m.name << "x" << m.count;
+            if (!l.beacon.empty()) {
+                std::cout << " | " << l.beacon << "x" << l.beaconCount;
+                for (const auto& m : l.beaconModules) std::cout << " " << m.name << "x" << m.count;
+            }
+            std::cout << "\n";
+        }
+        PlannerSetup s = applyImportedPlan(plan, p, wanted, "assembling-machine-3");
+        for (const auto& n : s.notes) std::cout << "  note: " << n << "\n";
+        if (!s.valid) { std::cout << "  error: " << s.error << "\n"; ++failures; continue; }
+        ProductionPlan pl = p.planProduction(s.targetItem, s.rate, s.options);
+        std::cout << "  planned " << s.targetItem << " at " << s.rate << " /s: " << pl.stages.size() << " stages, "
+                  << pl.totalMachines << " machines\n";
+        for (const auto& st : pl.stages)
+            std::cout << "    stage " << st.itemId << " <- " << st.recipeId << " @ " << st.machineId << " rate " << st.targetRate
+                      << " machines " << st.machinesExact << "\n";
+        for (const auto& i : pl.inputs) std::cout << "    input " << i.itemId << " " << i.rate << "\n";
+    }
+    return failures ? 1 : 0;
+}
 int main(int argc, char** argv) {
     DataProcessor p;
     if (!p.loadData("E:/Projects/FBPG/game-json/data.json")) return 1;
@@ -19,6 +62,7 @@ int main(int argc, char** argv) {
         for (const auto& t : p.getTargetItems()) std::cout << t << '\n';
         return 0;
     }
+    if (argc > 2 && std::string(argv[1]) == "--import") return importCheck(p, argv[2], argc > 3 ? argv[3] : "");
     if (argc > 1 && std::string(argv[1]) == "all") targets = p.getTargetItems();
     else for (int i = 1; i < argc; ++i) targets.push_back(argv[i]);
     GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};

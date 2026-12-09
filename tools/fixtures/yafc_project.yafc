@@ -1,0 +1,146 @@
+{
+  "settings": {
+    "milestones": [],
+    "itemFlags": {},
+    "miningProductivity": 0
+  },
+  "preferences": {
+    "time": 60,
+    "itemUnit": 0,
+    "fluidUnit": 0
+  },
+  "yafcVersion": "2.21.0",
+  "pages": [
+    {
+      "name": "Summary",
+      "guid": "1a2b3c4d5e6f40718293a4b5c6d7e8f9",
+      "contentType": "Yafc.Model.Summary",
+      "content": {}
+    },
+    {
+      "icon": "Item.iron-gear-wheel",
+      "name": "Gears",
+      "guid": "0b7e2a9c6d1f4e3a8c5b2d0e9f1a7c3b",
+      "contentType": "Yafc.Model.ProductionTable",
+      "content": {
+        "expanded": true,
+        "links": [
+          {
+            "goods": "Item.iron-gear-wheel",
+            "amount": 5,
+            "algorithm": 0
+          }
+        ],
+        "recipes": [
+          {
+            "recipe": "Recipe.iron-gear-wheel",
+            "entity": "Entity.assembling-machine-2",
+            "fuel": null,
+            "fixedBuildings": 0,
+            "enabled": true,
+            "tag": 0,
+            "modules": null,
+            "subgroup": null,
+            "variants": []
+          },
+          {
+            "recipe": "Recipe.iron-plate",
+            "entity": "Entity.steel-furnace",
+            "fuel": null,
+            "fixedBuildings": 0,
+            "enabled": true,
+            "tag": 0,
+            "modules": null,
+            "subgroup": null,
+            "variants": []
+          }
+        ],
+        "modules": null
+      }
+    },
+    {
+      "icon": "!Item.plastic-bar!normal",
+      "name": "Plastic",
+      "guid": "5f0c4a0e2b6a4c1a9a0c0f6f1d2e3a4b",
+      "contentType": "Yafc.Model.ProductionTable",
+      "content": {
+        "expanded": true,
+        "links": [
+          {
+            "goods": "!Item.plastic-bar!normal",
+            "amount": 2.5,
+            "algorithm": 0
+          },
+          {
+            "goods": "!Fluid.petroleum-gas!normal",
+            "amount": 0,
+            "algorithm": 0
+          }
+        ],
+        "recipes": [
+          {
+            "recipe": "!Recipe.plastic-bar!normal",
+            "entity": "!Entity.chemical-plant!normal",
+            "fuel": null,
+            "fixedBuildings": 0,
+            "enabled": true,
+            "tag": 0,
+            "modules": {
+              "beacon": null,
+              "list": [
+                {
+                  "module": "!Item.speed-module-2!normal",
+                  "fixedCount": 3
+                }
+              ],
+              "beaconList": []
+            },
+            "subgroup": null,
+            "variants": []
+          },
+          {
+            "recipe": "!Recipe.basic-oil-processing!normal",
+            "entity": "!Entity.oil-refinery!normal",
+            "fuel": null,
+            "fixedBuildings": 0,
+            "enabled": true,
+            "tag": 0,
+            "modules": null,
+            "subgroup": {
+              "expanded": true,
+              "links": [],
+              "recipes": [
+                {
+                  "recipe": "!Mechanics.pumping.crude-oil!normal",
+                  "entity": "!Entity.pumpjack!normal",
+                  "fuel": null,
+                  "fixedBuildings": 0,
+                  "enabled": true,
+                  "tag": 0,
+                  "modules": null,
+                  "subgroup": null,
+                  "variants": []
+                }
+              ],
+              "modules": null
+            },
+            "variants": []
+          },
+          {
+            "recipe": "!Recipe.coal-liquefaction!normal",
+            "entity": "!Entity.oil-refinery!normal",
+            "fuel": null,
+            "fixedBuildings": 0,
+            "enabled": false,
+            "tag": 0,
+            "modules": null,
+            "subgroup": null,
+            "variants": []
+          }
+        ],
+        "modules": null
+      }
+    }
+  ],
+  "displayPages": []
+}
