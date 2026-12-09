@@ -79,6 +79,7 @@ private:
     QComboBox* m_settingsPoleCombo = nullptr;
     QComboBox* m_settingsModeCombo = nullptr;
     QCheckBox* m_settingsFoldCheck = nullptr;
+    QCheckBox* m_settingsTrainsCheck = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
     QComboBox* m_settingsSurfaceCombo = nullptr; // SE: planet or space
 

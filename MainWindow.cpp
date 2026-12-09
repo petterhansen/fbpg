@@ -203,6 +203,9 @@ void MainWindow::setupUi() {
                                     "when the transfers cannot be routed.");
     connect(m_settingsFoldCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsFoldCheck);
+    m_settingsTrainsCheck = new QCheckBox("Train stations - unload inputs, load the product");
+    connect(m_settingsTrainsCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsTrainsCheck);
 
     settingsLayout->addWidget(new QLabel("Electric Pole:"));
     m_settingsPoleCombo = new NoWheelComboBox();
@@ -543,12 +546,13 @@ void MainWindow::generateLayout() {
     settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
     settings.layoutMode = m_settingsModeCombo->currentData().toInt();
     settings.squareFold = m_settingsFoldCheck->isChecked();
+    settings.trainStations = m_settingsTrainsCheck->isChecked();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
     settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
 
     // Refit the view for a new target or layout options; keep the view on smaller edits.
     QString key = QString::fromStdString(m_plan.targetItem) + "|" + QString::number(settings.layoutMode) + "|" +
-                  QString::number(settings.squareFold);
+                  QString::number(settings.squareFold) + QString::number(settings.trainStations);
 
     // Lay out off the UI thread (the square fold can take seconds). One
     // layout runs at a time; edits made meanwhile start a fresh one when it

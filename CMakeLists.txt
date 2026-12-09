@@ -43,6 +43,7 @@ add_executable(FactorioBlueprintGenerator
     ProductionPlanner.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    TrainStation.cpp
     PlannerImport.cpp
     PlannerImport.h
     PlannerImportDialog.cpp
@@ -91,6 +92,7 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     ProductionPlanner.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    TrainStation.cpp
     PlannerImport.cpp
     LoadAnalysis.cpp
 )
