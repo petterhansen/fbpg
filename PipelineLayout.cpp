@@ -450,7 +450,17 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                                                          : "game-json/fluid-ports.json missing";
             return plan;
         }
-        const json& boxes = m_fluidPorts["machines"][machine]["boxes"];
+        // The game gives a recipe only the boxes it uses, spare ones joined
+        // (recipe_boxes, from tools/ingame_fluidbox_probe.py); else the prototype's.
+        const json* boxesP = &m_fluidPorts["machines"][machine]["boxes"];
+        bool gameBoxes = false;
+        if (m_fluidPorts.contains("recipe_boxes") && m_fluidPorts["recipe_boxes"].contains(machine)) {
+            const json& RB = m_fluidPorts["recipe_boxes"][machine];
+            std::string id = recipeId;
+            if (!RB.contains(id) && id.size() > 4 && id.compare(id.size() - 4, 4, "-alt") == 0) id = id.substr(0, id.size() - 4);
+            if (RB.contains(id)) { boxesP = &RB[id]; gameBoxes = true; }
+        }
+        const json& boxes = *boxesP;
         std::vector<std::string> fin, fout;
         const json* rp = nullptr;
         if (m_fluidPorts.contains("recipes")) {
@@ -472,7 +482,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             std::string raw = stripPrefix(fluid);
             // Recipes may pin a fluid to the n-th input (output) box.
             const char* pinKey = input ? "in_box" : "out_box";
-            if (rp && rp->contains(pinKey) && (*rp)[pinKey].contains(raw)) {
+            if (!gameBoxes && rp && rp->contains(pinKey) && (*rp)[pinKey].contains(raw)) {
                 int want = (*rp)[pinKey][raw].get<int>(), seen = 0;
                 for (size_t i = 0; i < boxes.size(); ++i) {
                     std::string type = boxes[i].value("type", "input");

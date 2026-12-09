@@ -453,12 +453,24 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         if (pipeSide(bt, e.d) && pipeSide(ft, (e.d + 8) % 16)) uf.join(tnode(bt), tnode(ft));
         if (pipeSide(bt, e.d)) pumpBack[static_cast<int>(i)] = bt;
     }
+    // A machine's boxes for a recipe: the game's (recipe_boxes: used boxes only,
+    // spare ones joined) when known, else the prototype's.
+    auto boxesFor = [&](const std::string& machine, const std::string& recipeId, bool& game) -> const json& {
+        const json& RB = sub(sub(F, "recipe_boxes"), machine.c_str());
+        game = true;
+        if (RB.contains(recipeId)) return RB[recipeId];
+        if (endsWith(recipeId, "-alt") && RB.contains(recipeId.substr(0, recipeId.size() - 4)))
+            return RB[recipeId.substr(0, recipeId.size() - 4)];
+        game = false;
+        return sub(sub(sub(F, "machines"), machine.c_str()), "boxes");
+    };
     // Machine fluid boxes: which fluid each box holds, as the game assigns them.
     auto boxFluids = [&](const std::string& machine, const std::string& recipeId,
                          std::vector<std::pair<bool, std::string>>& res) { // (input, fluid); "" unused
         const json& M = sub(F, "machines");
         if (!M.contains(machine)) return false;
-        const json& boxes = M[machine]["boxes"];
+        bool game = false;
+        const json& boxes = boxesFor(machine, recipeId, game);
         const json& R = sub(F, "recipes");
         std::vector<std::string> fin, fout;
         const json* rp = nullptr;
@@ -484,7 +496,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
                 std::string type = b.value("type", "");
                 return input ? (type == "input" || type == "input-output") : (type == "output" || type == "input-output");
             };
-            const json& pins = rp ? sub(*rp, input ? "in_box" : "out_box") : empty;
+            const json& pins = rp && !game ? sub(*rp, input ? "in_box" : "out_box") : empty;
             for (auto el = pins.begin(); el != pins.end(); ++el) {
                 std::vector<size_t> idx;
                 for (size_t i = 0; i < boxes.size(); ++i)
@@ -523,7 +535,8 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
             for (auto el = sub(r, side).begin(); el != sub(r, side).end(); ++el)
                 if (el.key().rfind("fluid-", 0) == 0) usesFluid = true;
         if (!usesFluid) continue;
-        const json& boxes = F["machines"][e.e->name]["boxes"];
+        bool game = false;
+        const json& boxes = boxesFor(e.e->name, e.e->recipe, game);
         for (size_t b = 0; b < boxes.size(); ++b) {
             int node = uf.add();
             for (const auto& c : sub(boxes[b], "conns")) {

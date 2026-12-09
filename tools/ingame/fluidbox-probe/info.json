@@ -1,0 +1,9 @@
+{
+  "name": "fbpg-test",
+  "version": "0.1.0",
+  "title": "FBPG fluid box probe",
+  "author": "FBPG",
+  "factorio_version": "2.1",
+  "description": "Records which fluid box each recipe's fluids use. Used by tools/ingame_fluidbox_probe.py.",
+  "dependencies": ["base"]
+}

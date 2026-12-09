@@ -55,18 +55,28 @@ PTG_MAXES = {fports.get("space_pipe_to_ground", "se-space-pipe-to-ground"): fpor
 PIPE_EXTENT = 320
 UG_MAXES = fports.get("underground_max", {})
 
+def boxes_for(machine, recipe_id):
+    """The machine's fluid boxes for this recipe: as the game sets them up
+    (recipe_boxes: only used boxes, spare ones joined) or the prototype's."""
+    rb = fports.get("recipe_boxes", {}).get(machine, {})
+    b = rb.get(recipe_id) or (rb.get(recipe_id[:-4]) if recipe_id.endswith("-alt") else None)
+    if b is not None: return b, True
+    m = fports["machines"].get(machine)
+    return (m["boxes"], False) if m else (None, False)
+
 def box_fluids(machine, recipe_id):
     """fluid per box index (None if unused), as the game assigns them."""
     m = fports["machines"].get(machine)
     if not m: return None
+    boxes, game = boxes_for(machine, recipe_id)
     rp = fports["recipes"].get(recipe_id) or fports["recipes"].get(recipe_id[:-4] if recipe_id.endswith("-alt") else "")
     if rp is None:
         r = recipes.get(recipe_id, {})
         rp = {"in": [strip(k) for k in r.get("in", {}) if k.startswith("fluid-")],
               "out": [strip(k) for k in r.get("out", {}) if k.startswith("fluid-")]}
-    boxes = m["boxes"]; res = [None] * len(boxes)
-    for lst, types, pins in ((rp["in"], ("input", "input-output"), rp.get("in_box", {})),
-                             (rp["out"], ("output", "input-output"), rp.get("out_box", {}))):
+    res = [None] * len(boxes)
+    for lst, types, pins in ((rp["in"], ("input", "input-output"), {} if game else rp.get("in_box", {})),
+                             (rp["out"], ("output", "input-output"), {} if game else rp.get("out_box", {}))):
         side = "in" if lst is rp["in"] else "out"
         for f, want in pins.items():
             idx = [i for i, b in enumerate(boxes) if b["type"] in types]
@@ -319,7 +329,7 @@ def validate(line):
         if bf is None or not uses_fluid: continue
         m = fports["machines"][e["name"]]
         x, y = e["position"]["x"], e["position"]["y"]
-        for i, b in enumerate(m["boxes"]):
+        for i, b in enumerate(boxes_for(e["name"], e["recipe"])[0]):
             node = ("box", e["entity_number"], i)
             find(node)
             for cx, cy, cd in b["conns"]:

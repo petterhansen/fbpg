@@ -13,6 +13,14 @@ namespace {
 constexpr double kRawCost = 0.02;
 constexpr double kNoRecipeCost = 50.0; // unproducible leaf: allowed, but avoided
 constexpr double kInf = 1e18;
+// A recipe that needs some of its own product (K2 biomass, kovarex) only runs
+// once seeded, and the layout does not loop its output back: avoid it while
+// any other recipe works.
+constexpr double kSelfFedCost = 1000.0;
+
+static bool selfFed(const nlohmann::json& recipe, const std::string& itemId) {
+    return recipe.contains("in") && recipe["in"].is_object() && recipe["in"].contains(itemId);
+}
 
 bool hasFlag(const json& recipe, const char* flag) {
     if (!recipe.contains("flags") || !recipe["flags"].is_array()) return false;
@@ -247,6 +255,7 @@ double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext
         if (yield <= 0 || speed <= 0 || time <= 0) { sawCycleOnly = false; continue; }
 
         double cost = time / (yield * speed);
+        if (selfFed(recipe, itemId)) cost += kSelfFedCost;
         if (recipe.contains("in") && recipe["in"].is_object()) {
             for (auto el = recipe["in"].begin(); el != recipe["in"].end() && cost < best; ++el) {
                 double consumed = numberOr(el.value(), 0.0);
@@ -394,6 +403,9 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
             continue;
         }
         const json& recipe = m_recipes.at(n.recipe);
+        if (selfFed(recipe, item))
+            plan.warnings.push_back(getItemName(item) + ": the chosen recipe needs some " + getItemName(item) +
+                                    " to run; put a few in each machine by hand and loop its output back");
         ProductionStage stage;
         stage.itemId = item;
         stage.recipeId = n.recipe;
