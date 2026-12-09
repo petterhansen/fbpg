@@ -18,6 +18,7 @@
 #include <queue>
 #include <set>
 #include <cstdio>
+#include <future>
 #include <chrono>
 
 namespace {
@@ -451,12 +452,12 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
     };
 
     // The strips depend only on k: lay them out once per k, not per try.
-    struct Strips { bool ok = false; std::vector<StripIO> io; std::vector<LayoutInfo> L; };
+    struct Strips { bool done = false, ok = false; std::vector<StripIO> io; std::vector<LayoutInfo> L; };
     std::map<int, Strips> stripCache;
     auto layStrips = [&](int k) -> const Strips& {
-        auto cached = stripCache.find(k);
-        if (cached != stripCache.end()) return cached->second;
-        Strips& st = stripCache[k];
+        Strips& st = stripCache.at(k); // created up front: each k is laid out by one thread
+        if (st.done) return st;
+        st.done = true;
         auto lay = [&]() -> bool {
         // Cut where the running width passes each k-th of the total.
         std::vector<int> stripOf(stages.size(), -1);
@@ -869,12 +870,25 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
 
     LayoutInfo best;
     double bestScore = 1e18;
+    // Each strip count on its own thread: they share nothing but read-only data.
+    std::vector<int> ks;
     for (int k = std::max(2, k0 - 1); k <= std::min<int>(k0 + 1, static_cast<int>(order.size())); ++k) {
-        LayoutInfo l;
-        l.error = "none";
-        for (int spread = 1; spread <= 2 && !l.error.empty(); ++spread)
-            for (bool ef : {true, false})
-                if (!l.error.empty()) l = attempt(k, ef, spread);
+        ks.push_back(k);
+        stripCache[k];
+    }
+    std::vector<std::future<LayoutInfo>> runs;
+    for (int k : ks)
+        runs.push_back(std::async(std::launch::async, [&attempt, k] {
+            LayoutInfo l;
+            l.error = "none";
+            for (int spread = 1; spread <= 2 && !l.error.empty(); ++spread)
+                for (bool ef : {true, false})
+                    if (!l.error.empty()) l = attempt(k, ef, spread);
+            return l;
+        }));
+    for (size_t i = 0; i < ks.size(); ++i) {
+        const int k = ks[i];
+        LayoutInfo l = runs[i].get();
         if (!l.error.empty()) continue;
         auto b = bbox(l);
         double w = b[2] - b[0] + 1, h = b[3] - b[1] + 1;
