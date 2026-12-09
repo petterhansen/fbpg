@@ -428,6 +428,9 @@ def validate(line):
             # a warning names an unrouted input (ASCII only: pipes on Windows mangle the rest)
             ascii_ = lambda t: "".join(ch for ch in t if ord(ch) < 128)
             named = ascii_(f" for {item_names.get(c['item'], c['item'])};")
+            fx, fy = c["from"]
+            fed = tiles.get((fx - 1, fy))  # fold: imported rows are fed by a transfer from the left
+            if fed and fed["_k"] in ("belt", "ug", "pipe", "ptg"): continue
             if c["external"] and tuple(c["from"]) not in unload_from and \
                not any(w.startswith("Train station") and named in ascii_(w) for w in rec["warnings"]):
                 problems.append(f"input {c['item']} at {c['from']} is not fed from a station")

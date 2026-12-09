@@ -699,6 +699,9 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
         if (path.empty()) {
             info.warnings.push_back("Train station: no room to lay the " + std::string(f->fluid ? "pipe" : "belt") + " for " +
                                     getItemName(f->item) + "; connect it by hand");
+            if (f->label >= 0) B.add(ents[f->label], fps[f->label]); // the label stays
+            reserve(f->sx, f->sy, 1);
+            reserve(f->gx, f->gy, 1);
             continue;
         }
         // Pumps in long pipes: Factorio 2.0 needs each pipe network inside
