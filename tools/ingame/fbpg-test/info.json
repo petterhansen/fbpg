@@ -1,0 +1,9 @@
+{
+  "name": "fbpg-test",
+  "version": "0.1.0",
+  "title": "FBPG in-game test",
+  "author": "FBPG",
+  "factorio_version": "2.1",
+  "description": "Builds a generated blueprint in a test map, feeds it and measures it. Used by tools/ingame_test.py.",
+  "dependencies": ["base"]
+}
