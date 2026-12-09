@@ -78,6 +78,7 @@ private:
     QComboBox* m_settingsModeCombo = nullptr;
     QCheckBox* m_settingsFoldCheck = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
+    QComboBox* m_settingsSurfaceCombo = nullptr; // SE: planet or space
 
     QLineEdit* m_blueprintOutput = nullptr;
     QLabel* m_layoutInfoLabel = nullptr;  // size and entity count of the shown layout

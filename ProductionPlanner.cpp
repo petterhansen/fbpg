@@ -145,20 +145,22 @@ std::vector<std::string> DataProcessor::getRecipesForItem(const std::string& ite
     return result;
 }
 
-std::string DataProcessor::defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine) const {
-    auto producers = getProducersForRecipe(recipeId);
+std::string DataProcessor::defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine,
+                                             Surface surface) const {
+    std::vector<std::string> producers;
+    for (const auto& id : getProducersForRecipe(recipeId))
+        if (machineUsableOn(id, surface)) producers.push_back(id);
     if (producers.empty()) return "";
-    if (!preferredMachine.empty()) {
-        for (const char* prefix : {"item-", "entity-"}) {
-            std::string candidate = prefix + preferredMachine;
-            if (std::find(producers.begin(), producers.end(), candidate) != producers.end()) return candidate;
-        }
+    // In space the usual assembler cannot be placed; the space assembler stands in.
+    for (const std::string& want : {preferredMachine, std::string(surface == Surface::Space ? "se-space-assembling-machine" : "")}) {
+        if (want.empty()) continue;
+        std::string candidate = "item-" + want;
+        if (std::find(producers.begin(), producers.end(), candidate) != producers.end()) return candidate;
     }
-    // Otherwise the fastest machine that works on a planet: skip space-only
-    // and burner machines unless nothing else can make the recipe.
+    // Otherwise the fastest machine: skip spaceship and burner machines
+    // unless nothing else can make the recipe.
     auto usable = [](const std::string& id) {
-        return id.find("space") == std::string::npos && id.find("spaceship") == std::string::npos &&
-               id.find("burner") == std::string::npos;
+        return id.find("spaceship") == std::string::npos && id.find("burner") == std::string::npos;
     };
     std::string best;
     double bestSpeed = -1.0;
@@ -175,11 +177,11 @@ std::string DataProcessor::defaultMachineFor(const std::string& recipeId, const 
 
 std::string DataProcessor::machineFor(const std::string& recipeId, const PlannerOptions& options) const {
     auto it = options.machineChoices.find(recipeId);
-    if (it != options.machineChoices.end() && !it->second.empty()) {
+    if (it != options.machineChoices.end() && !it->second.empty() && machineUsableOn(it->second, options.surface)) {
         auto producers = getProducersForRecipe(recipeId);
         if (std::find(producers.begin(), producers.end(), it->second) != producers.end()) return it->second;
     }
-    return defaultMachineFor(recipeId, options.preferredMachine);
+    return defaultMachineFor(recipeId, options.preferredMachine, options.surface);
 }
 
 double DataProcessor::machineSpeedFor(const std::string& recipeId, const PlannerOptions& options) const {
@@ -200,6 +202,7 @@ struct DataProcessor::CostContext {
     std::unordered_map<std::string, std::string> choice;   // "item#depth" -> recipe ("" = input)
     std::unordered_set<std::string> onPath;                // cycle guard
     std::unordered_set<std::string> cycleBlocked;          // items whose every recipe loops back
+    std::unordered_set<std::string> surfaceBlocked;        // items with a recipe no machine here can make
 
     explicit CostContext(const PlannerOptions& o) : options(o) {}
     static std::string key(const std::string& item, int depth) { return item + "#" + std::to_string(depth); }
@@ -240,6 +243,7 @@ double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext
         double yield = netYield(recipe, itemId);
         double speed = machineSpeedFor(rid, opt);
         double time = numberOr(recipe.value("time", json(0.5)), 0.5);
+        if (speed <= 0 && !getProducersForRecipe(rid).empty()) ctx.surfaceBlocked.insert(itemId);
         if (yield <= 0 || speed <= 0 || time <= 0) { sawCycleOnly = false; continue; }
 
         double cost = time / (yield * speed);
@@ -290,10 +294,15 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
         return plan;
     }
 
+    const bool space = options.surface == Surface::Space;
     CostContext ctx(options);
     ctx.targetItem = targetItem;
     if (bestCost(targetItem, 0, ctx) >= kInf / 2) {
-        plan.error = "No usable recipe makes " + getItemName(targetItem) + ".";
+        if (ctx.surfaceBlocked.count(targetItem))
+            plan.error = getItemName(targetItem) + (space ? " cannot be made in space: build it on a planet."
+                                                          : " needs a space machine: build it in space or import it.");
+        else
+            plan.error = "No usable recipe makes " + getItemName(targetItem) + ".";
         return plan;
     }
 
@@ -314,7 +323,9 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
             else {
                 n.recipe = chooseRecipe(item, depth, ctx);
                 n.produced = !n.recipe.empty();
-                if (!n.produced) n.reason = ctx.cycleBlocked.count(item) ? InputReason::Cycle : InputReason::NoRecipe;
+                if (!n.produced) n.reason = ctx.cycleBlocked.count(item)     ? InputReason::Cycle
+                                            : ctx.surfaceBlocked.count(item) ? InputReason::OtherSurface
+                                                                             : InputReason::NoRecipe;
             }
             nodes[item] = n;
             if (n.produced) {
@@ -391,7 +402,8 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
         if (std::find(stage.availableRecipes.begin(), stage.availableRecipes.end(), n.recipe) == stage.availableRecipes.end()) {
             stage.availableRecipes.insert(stage.availableRecipes.begin(), n.recipe); // forced hidden recipe
         }
-        stage.availableMachines = getProducersForRecipe(n.recipe);
+        for (const auto& id : getProducersForRecipe(n.recipe))
+            if (machineUsableOn(id, options.surface)) stage.availableMachines.push_back(id);
         stage.machineId = machineFor(n.recipe, options);
 
         double speed = machineSpeedFor(n.recipe, options);
@@ -409,6 +421,19 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
     }
     // Largest inputs first.
     std::sort(plan.inputs.begin(), plan.inputs.end(), [](const PlanInput& a, const PlanInput& b) { return a.rate > b.rate; });
+
+    // What has to be shipped in from another surface (rocket, delivery cannon, elevator).
+    std::string other, raw;
+    for (const auto& in : plan.inputs) {
+        std::string& list = in.reason == InputReason::OtherSurface ? other : raw;
+        if (in.reason == InputReason::OtherSurface || (space && in.reason == InputReason::Raw))
+            list += (list.empty() ? "" : ", ") + getItemName(in.itemId);
+    }
+    if (!other.empty())
+        plan.warnings.push_back(space ? "Cannot be made in space, ship up from a planet: " + other
+                                      : "Needs a space machine, build in space or import: " + other);
+    if (!raw.empty())
+        plan.warnings.push_back("No ore or water in orbit, ship up or mine asteroids: " + raw);
 
     plan.valid = true;
     return plan;

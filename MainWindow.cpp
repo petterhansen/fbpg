@@ -22,6 +22,7 @@ const char* reasonText(InputReason r) {
         case InputReason::DepthLimit: return "below max depth";
         case InputReason::NoRecipe: return "no usable recipe";
         case InputReason::Cycle: return "recipe loop";
+        case InputReason::OtherSurface: return "other surface, import";
     }
     return "";
 }
@@ -206,6 +207,13 @@ void MainWindow::setupUi() {
     connect(m_settingsAssemblerCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsAssemblerCombo);
 
+    settingsLayout->addWidget(new QLabel("Surface (Space Exploration):"));
+    m_settingsSurfaceCombo = new NoWheelComboBox();
+    m_settingsSurfaceCombo->addItem("Planet - no space machines", static_cast<int>(Surface::Planet));
+    m_settingsSurfaceCombo->addItem("Space - space belts and pipes, scaffolding", static_cast<int>(Surface::Space));
+    connect(m_settingsSurfaceCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsSurfaceCombo);
+
     settingsLayout->addStretch();
     m_tabWidget->addTab(settingsTab, "Settings");
 
@@ -280,6 +288,7 @@ PlannerOptions MainWindow::currentOptions() const {
     o.recipeChoices = m_recipeChoices;
     o.machineChoices = m_machineChoices;
     o.suppliedItems = m_suppliedItems;
+    o.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
     return o;
 }
 
@@ -340,6 +349,8 @@ void MainWindow::replan() {
                                     .arg(m_plan.totalMachines)
                                     .arg(m_plan.inputs.size()));
     }
+    for (const auto& w : m_plan.warnings) // surface notes (SE)
+        m_summaryLabel->setText(m_summaryLabel->text() + "<br>" + QString::fromStdString(w).toHtmlEscaped());
     rebuildStepsUi();
     rebuildInputsUi();
     generateLayout();
@@ -509,6 +520,7 @@ void MainWindow::generateLayout() {
     settings.layoutMode = m_settingsModeCombo->currentData().toInt();
     settings.squareFold = m_settingsFoldCheck->isChecked();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
+    settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
 
     // Refit the view for a new target or layout options; keep the view on smaller edits.
     QString key = QString::fromStdString(m_plan.targetItem) + "|" + QString::number(settings.layoutMode) + "|" +

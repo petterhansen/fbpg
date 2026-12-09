@@ -353,23 +353,29 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         t.splitter = derive("splitter", "splitter");
         return t;
     };
-    std::vector<Tier> tiers; // planet-usable belts with matching undergrounds and splitters, slowest first
+    std::vector<Tier> tiers; // belts for the surface with matching undergrounds and splitters, slowest first
     double beltSpeedOfDefault = 15.0;
     std::string defaultBelt = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
+    // Space: only space belts can be placed; deep space belts only when picked as the default.
+    const bool space = settings.surface == Surface::Space;
+    auto onSurface = [&](const std::string& name) {
+        if (!space) return name.find("space") == std::string::npos;
+        return name == "se-space-transport-belt" || (name == defaultBelt && canPlaceOn(name, Surface::Space));
+    };
     if (m_data.contains("items") && m_data["items"].is_array()) {
         for (const auto& item : m_data["items"]) {
             if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
             std::string name = stripPrefix(item.value("id", ""));
             double speed = item["belt"]["speed"].get<double>();
             if (name == defaultBelt) beltSpeedOfDefault = speed;
-            if (name.find("space") != std::string::npos || name.find("transport-belt") == std::string::npos) continue;
+            if (!onSurface(name) || name.find("transport-belt") == std::string::npos) continue;
             Tier t = tierFor(name, speed);
             if (t.underground.find(name.substr(0, name.find("transport-belt"))) == std::string::npos && name != "transport-belt") continue;
             tiers.push_back(t);
         }
     }
     std::sort(tiers.begin(), tiers.end(), [](const Tier& a, const Tier& b) { return a.speed < b.speed; });
-    if (tiers.empty()) tiers.push_back(tierFor("transport-belt", 15.0));
+    if (tiers.empty()) tiers.push_back(space ? tierFor("se-space-transport-belt", 45.0) : tierFor("transport-belt", 15.0));
     auto pickTier = [&](double need) -> Tier {
         for (const auto& t : tiers) {
             if (t.speed + 1e-9 >= beltSpeedOfDefault && t.speed + 1e-9 >= need) return t;
@@ -1674,9 +1680,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     if (m_fluidPorts.contains("underground_max"))
         for (auto el = m_fluidPorts["underground_max"].begin(); el != m_fluidPorts["underground_max"].end(); ++el)
             undergroundMax[el.key()] = el.value().get<int>();
-    const std::string pipeName = m_fluidPorts.value("pipe", std::string("pipe"));
-    const std::string pipeToGround = m_fluidPorts.value("pipe_to_ground", std::string("pipe-to-ground"));
-    const int pipeToGroundMax = m_fluidPorts.value("pipe_to_ground_max", 10);
+    const PipeNames pipes = pipesFor(settings.surface);
+    const std::string pipeName = pipes.pipe;
+    const std::string pipeToGround = pipes.toGround;
+    const int pipeToGroundMax = pipes.toGroundMax;
 
     // ---- Entities -------------------------------------------------------------
     std::vector<BlueprintEntity> entities;
@@ -2374,6 +2381,17 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         info.warnings.push_back("internal: " + std::to_string(info.overlaps) + " overlapping tiles in the layout");
     }
 
+    // ---- Surface ----------------------------------------------------------------
+    // Flag what the surface does not allow (the planner should not pick it).
+    {
+        std::set<std::string> bad;
+        for (const auto& e : entities)
+            if (!canPlaceOn(e.name, settings.surface)) bad.insert(e.name);
+        for (const auto& n : bad)
+            info.warnings.push_back(n + (settings.surface == Surface::Space ? ": cannot be placed in space"
+                                                                         : ": space only, cannot be placed on a planet"));
+    }
+
     // ---- Blueprint JSON -------------------------------------------------------
     json bp;
     bp["blueprint"]["item"] = "blueprint";
@@ -2396,6 +2414,18 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             e["show_in_chart"] = true;
         }
         bp["blueprint"]["entities"].push_back(e);
+    }
+    if (settings.surface == Surface::Space && !rects.empty()) {
+        // Space: scaffolding under the whole bounding box (SE tile se-space-platform-scaffold).
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        for (const Rect& r : rects) {
+            x0 = std::min(x0, r.x); y0 = std::min(y0, r.y);
+            x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
+        }
+        json tiles = json::array();
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) tiles.push_back({{"name", "se-space-platform-scaffold"}, {"position", {{"x", x}, {"y", y}}}});
+        bp["blueprint"]["tiles"] = std::move(tiles);
     }
     if (!wires.empty()) {
         // [entity, connector, entity, connector]; connector 5 = pole copper wire

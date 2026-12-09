@@ -4,6 +4,7 @@
 //   layout_check.exe all | python tools/validate_layout.py game-json/data.json
 //   layout_check.exe item-electronic-circuit | python tools/validate_layout.py game-json/data.json --verbose
 //   layout_check.exe --list   (all target ids; tools/run_checks.py runs them in parallel)
+//   FBPG_SURFACE=space: plan and lay out for space (SE rules, scaffolding tiles)
 
 #include "DataProcessor.h"
 #include <iostream>
@@ -23,10 +24,13 @@ int main(int argc, char** argv) {
     GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};
     if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
     g.squareFold = std::getenv("FBPG_FOLD") != nullptr;
+    const char* surface = std::getenv("FBPG_SURFACE"); // "space" or planet (default)
+    if (surface && std::string(surface) == "space") o.surface = g.surface = Surface::Space;
     for (auto& t : targets) {
         if (std::getenv("FBPG_STACK_DUMP")) std::cerr << "TARGET " << t << std::endl;
         auto plan = p.planProduction(t, rate, o);
         json out; out["target"] = t;
+        out["surface"] = g.surface == Surface::Space ? "space" : "planet";
         if (!plan.valid) { out["skip"] = plan.error; std::cout << out.dump() << "\n"; continue; }
         std::unordered_map<std::string, std::string> sel;
         for (auto& s : plan.stages) sel[s.recipeId] = s.machineId;
@@ -35,6 +39,7 @@ int main(int argc, char** argv) {
         out["bp"] = info.blueprintString;
         out["overlaps"] = info.overlaps;
         out["warnings"] = info.warnings;
+        out["plan_warnings"] = plan.warnings;
         out["connections"] = json::array();
         for (auto& c : info.connections) {
             json j; j["item"] = c.itemId; j["external"] = c.external; j["from"] = {c.from.first, c.from.second};
