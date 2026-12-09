@@ -492,12 +492,29 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
                 if (r == m_recipes.end()) continue;
                 double time = r->second.value("time", 1.0);
                 double speed = mi != machineByName.end() ? mi->second->speed : 1.0;
+                // The main product: the largest solid output net of what the
+                // recipe takes back in (K2 uranium processing also gives iron
+                // ore and stone; SE enrichment returns some of its input).
+                std::string main;
+                double best = -1.0;
+                const json& ins = r->second.contains("in") ? r->second["in"] : json::object();
                 for (auto o = r->second["out"].begin(); o != r->second["out"].end(); ++o) {
                     if (o.key().rfind("fluid-", 0) == 0) continue;
-                    if (f.item.empty()) f.item = o.key();
                     double amount = o.value().is_number() ? o.value().get<double>() : 1.0;
-                    if (time > 0) f.rate += amount * speed / time;
+                    if (ins.contains(o.key()) && ins[o.key()].is_number()) amount -= ins[o.key()].get<double>();
+                    if (amount <= 0) continue;
+                    if (amount > best) { best = amount; main = o.key(); }
                 }
+                // Prefer what the line delivers (a U-235 line's exit carries U-235).
+                for (auto o = r->second["out"].begin(); o != r->second["out"].end(); ++o)
+                    if (std::find(info.products.begin(), info.products.end(), o.key()) != info.products.end()) {
+                        main = o.key();
+                        best = o.value().is_number() ? o.value().get<double>() : 1.0;
+                        break;
+                    }
+                if (main.empty()) continue;
+                if (f.item.empty()) f.item = main;
+                if (main == f.item && time > 0) f.rate += best * speed / time;
             }
             if (f.item.empty()) continue;
             f.sx = nx; f.sy = ny; f.sdir = e.direction;

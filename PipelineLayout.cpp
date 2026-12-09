@@ -334,6 +334,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                                          const std::unordered_map<std::string, std::string>& machineSelections,
                                          const GlobalSettings& settings, bool useChains, int busPitch, bool finish, const StripIO* io) {
     LayoutInfo info;
+    info.products = lineProducts(stages);
     // FBPG_TIMING=1 prints phase times to stderr.
     const bool timing = std::getenv("FBPG_TIMING") != nullptr;
     auto t0 = std::chrono::steady_clock::now();
@@ -2297,6 +2298,21 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     if (finish) finishLayout(info, settings);
     lap("power+encode");
     return info;
+}
+
+// What the line delivers: stage items no stage's recipe takes in.
+std::vector<std::string> DataProcessor::lineProducts(const std::vector<ProductionStage>& stages) const {
+    std::set<std::string> used;
+    for (const auto& st : stages) {
+        auto r = m_recipes.find(st.recipeId);
+        if (r == m_recipes.end() || !r->second.contains("in")) continue;
+        for (auto i = r->second["in"].begin(); i != r->second["in"].end(); ++i)
+            if (i.key() != st.itemId) used.insert(i.key()); // a catalyst (kovarex) is still the product
+    }
+    std::vector<std::string> out;
+    for (const auto& st : stages)
+        if (!used.count(st.itemId) && std::find(out.begin(), out.end(), st.itemId) == out.end()) out.push_back(st.itemId);
+    return out;
 }
 
 // Power poles and the blueprint string for a laid-out set of entities

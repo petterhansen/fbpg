@@ -498,6 +498,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         }
     } report{tStart, tBase};
     auto finished = [&](LayoutInfo l) {
+        l.products = lineProducts(stages);
         if (l.error.empty()) finishLayout(l, settings);
         return l;
     };

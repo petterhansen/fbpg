@@ -222,6 +222,7 @@ struct LayoutInfo {
     std::vector<LayoutPort> ports;               // fold strips only
     std::vector<std::array<int, 4>> stageSpans;  // per block, left to right: stage index, zone x0, x1, height
     std::vector<StationFeed> stationFeeds;       // train stations only
+    std::vector<std::string> products;           // stage items no other stage uses (what the line delivers)
 };
 
 struct GlobalSettings {
@@ -295,6 +296,7 @@ private:
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
+    std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;
     struct PipeNames { std::string pipe, toGround; int toGroundMax = 10; };
     PipeNames pipesFor(Surface surface) const;
     nlohmann::json m_data;
