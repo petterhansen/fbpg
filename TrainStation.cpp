@@ -512,6 +512,14 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
         for (auto& f : *list) {
             double perWagon = f.fluid ? 2.0 * pumpRate : 6.0 * insRate;
             f.wagons = std::max(1, static_cast<int>(std::ceil(f.rate / perWagon - 1e-9)));
+            // Some recipes claim absurd yields (Mining Drones' depots: 65535 a
+            // craft); a station that long is no use, so cap it and say so.
+            constexpr int kMaxWagons = 8;
+            if (f.wagons > kMaxWagons) {
+                info.warnings.push_back(getItemName(f.item) + ": " + fmtRate(f.rate) + "/s would need " + std::to_string(f.wagons) +
+                                        " wagons; the station has " + std::to_string(kMaxWagons) + ", add more by hand");
+                f.wagons = kMaxWagons;
+            }
         }
     // Inputs around the layout's edge: left edge top to bottom, then from below
     // left to right; wagons west to east in that order, so routes need not cross.
