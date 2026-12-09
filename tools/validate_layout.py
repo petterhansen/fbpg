@@ -11,6 +11,10 @@ Reads JSON lines from check.exe (stdin), decodes each blueprint and checks:
   * fluids: every pipe network carries one fluid, every used machine port is
     on a network with a source of its fluid (producer port or external input),
     and no unused port is connected (needs fluid-ports.json next to data.json)
+  * train stations (FBPG_TRAINS=1, "stations" in the line): rails and stops on
+    the 2x2 rail grid, wagons on the rails, inserters wagon -> chest -> belt
+    (loading: belt -> chest -> wagon) with the group's item, pumps from wagons
+    into pipes, every input fed from a station and every feed reaching its row
 Usage: python validate.py data.json [--verbose] < lines
 """
 import base64, json, sys, zlib, math
@@ -84,6 +88,8 @@ ELECTRIC = set(fports.get("electric", [])) | {"pump", "kr-steel-pump"}
 
 def kind(name):
     if name in POLES: return "pole"
+    if name == "straight-rail": return "rail"
+    if name == "train-stop": return "stop"
     if name == "display-panel": return "label"
     if name in ("pump", "kr-steel-pump"): return "pump"
     if "pipe-to-ground" in name: return "ptg"
@@ -111,6 +117,8 @@ def validate(line):
                   [(math.floor(x) - 1, math.floor(y)), (math.floor(x), math.floor(y))]
         elif k == "pump":  # 1x2 along its direction
             occ = [(math.floor(x - 1), math.floor(y)), (math.floor(x), math.floor(y))] if d in (4, 12) else                   [(math.floor(x), math.floor(y - 1)), (math.floor(x), math.floor(y))]
+        elif k in ("rail", "stop"):  # 2x2 on the rail grid
+            occ = [(math.floor(x - 1) + i, math.floor(y - 1) + j) for i in range(2) for j in range(2)]
         elif k == "pole":
             sz = POLES[e["name"]]["size"]
             occ = [(math.floor(x - sz / 2) + i, math.floor(y - sz / 2) + j) for i in range(sz) for j in range(sz)]
@@ -199,6 +207,25 @@ def validate(line):
             problems.append(f"belts mix {sorted(its)} at {t}")
     # Output columns of the final product (not in any connection): label from inserters below.
 
+    # ---- train stations: wagon tile -> feed
+    stations = rec.get("stations", [])
+    wagon_at = {}
+    for i, st in enumerate(stations):
+        for wx, wy, ww, wh in st["wagons"]:
+            for i2 in range(ww):
+                for j2 in range(wh):
+                    t = (wx + i2, wy + j2); wagon_at[t] = i
+                    if t not in tiles or tiles[t]["_k"] != "rail": problems.append(f"wagon tile {t} of {st['item']} is not on a rail")
+    for e in ents:
+        if e["_k"] == "rail":
+            t = e["_occ"][0]
+            if t[0] % 2 or t[1] % 2 or e["_d"] not in (0, 4): problems.append(f"rail at {t} is off the 2x2 rail grid")
+        elif e["_k"] == "stop":  # right of the track in travel direction (East: south of it)
+            t = e["_occ"][0]
+            if t[0] % 2 or t[1] % 2: problems.append(f"train stop at {t} is off the rail grid")
+            rail = tiles.get((t[0], t[1] - 2))
+            if e["_d"] != 4 or not rail or rail["_k"] != "rail" or rail["_d"] != 4: problems.append(f"train stop at {t} is not right of an east-bound track")
+
     # ---- fluids
     parent = {}
     def find(a):
@@ -241,7 +268,10 @@ def validate(line):
         dx, dy = DIRS[e["_d"]]
         back, front = (a, b) if (b[0] - a[0], b[1] - a[1]) == (dx, dy) else (b, a)
         bt, ft = (back[0] - dx, back[1] - dy), (front[0] + dx, front[1] + dy)
-        if pipe_side(bt, e["_d"]) and pipe_side(ft, (e["_d"] + 8) % 16): union(("t", bt), ("t", ft))
+        if bt in wagon_at:  # unloads a fluid wagon
+            if not stations[wagon_at[bt]]["fluid"]: problems.append(f"pump at {a} pumps from a cargo wagon")
+            if not pipe_side(ft, (e["_d"] + 8) % 16): problems.append(f"pump at {a}: no pipe in front")
+        elif pipe_side(bt, e["_d"]) and pipe_side(ft, (e["_d"] + 8) % 16): union(("t", bt), ("t", ft))
         elif not pipe_side(bt, e["_d"]) or not pipe_side(ft, (e["_d"] + 8) % 16):
             problems.append(f"pump at {a}: not between two pipes")
     ports = []  # (node, kind, fluid, machine tile)
@@ -291,6 +321,11 @@ def validate(line):
             continue
         if f[0] == "in" and f[1] not in sources.get(root, set()):
             problems.append(f"{e['name']} ({e['recipe']}) at {e['_occ'][0]}: input {f[1]} has no source")
+    for st in stations:
+        if st["fluid"] and not st["loading"]:
+            f, t = tuple(st["from"]), tuple(st["to"])
+            if f not in piped or t not in piped or find(("t", f)) != find(("t", t)):
+                problems.append(f"station pipe for {st['item']} does not reach its row at {t}")
     # an output port alone on its network counts as 'goes nowhere'
     net_size = {}
     for t in piped: net_size[find(("t", t))] = net_size.get(find(("t", t)), 0) + 1
@@ -331,6 +366,7 @@ def validate(line):
             problems.append(f"poles form {len({pf(n) for n in num})} separate networks")
 
     chest_in, chest_out = {}, []  # chest handoffs: what goes in; (inserter, chest, consumer) taking out
+    unload_chest, load_chest, chest_to_belt, chest_to_wagon = {}, {}, [], []  # stations
     for e in ents:
         if e["_k"] not in ("inserter",): continue
         reach = 2 if "long" in e["name"] else 1
@@ -338,8 +374,21 @@ def validate(line):
         t = e["_occ"][0]
         pick = (t[0] + dx * reach, t[1] + dy * reach); drop = (t[0] - dx * reach, t[1] - dy * reach)
         pe, de = tiles.get(pick), tiles.get(drop)
+        if pick in wagon_at or drop in wagon_at:  # station inserters next to a wagon
+            st = stations[wagon_at.get(pick, wagon_at.get(drop))]
+            if pick in wagon_at and not st["loading"] and de and de["_k"] == "chest": unload_chest[drop] = st["item"]
+            elif drop in wagon_at and st["loading"] and pe and pe["_k"] == "chest": chest_to_wagon.append((t, pick, st["item"]))
+            else: problems.append(f"{e['name']} at {t}: wrong way round for a {'loading' if st['loading'] else 'unloading'} station")
+            continue
         if not pe or not de:
             problems.append(f"{e['name']} at {t}: nothing at {'pickup' if not pe else 'drop'}"); continue
+        if stations and pe["_k"] == "chest" and de["_k"] in ("belt", "ug"):
+            chest_to_belt.append((t, pick, drop)); continue
+        if stations and pe["_k"] in ("belt", "ug") and de["_k"] == "chest":
+            its = item_at.get(pick, set())
+            if not its: problems.append(f"loading inserter at {t}: belt at {pick} carries nothing")
+            load_chest.setdefault(drop, set()).update(its)
+            continue
         if pe["_k"] == "machine" and de["_k"] == "chest":
             r = recipes.get(pe.get("recipe", ""), {})
             chest_in.setdefault(drop, set()).update(r.get("out", {}))
@@ -365,6 +414,21 @@ def validate(line):
         elif not chest_in[c] & ings: problems.append(f"chest at {c}: holds {sorted(chest_in[c])}, {de.get('recipe')} needs none of it")
     for c in chest_in:
         if not any(cc == c for _, cc, _ in chest_out): problems.append(f"chest at {c}: filled but never emptied")
+    for t, c, drop in chest_to_belt:  # unloading: the wagon's item onto the group's belt
+        it = unload_chest.get(c)
+        if it is None: problems.append(f"chest at {c}: not filled from a wagon (inserter at {t})")
+        elif item_at.get(drop) != {it}: problems.append(f"unloading inserter at {t}: {it} onto a belt carrying {sorted(item_at.get(drop, ()))}")
+    for t, c, item in chest_to_wagon:  # loading: the chest holds the group's item
+        its = load_chest.get(c)
+        if its != {item}: problems.append(f"loading inserter at {t}: chest at {c} holds {sorted(its or ())}, wagon takes {item}")
+    if stations:
+        unload_from = {tuple(st["from"]) for st in stations if not st["loading"]}
+        for c in rec["connections"] + fluid_conns:
+            if c["external"] and tuple(c["from"]) not in unload_from and not any("Train station" in w for w in rec["warnings"]):
+                problems.append(f"input {c['item']} at {c['from']} is not fed from a station")
+        for st in stations:
+            if not st["fluid"] and tuple(st["to"]) not in trace(tuple(st["from"])):
+                problems.append(f"station belt for {st['item']} from {st['from']} never reaches {st['to']}")
     slow = throughput(tiles, ents, item_at, rec, step, accepts)
     if slow and not any("fastest belt" in w for w in rec["warnings"]):
         problems.append("belt over capacity with no warning that the line needs more than one belt can carry")

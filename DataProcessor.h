@@ -40,6 +40,7 @@ struct BlueprintEntity {
     std::string text;
     std::string iconName;
     std::string iconType; // "item" or "fluid"
+    std::string station;  // train stop name
     
     // For adjustable inserters
     double pickup_x = 0;
@@ -185,6 +186,17 @@ struct StripIO {
     std::vector<std::string> importOrder;
 };
 
+// Train stations (GlobalSettings::trainStations): one wagon group per input
+// (unloading) or product exit (loading) and the belt or pipe it is routed to.
+struct StationFeed {
+    std::string item;
+    bool fluid = false;
+    bool loading = false;
+    double rate = 0.0;
+    std::pair<int, int> from, to; // unloading: collector start -> row entry; loading: line exit -> loading belt end
+    std::vector<std::array<int, 4>> wagons; // tile x, y, w, h per wagon
+};
+
 struct LayoutInfo {
     std::string error; // Non-empty when no layout was generated
     std::string blueprintString;
@@ -198,6 +210,7 @@ struct LayoutInfo {
     std::vector<std::array<int, 4>> footprints; // per entity: tile x, y, w, h
     std::vector<LayoutPort> ports;               // fold strips only
     std::vector<std::array<int, 4>> stageSpans;  // per block, left to right: stage index, zone x0, x1, height
+    std::vector<StationFeed> stationFeeds;       // train stations only
 };
 
 struct GlobalSettings {
@@ -208,6 +221,7 @@ struct GlobalSettings {
     int layoutMode = 1;      // 0 spacious (one column per stage), 1 compact, 2 dense (mirrored column pairs)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
     bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block
+    bool trainStations = false; // add an unloading station for the inputs and a loading one for the product
 };
 
 class DataProcessor {
@@ -258,6 +272,7 @@ private:
     LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
+    void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     

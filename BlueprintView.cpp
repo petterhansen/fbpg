@@ -159,6 +159,10 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
                     item->setToolTip(QString::fromStdString(ent.text));
                 }
             }
+        } else if (n == "straight-rail" || n == "train-stop") { // 2x2
+            grow(ent.x - 1, ent.y - 1, 2, 2);
+            bool stop = n == "train-stop";
+            addRect(ent.x - 1, ent.y - (stop ? 1 : 0.4), 2, stop ? 2 : 0.8, QPen(kBorder), QBrush(QColor(stop ? "#8A3B3B" : "#77736B")), 1);
         } else if (n == "constant-combinator") {
             addRect(ent.x - 0.5, ent.y - 0.5, 1, 1, QPen(kBorder), QBrush(QColor("#5555AA")), 2);
         } else if (n.find("chest") != std::string::npos || n.find("warehouse") != std::string::npos ||

@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
     GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};
     if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
     g.squareFold = std::getenv("FBPG_FOLD") != nullptr;
+    g.trainStations = std::getenv("FBPG_TRAINS") != nullptr; // train stations for inputs and product
     for (auto& t : targets) {
         if (std::getenv("FBPG_STACK_DUMP")) std::cerr << "TARGET " << t << std::endl;
         auto plan = p.planProduction(t, rate, o);
@@ -46,6 +47,12 @@ int main(int argc, char** argv) {
         for (auto& s : plan.stages) out["load"][s.recipeId] = s.machinesExact;
         out["merges"] = json::array();
         for (auto& m : info.merges) out["merges"].push_back({{"tile", {m.tile.first, m.tile.second}}, {"a", m.itemA}, {"b", m.itemB}});
+        if (g.trainStations) {
+            out["stations"] = json::array();
+            for (auto& f : info.stationFeeds)
+                out["stations"].push_back({{"item", f.item}, {"fluid", f.fluid}, {"loading", f.loading}, {"rate", f.rate},
+                                           {"from", {f.from.first, f.from.second}}, {"to", {f.to.first, f.to.second}}, {"wagons", f.wagons}});
+        }
         std::cout << out.dump() << "\n";
     }
 }

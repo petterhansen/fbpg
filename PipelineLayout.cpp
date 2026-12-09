@@ -2135,6 +2135,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
 // Power poles and the blueprint string for a laid-out set of entities
 // (info.entities with their tile footprints in info.footprints).
 void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& settings) const {
+    if (settings.trainStations) addTrainStations(info, settings);
     struct Rect { int x, y, w, h; };
     std::vector<BlueprintEntity> entities = std::move(info.entities);
     std::vector<Rect> rects;
@@ -2389,6 +2390,7 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         if (ent.direction != 0) e["direction"] = ent.direction;
         if (!ent.recipe.empty()) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
+        if (!ent.station.empty()) e["station"] = ent.station;
         if (!ent.text.empty()) {
             e["text"] = ent.text;
             e["icon"] = {{"type", ent.iconType}, {"name", ent.iconName}};
