@@ -121,6 +121,11 @@ local function setup()
   local force = game.forces["player"]
   force.enable_all_recipes()
   force.inserter_stack_size_bonus = job.inserter_bonus or 0 -- no research by default
+  if job.inserter_research then -- Factorio 2.0's inserter capacity bonus 1..N, as the layout assumes
+    local normal, bulk = { 0, 0, 1, 1, 1, 1, 1, 2 }, { 0, 1, 2, 3, 4, 6, 8, 10 }
+    force.inserter_stack_size_bonus = normal[job.inserter_research + 1]
+    force.bulk_inserter_capacity_bonus = bulk[job.inserter_research + 1]
+  end
   local half = math.ceil(math.max(job.bbox[3] - job.bbox[1], job.bbox[4] - job.bbox[2]) / 2) + 24
   prepare_surface(surface, half)
 

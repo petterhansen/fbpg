@@ -189,6 +189,15 @@ void MainWindow::setupUi() {
     connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsInserterCombo);
 
+    // Items per swing decide how many inserters (and machines) a step needs.
+    settingsLayout->addWidget(new QLabel("Inserter capacity research:"));
+    m_settingsInserterResearchCombo = new NoWheelComboBox();
+    m_settingsInserterResearchCombo->addItem("None", 0);
+    for (int level = 1; level <= 7; ++level)
+        m_settingsInserterResearchCombo->addItem(QString("Inserter capacity bonus %1").arg(level), level);
+    connect(m_settingsInserterResearchCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsInserterResearchCombo);
+
     settingsLayout->addWidget(new QLabel("Layout Mode:"));
     m_settingsModeCombo = new NoWheelComboBox();
     m_settingsModeCombo->addItem("Spacious - one column per step", 0);
@@ -543,6 +552,7 @@ void MainWindow::generateLayout() {
     GlobalSettings settings;
     settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
     settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
+    settings.inserterResearch = m_settingsInserterResearchCombo->currentData().toInt();
     settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
     settings.layoutMode = m_settingsModeCombo->currentData().toInt();
     settings.squareFold = m_settingsFoldCheck->isChecked();

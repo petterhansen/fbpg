@@ -230,6 +230,7 @@ struct GlobalSettings {
     std::string defaultInserter;
     std::string defaultAssembler;
     std::string defaultPole; // electric pole placed for power coverage
+    int inserterResearch = 0; // inserter capacity bonus research done (0-7): items per swing
     int layoutMode = 1;      // 0 spacious (one column per stage), 1 compact, 2 dense (mirrored column pairs)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
     bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block

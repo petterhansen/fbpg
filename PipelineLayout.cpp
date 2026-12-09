@@ -186,7 +186,10 @@ struct Block {
         return zoneWidth() + nParts * (leftPad() + w + 6 + rightPad()) - 2 * pairs + (nParts - 1 - pairs) * (1 + gap);
     }
     int width() const { return width(parts); }
-    int outX() const { return X(5 + w); }
+    // Out sits next to the right inserters when C is free (outNear): normal
+    // inserters or a loader drop onto it; otherwise long inserters reach over C.
+    bool outNear = false;
+    int outX() const { return X(outNear ? 4 + w : 5 + w); }
     // Compact, dense: a side with no belts drops its empty belt columns
     // (left: A and B overlap the gap before the stage; right: C and Out).
     bool trimLeft = false, trimRight = false;
@@ -395,22 +398,56 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
 
     const std::string inserterName = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
     const std::string longInserterName = "long-handed-inserter";
-    // Items per second one inserter moves: one item per full swing (no stack
-    // bonus research assumed), swing speed in degrees/s from the data.
+    // Items per second one inserter moves: items per swing (1 + the capacity
+    // bonus research gives; Factorio 2.0's table, bulk inserters gain more)
+    // times full swings per second (speed in degrees/s from the data).
     auto inserterRate = [&](const std::string& name) {
+        static const int normalBonus[8] = {0, 0, 1, 1, 1, 1, 1, 2};
+        static const int bulkBonus[8] = {0, 1, 2, 3, 4, 6, 8, 10};
+        const int level = std::clamp(settings.inserterResearch, 0, 7);
         double rate = 0.8;
+        bool bulk = false;
         if (m_data.contains("items")) {
             for (const auto& item : m_data["items"]) {
                 if (item.value("id", "") == "item-" + name && item.contains("inserter")) {
                     rate = item["inserter"].value("speed", 288.0) / 360.0;
+                    bulk = item["inserter"].value("category", "") == "bulk";
                     break;
                 }
             }
         }
-        return rate;
+        return rate * (1 + (bulk ? bulkBonus[level] : normalBonus[level]));
     };
     const double normalRate = inserterRate(inserterName);
     const double longRate = inserterRate(longInserterName);
+    // Faster inserters a feed may step up to when the chosen one is too slow:
+    // up to the bulk inserter (or the chosen one, if faster), slowest first.
+    std::vector<std::pair<std::string, double>> fasterNormal, fasterLong;
+    // K2 loader (1x1, electric) for outputs too fast for inserters: the tier
+    // of the default belt, as fast as that belt.
+    std::string outLoader;
+    double outLoaderRate = 0.0;
+    {
+        static const std::map<std::string, std::string> loaderFor = {
+            {"transport-belt", "kr-loader"}, {"fast-transport-belt", "kr-fast-loader"},
+            {"express-transport-belt", "kr-express-loader"}, {"kr-advanced-transport-belt", "kr-advanced-loader"},
+            {"kr-superior-transport-belt", "kr-superior-loader"}};
+        auto it = loaderFor.find(settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt);
+        if (it != loaderFor.end() && exists(it->second)) {
+            outLoader = it->second;
+            outLoaderRate = 15.0;
+            for (const auto& t : tiers) if (t.belt == it->first) outLoaderRate = t.speed;
+        }
+    }
+    {
+        const double cap = std::max(normalRate, inserterRate("bulk-inserter"));
+        for (const char* n : {"fast-inserter", "bulk-inserter", "kr-superior-inserter"})
+            if (exists(n) && inserterRate(n) > normalRate && inserterRate(n) <= cap + 1e-9) fasterNormal.push_back({n, inserterRate(n)});
+        if (inserterName == "kr-superior-inserter" && exists("kr-superior-long-inserter"))
+            fasterLong.push_back({"kr-superior-long-inserter", inserterRate("kr-superior-long-inserter")});
+        auto bySpeed = [](const auto& a, const auto& b) { return a.second < b.second; };
+        std::stable_sort(fasterNormal.begin(), fasterNormal.end(), bySpeed);
+    }
 
     // ---- Size check -------------------------------------------------------------
     long long totalMachines = 0;
@@ -726,6 +763,44 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 warnOnce(getItemName(stage.itemId) + ": fluids not piped, connect them by hand (" + pp.why + ")");
             } else {
                 usePlan(b, pp);
+            }
+        }
+        // Inserters move only so much per machine: when they cannot keep up even
+        // at the fastest allowed tier, add machines (each then runs slower).
+        // Estimate per side: the left takes A (long) and B, the right C and the
+        // output (normal inserters onto a near Out, else long; a loader if K2
+        // has one); a side's rows minus its pipe rows are shared out.
+        {
+            const double bestNormal = fasterNormal.empty() ? normalRate : fasterNormal.back().second;
+            const double bestLong = fasterLong.empty() ? longRate : fasterLong.back().second;
+            std::vector<double> needs;
+            for (const auto& g : b.groups) {
+                double r = 0.0;
+                for (const auto& i : g) r += b.ingredientRate[i];
+                needs.push_back(r);
+            }
+            struct F { double need, per; };
+            std::vector<F> left, right;
+            if (needs.size() >= 1) left.push_back({needs[0], bestLong}); // worst case: the busiest belt on A
+            if (needs.size() >= 2) left.push_back({needs[1], bestNormal});
+            if (needs.size() >= 3) right.push_back({needs[2], bestNormal});
+            if (b.solidOutput) {
+                const bool near = needs.size() < 3;
+                double per = near ? (outLoader.empty() ? bestNormal : outLoaderRate) : bestLong;
+                right.push_back({b.outputRate, per});
+            }
+            auto fits = [&](const std::vector<F>& fs, int slots, int m) {
+                int used = 0;
+                for (const auto& f : fs) used += std::max(1, static_cast<int>(std::ceil(f.need / m / f.per - 1e-9)));
+                return used <= slots;
+            };
+            const int slotsL = b.h - b.portsOn(-1), slotsR = b.h - b.portsOn(1);
+            int m = b.count;
+            while (m < 4 * b.count && !(fits(left, slotsL, m) && fits(right, slotsR, m))) ++m;
+            if (m > b.count && fits(left, slotsL, m) && fits(right, slotsR, m)) {
+                warnOnce(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " + std::to_string(b.count) +
+                         ", so their inserters keep up");
+                b.count = m;
             }
         }
         const bool dense = settings.layoutMode >= 2;
@@ -1383,6 +1458,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             b.groupColumn[order[1]] = b.X(b.mirror ? 0 : 1);
             if (order.size() == 3) b.groupColumn[order[2]] = b.X(4 + b.w);
         }
+        b.outNear = b.solidOutput && !b.chainNext &&
+                    std::find(b.groupColumn.begin(), b.groupColumn.end(), b.X(4 + b.w)) == b.groupColumn.end();
         cursor = b.mirror ? b.x0 + 4 + b.w
                : b.chainNext ? b.X(3 + b.w) + 1
                : std::max(cursor, b.rightEnd() + 1 + b.rightPad() + b.gap);
@@ -1924,8 +2001,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else right.push_back({col, inserterName, need, normalRate, towardOutputs, label});
         }
         if (b.solidOutput && !b.chainNext) {
-            right.push_back({b.outX(), longInserterName, perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
-                             longRate, b.mirror ? Direction::East : Direction::West, getItemName(b.stage->itemId) + " (output)"});
+            right.push_back({b.outX(), b.outNear ? inserterName : longInserterName,
+                             perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
+                             b.outNear ? normalRate : longRate, b.mirror ? Direction::East : Direction::West,
+                             getItemName(b.stage->itemId) + " (output)"});
         }
         std::vector<int> freeL, freeR; // inserter rows not taken by pipes
         for (int y = 0; y < b.h; ++y) {
@@ -1950,6 +2029,22 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 ++used;
             }
             for (size_t i = 0; i < feeds.size(); ++i) {
+                // Too slow: the slowest faster inserter that keeps up, else the fastest.
+                const auto& up = feeds[i].name == longInserterName ? fasterLong : fasterNormal;
+                for (size_t t = 0; t < up.size() && feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001; ++t)
+                    if (up[t].second > feeds[i].perInserter &&
+                        (feeds[i].rate <= n[i] * up[t].second * 1.0001 || t + 1 == up.size())) {
+                        feeds[i].name = up[t].first;
+                        feeds[i].perInserter = up[t].second;
+                    }
+                // Still too slow next to Out: one loader (K2) unloads the machine
+                // straight onto the belt, as fast as the belt.
+                if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001 && b.outNear && feeds[i].pickX == b.outX() &&
+                    !outLoader.empty()) {
+                    feeds[i].name = outLoader;
+                    feeds[i].perInserter = outLoaderRate;
+                    n[i] = 1;
+                }
                 if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001) {
                     warnOnce(getItemName(b.stage->itemId) + ": inserters for " + feeds[i].label + " move ~" +
                              fmt(n[i] * feeds[i].perInserter) + "/s per machine, need " + fmt(feeds[i].rate) +
@@ -1991,7 +2086,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 nR = allocate(right, static_cast<int>(rowsR.size()));
             }
             for (size_t f = 0; f < right.size(); ++f)
-                for (int k = 0; k < nR[f] && slot < rowsR.size(); ++k) add1(right[f].name, b.X(3 + b.w), top + rowsR[slot++], right[f].dir);
+                for (int k = 0; k < nR[f] && slot < rowsR.size(); ++k) {
+                    BlueprintEntity& e = add1(right[f].name, b.X(3 + b.w), top + rowsR[slot++],
+                                              right[f].name == outLoader ? (right[f].dir + 8) % 16 : right[f].dir);
+                    if (right[f].name == outLoader) e.undergroundType = "output"; // unloads the machine, faces the belt
+                }
             if (b.chainPrev) // chest, the inserter filling it (producer's side) and the one emptying it
                 for (int k = b.chestRow0; k <= b.chestRow1; ++k) {
                     add1(inserterName, b.X(0), top + k, Direction::West);
@@ -2053,6 +2152,77 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
 
+    // Flare stacks (K2) burn the fluid by-products nobody here uses; left
+    // alone they fill up and stop their producers. Drain rows leaving right
+    // get theirs above the pipe past the right edge, in a staircase: the
+    // higher a row, the sooner it ends, so a row's flares never sit on another
+    // row's pipe. Drains leaving down get theirs right of the line below the
+    // bus the same way. Where pipes of two drains run side by side they go
+    // underground, so they do not join.
+    struct Flares { int n = 0; int start = 0; double perFlare = 0; };
+    std::map<int, Flares> flares; // row -> its flare segment
+    const std::string flareName = "kr-flare-stack";
+    if (exists(flareName)) {
+        auto plan = [&](int r) {
+            const Row& row = rows[r];
+            auto it = m_recipes.find("kr-burn-" + stripPrefix(row.item));
+            if (it == m_recipes.end() || !it->second.contains("in")) return false;
+            auto num = [](const json& j, double d) { return j.is_number() ? j.get<double>() : d; };
+            double t = num(it->second.value("time", json(2.0)), 2.0);
+            double per = num(it->second["in"].value(row.item, json(0.0)), 0.0) / (t > 0 ? t : 2.0);
+            if (per <= 0) return false;
+            Flares f;
+            f.perFlare = per;
+            f.n = std::max(1, static_cast<int>(std::ceil(row.rate / per - 1e-9)));
+            flares[r] = f;
+            return true;
+        };
+        std::vector<int> right, down;
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+            const Row& row = rows[r];
+            if (!row.fluid || !row.drain || row.exportRight || row.start == INT_MIN) continue;
+            if (!plan(r)) continue;
+            (row.drainDown ? down : right).push_back(r);
+        }
+        // The pipe past the edge adds to the row's last pipe network (pumps keep
+        // the rest under ~240 tiles), so the staircase stays within kFlareRun;
+        // rows past that keep their label and a warning.
+        constexpr int kFlareRun = 70;
+        auto stack = [&](std::vector<int>& list, int at) {
+            const int from = at;
+            for (int r : list) {
+                if (at + 2 * flares[r].n - from > kFlareRun) {
+                    info.warnings.push_back(getItemName(rows[r].item) + " " + fmt(rows[r].rate) + "/s is not used here: burn it in " +
+                                            std::to_string(flares[r].n) + " flare stacks (not placed: too many)");
+                    flares.erase(r);
+                    continue;
+                }
+                flares[r].start = at;
+                at += 2 * flares[r].n;
+            }
+        };
+        std::sort(right.begin(), right.end(), [&](int a, int b) { return rowY(a) < rowY(b); });
+        stack(right, rightEdge + 2); // rightEdge + 1 holds the other rows' labels
+        std::sort(down.begin(), down.end(), [&](int a, int b) { return rows[a].start > rows[b].start; });
+        stack(down, busBottom + 2);
+    }
+    // A pipe from a to b (inclusive) along x (horizontal) or y, made of
+    // pipe-to-ground pairs, so pipes beside it do not connect.
+    auto undergroundRun = [&](bool horizontal, int fixed, int a, int b) {
+        auto put = [&](int v, int dir) { add1(pipeToGround, horizontal ? v : fixed, horizontal ? fixed : v, dir); };
+        const int back = horizontal ? Direction::West : Direction::North;
+        const int fwd = horizontal ? Direction::East : Direction::South;
+        int e = a;
+        while (e <= b) {
+            if (e == b) { add1(pipeName, horizontal ? e : fixed, horizontal ? fixed : e, Direction::North); break; }
+            int x2 = std::min(e + pipeToGroundMax, b);
+            if (x2 < b && b - x2 == 1) --x2;
+            put(e, back);
+            put(x2, fwd);
+            e = x2 + 1;
+        }
+    };
+
     // Rows, their taps and the vertical belts.
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
@@ -2062,7 +2232,19 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             LayoutConnection conn;
             conn.itemId = row.item;
             conn.from = {row.start, row.lineTop};
-            addLabel(row.item, row.rate, row.start, busBottom + 1, " out");
+            auto fl = flares.find(r);
+            if (fl == flares.end()) addLabel(row.item, row.rate, row.start, busBottom + 1, " out");
+            else {
+                const Flares& f = fl->second;
+                undergroundRun(false, row.start, busBottom + 1, f.start - 1);
+                for (int i = 0; i < f.n; ++i) {
+                    int y = f.start + 2 * i;
+                    add1(pipeName, row.start, y, Direction::North);
+                    add1(pipeName, row.start, y + 1, Direction::North);
+                    // facing east: its one connection is the lower left tile's west side
+                    add(flareName, row.start + 2.0, y + 1.0, Direction::East, row.start + 1, y, 2, 2);
+                }
+            }
             info.connections.push_back(conn);
             continue;
         }
@@ -2147,8 +2329,19 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else if (blockedRun(x - 1, r, keep)) add1(pipeToGround, x, rowY(r), Direction::East);
             else add1(pipeName, x, rowY(r), Direction::North);
         }
+        auto fl = flares.find(r);
         if (row.exportRight) info.ports.push_back({row.item, true, false, end + 1, rowY(r), "", ""});
-        else if (row.drain) addLabel(row.item, row.rate, end + 1, rowY(r), " out");
+        else if (row.drain && fl != flares.end()) {
+            const Flares& f = fl->second;
+            undergroundRun(true, rowY(r), end + 1, f.start - 1);
+            for (int i = 0; i < f.n; ++i) {
+                int x = f.start + 2 * i;
+                add1(pipeName, x, rowY(r), Direction::North);
+                add1(pipeName, x + 1, rowY(r), Direction::North);
+                // facing north: its one connection is the lower right tile's south side
+                add(flareName, x + 1.0, rowY(r) - 1.0, Direction::North, x, rowY(r) - 2, 2, 2);
+            }
+        } else if (row.drain) addLabel(row.item, row.rate, end + 1, rowY(r), " out");
         info.connections.push_back(conn);
     }
 

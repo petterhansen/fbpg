@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
     GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};
     if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
     g.squareFold = std::getenv("FBPG_FOLD") != nullptr;
+    if (const char* r = std::getenv("FBPG_INSERTER_RESEARCH")) g.inserterResearch = std::atoi(r); // 0-7
     g.trainStations = std::getenv("FBPG_TRAINS") != nullptr; // train stations for inputs and product
     const char* surface = std::getenv("FBPG_SURFACE"); // "space" or planet (default)
     if (surface && std::string(surface) == "space") o.surface = g.surface = Surface::Space;

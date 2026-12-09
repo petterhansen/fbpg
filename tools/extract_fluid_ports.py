@@ -70,7 +70,7 @@ for name, e in d.get("electric-pole", {}).items():
     size = max(1, round(cb[1][0] - cb[0][0] + 0.4))
     poles[name] = {"size": size, "supply": e["supply_area_distance"], "wire": e.get("maximum_wire_distance", 7.5)}
 
-electric = sorted(n for kind in ("assembling-machine", "furnace", "inserter", "mining-drill", "lab", "beacon", "rocket-silo")
+electric = sorted(n for kind in ("assembling-machine", "furnace", "inserter", "loader-1x1", "mining-drill", "lab", "beacon", "rocket-silo")
                   for n, e in d.get(kind, {}).items() if (e.get("energy_source") or {}).get("type") == "electric")
 
 out = {

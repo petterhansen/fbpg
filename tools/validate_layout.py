@@ -112,7 +112,7 @@ def kind(name):
     if "underground-belt" in name: return "ug"
     if "splitter" in name: return "splitter"
     if "transport-belt" in name: return "belt"
-    if "inserter" in name: return "inserter"
+    if "inserter" in name or "loader" in name: return "inserter"  # loaders: see below
     if name.endswith("-chest"): return "chest"
     return "machine"
 
@@ -148,6 +148,8 @@ def validate(line):
     tiles = {}
     for e in ents:
         k = kind(e["name"]); d = e.get("direction", 0)
+        # An unloading loader faces its belt; as an inserter it points at its pickup.
+        if "loader" in e["name"] and e.get("type") == "output": d = (d + 8) % 16
         x, y = e["position"]["x"], e["position"]["y"]
         if k == "splitter":
             occ = [(math.floor(x), math.floor(y) - 1), (math.floor(x), math.floor(y))] if d in (4, 12) else \

@@ -141,7 +141,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         if (contains(n, "underground-belt")) return Ug;
         if (contains(n, "splitter")) return Splitter;
         if (contains(n, "transport-belt")) return Belt;
-        if (contains(n, "inserter")) return Inserter;
+        if (contains(n, "inserter") || contains(n, "loader")) return Inserter; // loaders: see below
         if (endsWith(n, "-chest")) return Chest;
         return Machine;
     };
@@ -153,6 +153,8 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
     for (size_t i = 0; i < layout.entities.size(); ++i) {
         const BlueprintEntity& e = layout.entities[i];
         Ent en{&e, kindOf(e.name), e.direction, {}};
+        // An unloading loader faces its belt; as an inserter it points at its pickup.
+        if (contains(e.name, "loader") && e.undergroundType == "output") en.d = (e.direction + 8) % 16;
         const int fx = static_cast<int>(std::floor(e.x)), fy = static_cast<int>(std::floor(e.y));
         const bool horiz = e.direction == 4 || e.direction == 12;
         if (en.k == Splitter) {

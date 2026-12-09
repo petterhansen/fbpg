@@ -76,6 +76,7 @@ private:
     // Settings tab
     QComboBox* m_settingsBeltCombo = nullptr;
     QComboBox* m_settingsInserterCombo = nullptr;
+    QComboBox* m_settingsInserterResearchCombo = nullptr;
     QComboBox* m_settingsPoleCombo = nullptr;
     QComboBox* m_settingsModeCombo = nullptr;
     QCheckBox* m_settingsFoldCheck = nullptr;

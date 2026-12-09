@@ -34,8 +34,9 @@ PIPE_EXTENT = 320   # Factorio default pipeline extent (utility-constants)
 
 # ---- layout -----------------------------------------------------------------
 
-def run_layout(target, mode, fold):
+def run_layout(target, mode, fold, research=None):
     env = dict(os.environ, FBPG_MODE=str(mode))
+    if research is not None: env["FBPG_INSERTER_RESEARCH"] = str(research)
     env["PATH"] = QT_BIN + os.pathsep + env.get("PATH", "")
     if fold: env["FBPG_FOLD"] = "1"
     else: env.pop("FBPG_FOLD", None)
@@ -322,6 +323,8 @@ def main():
     ap.add_argument("--extra-mod", action="append", default=[], help="also load this mod (and its dependencies)")
     ap.add_argument("--inserter-bonus", type=int, default=0,
                     help="inserter stack size bonus from research (0 = none, 2 = fully researched)")
+    ap.add_argument("--inserter-research", type=int, choices=range(8),
+                    help="inserter capacity bonus research level 0-7 for the layout and the game (overrides --inserter-bonus)")
     ap.add_argument("--user-mods", action="store_true",
                     help="also load every mod enabled in the user's mod-list.json (data.json may need them)")
     ap.add_argument("--max-entities", type=int, default=60000, help="--sample: skip layouts bigger than this")
@@ -339,7 +342,7 @@ def main():
     results, passed, sampled = [], 0, 0
     for t in targets + sample:
         if t not in targets and sampled >= 10: break
-        rec = run_layout(t, a.mode, a.fold)
+        rec = run_layout(t, a.mode, a.fold, a.inserter_research)
         if "skip" in rec:
             print(f"== {t}: layout skipped: {rec['skip']}"); continue
         if t not in targets:
@@ -349,6 +352,7 @@ def main():
             sampled += 1
         job = make_job(rec, a.warmup, a.measure)
         job["inserter_bonus"] = a.inserter_bonus
+        if a.inserter_research is not None: job["inserter_research"] = a.inserter_research
         r = run_game(job, a.extra_mod)
         lines, ok = report(t, a.mode, a.fold, rec, job, r)
         print("\n".join(lines), flush=True)
