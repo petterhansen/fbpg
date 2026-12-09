@@ -42,6 +42,8 @@ int main(int argc, char** argv) {
             out["connections"].push_back(j);
         }
         out["unpiped"] = info.unpipedRecipes;
+        out["load"] = json::object(); // recipe -> planned machines (fractional), for throughput checks
+        for (auto& s : plan.stages) out["load"][s.recipeId] = s.machinesExact;
         out["merges"] = json::array();
         for (auto& m : info.merges) out["merges"].push_back({{"tile", {m.tile.first, m.tile.second}}, {"a", m.itemA}, {"b", m.itemB}});
         std::cout << out.dump() << "\n";

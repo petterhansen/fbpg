@@ -5,6 +5,9 @@ Reads JSON lines from check.exe (stdin), decodes each blueprint and checks:
   * following the belts (incl. undergrounds and splitters) from each item's
     source reaches exactly that item's consumer belts, and no other item's
   * every inserter picks up from / drops into the right thing, with the right item
+  * belts carrying more than their tier can (flow per tile: the smaller of what
+    producers upstream supply and consumers downstream take, at planned load).
+    Reported; fails only if the layout does not warn that one belt is too few
   * fluids: every pipe network carries one fluid, every used machine port is
     on a network with a source of its fluid (producer port or external input),
     and no unused port is connected (needs fluid-ports.json next to data.json)
@@ -24,6 +27,18 @@ for it in data["items"]:
     if "machine" in it and "size" in it["machine"]:
         sizes[it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]] = it["machine"]["size"]
 recipes = {r["id"]: r for r in data["recipes"]}
+speeds = {}  # machine -> crafting speed
+belt_speed = {}  # belt name -> items/s (both lanes)
+for it in data["items"]:
+    n = it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]
+    if "machine" in it: speeds[n] = it["machine"].get("speed", 1)
+    if "belt" in it: belt_speed[n] = it["belt"]["speed"]
+
+def tier_speed(name):
+    """items/s of the belt tier an underground or splitter belongs to."""
+    for part in ("underground-belt", "splitter"):
+        if part in name: name = name.replace(part, "transport-belt")
+    return belt_speed.get(name, 15)
 import os
 _fp = os.path.join(os.path.dirname(sys.argv[1]), "fluid-ports.json")
 fports = json.load(open(_fp, encoding="utf-8")) if os.path.exists(_fp) else {"machines": {}, "recipes": {}}
@@ -326,7 +341,110 @@ def validate(line):
         elif not chest_in[c] & ings: problems.append(f"chest at {c}: holds {sorted(chest_in[c])}, {de.get('recipe')} needs none of it")
     for c in chest_in:
         if not any(cc == c for _, cc, _ in chest_out): problems.append(f"chest at {c}: filled but never emptied")
-    return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"warning: {w}" for w in rec["warnings"]]
+    slow = throughput(tiles, ents, item_at, rec, step, accepts)
+    if slow and not any("fastest belt" in w for w in rec["warnings"]):
+        problems.append("belt over capacity with no warning that the line needs more than one belt can carry")
+    return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"warning: {w}" for w in rec["warnings"]]
+
+
+def throughput(tiles, ents, item_at, rec, step, accepts):
+    """Belts carrying more than their tier can. The flow on a tile is taken as
+    the smaller of two upper bounds: what producers upstream can put on it
+    (outputs pushed downstream in full past splitters) and what consumers
+    downstream can take (demands pulled upstream in full past side-loads)."""
+    def nid(t):  # a splitter is one node
+        e = tiles[t]
+        return tuple(e["_occ"][0]) if e["_k"] == "splitter" else t
+    succ, pred = {}, {}
+    for t, e in tiles.items():
+        if e["_k"] not in ("belt", "ug", "splitter"): continue
+        n = nid(t)
+        if n in succ: continue
+        out = []
+        d = e["_d"]
+        if e["_k"] == "ug" and e.get("type") == "input":
+            cur = t
+            for _ in range(UG_MAXES.get(e["name"], UG_MAX)):
+                cur = step(cur, d); o = tiles.get(cur)
+                if o and o["_k"] == "ug" and o["_d"] == d and o["name"] == e["name"]:
+                    if o.get("type") == "output": out.append(cur)
+                    break
+        else:
+            for o in (e["_occ"] if e["_k"] == "splitter" else [t]):
+                nx = step(o, d)
+                if accepts(nx, d): out.append(nid(nx))
+        succ[n] = out
+        for m in out: pred.setdefault(m, []).append(n)
+
+    # Machines run only as much as the plan needs: a step needing 0.6
+    # machines has one machine at 60%.
+    built = {}
+    for e in ents:
+        if e["_k"] == "machine" and e.get("recipe"): built[e["recipe"]] = built.get(e["recipe"], 0) + 1
+    load = rec.get("load", {})
+    def crafts(m):  # crafts per second of a machine entity
+        r = recipes.get(m.get("recipe", ""), {})
+        if not r.get("time"): return 0
+        use = min(1.0, load[m["recipe"]] / built[m["recipe"]]) if m["recipe"] in load and built.get(m["recipe"]) else 1.0
+        return use * speeds.get(m["name"], 1) / r["time"]
+    demand, supply = {}, {}  # item -> node -> items/s put in or taken out there
+    takers, givers = {}, {}
+    for e in ents:
+        if e["_k"] != "inserter": continue
+        reach = 2 if "long" in e["name"] else 1
+        dx, dy = DIRS[e["_d"]]; t = e["_occ"][0]
+        pick = (t[0] + dx * reach, t[1] + dy * reach); drop = (t[0] - dx * reach, t[1] - dy * reach)
+        pe, de = tiles.get(pick), tiles.get(drop)
+        if not pe or not de: continue
+        if pe["_k"] in ("belt", "ug", "splitter") and de["_k"] == "machine":
+            r = recipes.get(de.get("recipe", ""), {})
+            ings, outs = r.get("in", {}), r.get("out", {})
+            for it in item_at.get(pick, ()):  # net use: some recipes hand part of an ingredient back
+                if it in ings: takers.setdefault((id(de), it), []).append((nid(pick), max(0, ings[it] - outs.get(it, 0)) * crafts(de)))
+        elif pe["_k"] == "machine" and de["_k"] in ("belt", "ug", "splitter"):
+            r = recipes.get(pe.get("recipe", ""), {})
+            ings, outs = r.get("in", {}), r.get("out", {})
+            for it in item_at.get(drop, ()):
+                if it in outs: givers.setdefault((id(pe), it), []).append((nid(drop), max(0, outs[it] - ings.get(it, 0)) * crafts(pe)))
+    for table, acc in ((takers, demand), (givers, supply)):
+        for (_, it), lst in table.items():  # a machine's rate is shared by its inserters for that item
+            for n, rate in lst:
+                acc.setdefault(it, {}); acc[it][n] = acc[it].get(n, 0) + rate / len(lst)
+    for c in rec["connections"]:
+        if c.get("external") and tuple(c["from"]) in tiles and tiles[tuple(c["from"])]["_k"] in ("belt", "ug", "splitter"):
+            supply.setdefault(c["item"], {})[nid(tuple(c["from"]))] = float("inf")
+
+    def accumulate(local, nodes, edges):
+        """local[n] plus everything flowing in along edges (within nodes), in topological order."""
+        indeg = {n: 0 for n in nodes}
+        for n in nodes:
+            for m in edges.get(n, []):
+                if m in indeg: indeg[m] += 1
+        tot = {n: local.get(n, 0) for n in nodes}
+        q = deque(n for n in nodes if indeg[n] == 0)
+        while q:
+            n = q.popleft()
+            for m in edges.get(n, []):
+                if m not in indeg: continue
+                tot[m] += tot[n]; indeg[m] -= 1
+                if indeg[m] == 0: q.append(m)
+        return tot
+    by_item = {}
+    for t, its in item_at.items():
+        if t in tiles and tiles[t]["_k"] in ("belt", "ug", "splitter"):
+            for it in its: by_item.setdefault(it, set()).add(nid(t))
+    flow = {}
+    for it, nodes in by_item.items():
+        up = accumulate(supply.get(it, {}), nodes, succ)    # pushed downstream
+        down = accumulate(demand.get(it, {}), nodes, pred)  # pulled upstream
+        for n in nodes: flow[n] = flow.get(n, 0) + min(up[n], down[n])
+    slow = []
+    for n, f in flow.items():
+        e = tiles[n]
+        cap = tier_speed(e["name"]) * (2 if e["_k"] == "splitter" else 1)
+        if f > cap * 1.001: slow.append((f / cap, n, e["name"], f, cap))
+    slow.sort(reverse=True)
+    return [f"{name} at {n} carries ~{f:.1f}/s, holds {cap:g}/s" for _, n, name, f, cap in slow[:5]] +            ([f"... {len(slow) - 5} more tiles over capacity"] if len(slow) > 5 else [])
 
 def size_stats(line):
     rec = json.loads(line)
@@ -350,6 +468,7 @@ if __name__ == "__main__":
     lines = [l.strip() for l in sys.stdin if l.strip()]
     counts = {"ok": 0, "FAIL": 0, "skip": 0}
     fails = []
+    slow_layouts = []  # belts over capacity (reported, not failed)
     area = maxh = ents = n = 0
     # Biggest layouts first so no worker is left with a huge one at the end;
     # results are put back in input order.
@@ -362,11 +481,13 @@ if __name__ == "__main__":
         for target, status, notes, st in results:
             counts[status] += 1
             if status == "FAIL": fails.append((target, notes))
+            if any(n_.startswith("slow:") for n_ in notes): slow_layouts.append(target)
             if st:
                 area += st[0]; maxh = max(maxh, st[1]); ents += st[2]; n += 1
             if verbose:
                 print(target, status); [print("   ", n_) for n_ in notes]
     print(counts)
+    print(f"slow belts in {len(slow_layouts)} layouts")
     if stats: print(f"layouts {n} area {int(area)} max height {maxh} entities {ents}")
     for target, notes in fails[:15]:
         print("FAIL", target); [print("   ", n_) for n_ in [n_ for n_ in notes if not n_.startswith("warning")][:6]]
