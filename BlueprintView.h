@@ -5,7 +5,16 @@
 #include <QHash>
 #include <QPixmap>
 #include <functional>
+#include <memory>
+#include <vector>
 #include "DataProcessor.h"
+#include "LoadAnalysis.h"
+
+class MachineGraphicsItem;
+class QFrame;
+class QListWidget;
+class QTimer;
+class QToolButton;
 
 class BlueprintView : public QGraphicsView {
     Q_OBJECT
@@ -19,6 +28,10 @@ public:
     // fit: zoom to show the whole layout (new target or layout options).
     void setGridAndEntities(const LayoutInfo& layoutInfo, bool fit = false);
     void fitToLayout();
+    // Load overlay: belts and pipes coloured by load / capacity, machines by use.
+    void setLoadAnalyzer(std::function<LoadReport(const LayoutInfo&)> analyzer);
+    void setLoadOverlay(bool on);
+    bool loadOverlay() const { return m_showLoad; }
 
 protected:
     void drawBackground(QPainter* painter, const QRectF& rect) override;
@@ -43,4 +56,24 @@ private:
 
     QPixmap icon(int px, int py, int size); // sprite at pixel (px, py), scaled to size
     void addDirectionArrow(double cx, double cy, int direction, int tileSize, const QColor& color);
+    void applyLoadOverlay();
+    void clearLoadOverlay();
+    void placeOverlayWidgets();
+    void showBottleneck(int entity);
+
+    // Load overlay
+    LayoutInfo m_layout; // the shown layout, analysed on demand
+    std::function<LoadReport(const LayoutInfo&)> m_loadAnalyzer;
+    std::unique_ptr<LoadReport> m_load;
+    bool m_showLoad = false;
+    std::vector<std::pair<int, MachineGraphicsItem*>> m_machineItems; // entity index -> item
+    std::vector<QGraphicsItem*> m_overlayItems;
+    std::vector<QGraphicsItem*> m_overItems; // over capacity: flash
+    QGraphicsItem* m_marker = nullptr;       // ring around the picked bottleneck
+    QToolButton* m_loadButton = nullptr;
+    QWidget* m_legend = nullptr;
+    QFrame* m_bottleneckPanel = nullptr;
+    QListWidget* m_bottleneckList = nullptr;
+    QTimer* m_flashTimer = nullptr;
+    bool m_flashDim = false;
 };

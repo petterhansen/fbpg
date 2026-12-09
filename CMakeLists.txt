@@ -47,6 +47,8 @@ add_executable(FactorioBlueprintGenerator
     PlannerImport.h
     PlannerImportDialog.cpp
     PlannerImportDialog.h
+    LoadAnalysis.cpp
+    LoadAnalysis.h
     resources/resources.qrc
 )
 if(WIN32)
@@ -90,6 +92,23 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     PipelineLayout.cpp
     FoldLayout.cpp
     PlannerImport.cpp
+    LoadAnalysis.cpp
 )
 target_include_directories(layout_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(layout_check PRIVATE Qt6::Core nlohmann_json::nlohmann_json zlibstatic)
+
+# Load overlay screenshot (not built by default):
+#   build\Release\overlay_shot.exe item-advanced-circuit 2 out.png
+add_executable(overlay_shot EXCLUDE_FROM_ALL
+    tools/overlay_shot.cpp
+    BlueprintView.cpp
+    BlueprintView.h
+    MachineGraphicsItem.cpp
+    DataProcessor.cpp
+    ProductionPlanner.cpp
+    PipelineLayout.cpp
+    FoldLayout.cpp
+    LoadAnalysis.cpp
+)
+target_include_directories(overlay_shot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(overlay_shot PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets nlohmann_json::nlohmann_json zlibstatic)

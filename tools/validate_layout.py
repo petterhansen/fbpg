@@ -400,6 +400,17 @@ def validate(line):
     for c in chest_in:
         if not any(cc == c for _, cc, _ in chest_out): problems.append(f"chest at {c}: filled but never emptied")
     slow = throughput(tiles, ents, item_at, rec, step, accepts)
+    if "tile_loads" in rec:  # layout_check with FBPG_LOADS=1: the C++ port (LoadAnalysis) must agree
+        cpp = {(x, y): (f, c) for x, y, f, c in rec["tile_loads"]}
+        py = rec["_flow"]
+        for n in set(cpp) | set(py):
+            if n not in cpp or n not in py:
+                problems.append(f"load: belt node {n} only in {'C++' if n in cpp else 'Python'}"); continue
+            f, c = cpp[n]; pf, pc = py[n]
+            if abs(f - pf) > 1e-6 * max(1, abs(pf)) or abs(c - pc) > 1e-9:
+                problems.append(f"load: {n} C++ {f:.6g}/{c:g} vs Python {pf:.6g}/{pc:g}")
+        if rec.get("pipe_segments", len(ext)) != len(ext):
+            problems.append(f"load: C++ finds {rec['pipe_segments']} pipe segments, Python {len(ext)}")
     if slow and not any("fastest belt" in w for w in rec["warnings"]):
         problems.append("belt over capacity with no warning that the line needs more than one belt can carry")
     return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"warning: {w}" for w in rec["warnings"]]
@@ -497,9 +508,11 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         down = accumulate(demand.get(it, {}), nodes, pred)  # pulled upstream
         for n in nodes: flow[n] = flow.get(n, 0) + min(up[n], down[n])
     slow = []
+    rec["_flow"] = {}  # node -> (flow, capacity), compared with the C++ loads
     for n, f in flow.items():
         e = tiles[n]
         cap = tier_speed(e["name"]) * (2 if e["_k"] == "splitter" else 1)
+        rec["_flow"][n] = (f, cap)
         if f > cap * 1.001: slow.append((f / cap, n, e["name"], f, cap))
     slow.sort(reverse=True)
     return [f"{name} at {n} carries ~{f:.1f}/s, holds {cap:g}/s" for _, n, name, f, cap in slow[:5]] +            ([f"... {len(slow) - 5} more tiles over capacity"] if len(slow) > 5 else [])
