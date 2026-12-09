@@ -51,6 +51,7 @@ private:
     void startAlternativesSearch();
     void showAlternatives(const std::vector<PlanAlternative>& alternatives);
     void generateLayout();
+    void showLayout(const LayoutInfo& info, const QString& key);
 
     QString itemLabel(const std::string& itemId) const;
     static QString formatRate(double rate);
@@ -93,6 +94,8 @@ private:
 
     // Alternatives run on a worker thread; a newer generation cancels older ones.
     int m_generation = 0;
+    int m_layoutGeneration = 0; // bumped per layout request; older results are dropped
+    bool m_layoutBusy = false;
     std::shared_ptr<std::atomic<int>> m_latestGeneration = std::make_shared<std::atomic<int>>(0);
 
     DataProcessor m_processor;

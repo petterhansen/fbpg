@@ -489,8 +489,10 @@ void MainWindow::showAlternatives(const std::vector<PlanAlternative>& alternativ
 // ---------------------------------------------------------------------------
 
 void MainWindow::generateLayout() {
+    ++m_layoutGeneration; // any layout still running is now stale
     if (!m_plan.valid) {
         m_blueprintOutput->setText(QString::fromStdString(m_plan.error));
+        m_copyButton->setEnabled(true);
         m_layoutInfoLabel->clear();
         m_view->setGridAndEntities(LayoutInfo{});
         m_warningsLabel->hide();
@@ -508,16 +510,40 @@ void MainWindow::generateLayout() {
     settings.squareFold = m_settingsFoldCheck->isChecked();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
 
-    QApplication::setOverrideCursor(Qt::WaitCursor); // the square fold can take a few seconds
-    LayoutInfo info = m_processor.generateBlueprint(m_plan.stages, selections, settings);
-    QApplication::restoreOverrideCursor();
-    m_blueprintOutput->setText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
-    m_blueprintOutput->setCursorPosition(0);
-    m_copyButton->setText("Copy blueprint");
-
     // Refit the view for a new target or layout options; keep the view on smaller edits.
     QString key = QString::fromStdString(m_plan.targetItem) + "|" + QString::number(settings.layoutMode) + "|" +
                   QString::number(settings.squareFold);
+
+    // Lay out off the UI thread (the square fold can take seconds). One
+    // layout runs at a time; edits made meanwhile start a fresh one when it
+    // ends, and its stale result is dropped.
+    m_copyButton->setEnabled(false);
+    m_layoutInfoLabel->setText("Laying out…");
+    if (m_layoutBusy) return;
+    m_layoutBusy = true;
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    const int gen = m_layoutGeneration;
+    auto stages = m_plan.stages;
+    DataProcessor* processor = &m_processor;
+    QThreadPool::globalInstance()->start([this, gen, stages, selections, settings, key, processor] {
+        LayoutInfo info = processor->generateBlueprint(stages, selections, settings);
+        QMetaObject::invokeMethod(this, [this, gen, info = std::move(info), key] {
+            m_layoutBusy = false;
+            QApplication::restoreOverrideCursor();
+            if (gen != m_layoutGeneration) {
+                if (m_plan.valid) generateLayout(); // the inputs changed meanwhile
+                return;
+            }
+            showLayout(info, key);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
+    m_copyButton->setEnabled(true);
+    m_blueprintOutput->setText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
+    m_blueprintOutput->setCursorPosition(0);
+    m_copyButton->setText("Copy blueprint");
     m_view->setGridAndEntities(info, key != m_lastLayoutKey);
     m_lastLayoutKey = key;
 

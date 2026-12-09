@@ -18,6 +18,7 @@
 #include <queue>
 #include <set>
 #include <cstdio>
+#include <chrono>
 
 namespace {
 int dxOf(int d) { return d == Direction::East ? 1 : d == Direction::West ? -1 : 0; }
@@ -86,16 +87,53 @@ struct Board {
 
 struct Placed { std::string name; int x, y, dir; std::string ugType; };
 
+// FBPG_FOLD_TIME: where the fold spends its time.
+struct FoldTimer {
+    double strips = 0, negotiate = 0, lay = 0, board = 0;
+    long routes = 0, expanded = 0;
+};
+thread_local FoldTimer g_foldTime;
+double nowSec() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 // One transfer: from an export port (entered moving East) to an import port
 // (left moving East). Returns the entities to place, empty when no route.
 std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, const LayoutPort& from, const LayoutPort& to, bool fluid,
                               const std::string& belt, const std::string& underground, int ugReach,
                               const std::string& pipe, const std::string& ptg, int ptgReach,
-                              const std::vector<float>* extra, int maxExpand) {
+                              const std::vector<float>* extra, int maxExpand, int window) {
     const int N = B.w * B.h * 4;
-    std::vector<float> g(N, 1e30f);
-    std::vector<int> parent(N, -1);
-    std::vector<int> how(N, 0); // move: 0 belt/pipe, L>0 underground of length L; low bits: out dir index
+    // Search state is kept between calls and reset lazily (a stamp per
+    // state): clearing whole-board arrays for every route cost more than
+    // the searches themselves.
+    struct Buffers {
+        std::vector<float> g;
+        std::vector<int> parent, how; // how: 0 belt/pipe, L>0 underground of length L; low bits: out dir index
+        std::vector<unsigned> stamp;
+        unsigned cur = 0;
+    };
+    thread_local Buffers buf;
+    if (static_cast<int>(buf.g.size()) < N) {
+        buf.g.resize(N);
+        buf.parent.resize(N);
+        buf.how.resize(N);
+        buf.stamp.assign(N, 0);
+        buf.cur = 0;
+    }
+    if (++buf.cur == 0) { std::fill(buf.stamp.begin(), buf.stamp.end(), 0u); buf.cur = 1; }
+    auto& g = buf.g;
+    auto& parent = buf.parent;
+    auto& how = buf.how;
+    auto touch = [&](int k) {
+        if (buf.stamp[k] == buf.cur) return;
+        buf.stamp[k] = buf.cur;
+        g[k] = 1e30f;
+        parent[k] = -1;
+        how[k] = 0;
+    };
+    // Only a box around both ends, when a window is given.
+    const int wx0 = window > 0 ? std::min(from.x, to.x) - window : INT_MIN, wx1 = window > 0 ? std::max(from.x, to.x) + window : INT_MAX;
+    const int wy0 = window > 0 ? std::min(from.y, to.y) - window : INT_MIN, wy1 = window > 0 ? std::max(from.y, to.y) + window : INT_MAX;
+    auto inWin = [&](int x, int y) { return B.in(x, y) && x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1; };
     using QE = std::pair<float, int>;
     std::priority_queue<QE, std::vector<QE>, std::greater<QE>> open;
     auto key = [&](int x, int y, int d) { return B.at(x, y) * 4 + dirIndex(d); };
@@ -103,6 +141,7 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
     auto hcost = [&](int x, int y) { return 1.5f * static_cast<float>(std::abs(x - to.x) + std::abs(y - to.y)); };
     if (!B.in(from.x, from.y) || !B.in(to.x, to.y)) return {};
     int start = key(from.x, from.y, Direction::East);
+    touch(start);
     g[start] = 0;
     open.push({hcost(from.x, from.y), start});
     const int nameU = B.names.count(fluid ? ptg : underground) ? B.names.at(fluid ? ptg : underground) : -2;
@@ -197,10 +236,11 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
         if (plain) {
             for (int dout : {din, turnL(din), turnR(din)}) {
                 int nx = x + dxOf(dout), ny = y + dyOf(dout);
-                if (!B.in(nx, ny) || (nx == from.x && ny == from.y)) continue;
+                if (!inWin(nx, ny) || (nx == from.x && ny == from.y)) continue;
                 if (onPath(k, B.at(nx, ny))) continue;
                 int nk = key(nx, ny, dout);
                 float ng = gc + step + (dout != din ? 0.2f : 0.0f);
+                touch(nk);
                 if (ng < g[nk]) { g[nk] = ng; parent[nk] = k; how[nk] = dirIndex(dout); open.push({ng + hcost(nx, ny), nk}); }
             }
         }
@@ -215,7 +255,7 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
         if ((frontBlocked || frontPriced || (fluid && !plain)) && entryOk && nameU != -2) {
             for (int L = 2; L <= reach; ++L) {
                 int qx = x + dxOf(din) * L, qy = y + dyOf(din) * L;
-                if (!B.in(qx, qy)) break;
+                if (!inWin(qx, qy)) break;
                 bool exitOk = fluid ? !(B.f(qx, qy) & Board::Occupied) && !banned(qx, qy) : beltOk(qx, qy);
                 if (!exitOk) continue;
                 if (!lineClear(x, y, din, L)) break;
@@ -225,10 +265,11 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
                     break;
                 }
                 int nx = qx + dxOf(din), ny = qy + dyOf(din);
-                if (!B.in(nx, ny)) break;
+                if (!inWin(nx, ny)) break;
                 if ((nx == from.x && ny == from.y) || onPath(k, B.at(nx, ny)) || onPath(k, B.at(qx, qy))) continue;
                 int nk = key(nx, ny, din);
                 float ng = gc + L + 3.0f + (extra ? (*extra)[B.at(qx, qy)] : 0.0f);
+                touch(nk);
                 if (ng < g[nk]) { g[nk] = ng; parent[nk] = k; how[nk] = (L << 2) | dirIndex(din); open.push({ng + hcost(nx, ny), nk}); }
             }
         }
@@ -246,6 +287,11 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
             out.push_back({underground, x, y, Direction::East, "input"});
         }
         goal = goalFrom;
+    }
+    g_foldTime.routes++;
+    g_foldTime.expanded += expanded;
+    if (goalFrom >= 0) {
+        // Reached by an underground ending on the port: placed above.
     } else if (goal < 0) {
         if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  expanded " << expanded << std::endl;
         return {};
@@ -282,12 +328,20 @@ std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPo
                           const std::string& belt, const std::string& underground, int ugReach,
                           const std::string& pipe, const std::string& ptg, int ptgReach,
                           const std::vector<float>* extra = nullptr, int maxExpand = 2000000) {
-    std::vector<char> ban(B.flags.size(), 0);
+    // Near the ends first (cheap), then the whole board.
+    for (int window : {24, 0}) {
+    // Banned tiles (loops found so far); kept between calls, cleared on the way out.
+    thread_local std::vector<char> ban;
+    thread_local std::vector<int> banned;
+    if (ban.size() < B.flags.size()) ban.assign(B.flags.size(), 0);
+    struct Unban {
+        ~Unban() { for (int c : banned) ban[c] = 0; banned.clear(); }
+    } unban;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        auto path = routeOnce(B, ban, from, to, fluid, belt, underground, ugReach, pipe, ptg, ptgReach, extra, maxExpand);
+        auto path = routeOnce(B, ban, from, to, fluid, belt, underground, ugReach, pipe, ptg, ptgReach, extra, maxExpand, window);
         if (path.empty()) {
-            if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  A* found nothing on attempt " << attempt << std::endl;
-            return path;
+            if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  A* found nothing on attempt " << attempt << " window " << window << std::endl;
+            break;
         }
         std::map<std::pair<int, int>, int> seen;
         bool clean = true;
@@ -296,7 +350,7 @@ std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPo
             if (fresh) continue;
             clean = false;
             if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  path crosses itself at " << path[i].x << "," << path[i].y << " loop " << i - it->second << std::endl;
-            if (B.in(path[i].x, path[i].y)) ban[B.at(path[i].x, path[i].y)] = 1;
+            if (B.in(path[i].x, path[i].y)) { ban[B.at(path[i].x, path[i].y)] = 1; banned.push_back(B.at(path[i].x, path[i].y)); }
         }
         // An underground pair must not span another of the route's own
         // undergrounds of the same kind on its line: they would pair wrongly.
@@ -313,10 +367,11 @@ std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPo
                 if (!between) continue;
                 clean = false;
                 if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  underground spans its own at " << c.x << "," << c.y << std::endl;
-                if (B.in(c.x, c.y)) ban[B.at(c.x, c.y)] = 1;
+                if (B.in(c.x, c.y)) { ban[B.at(c.x, c.y)] = 1; banned.push_back(B.at(c.x, c.y)); }
             }
         }
         if (clean) return path;
+    }
     }
     return {};
 }
@@ -326,7 +381,19 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                                      const std::unordered_map<std::string, std::string>& machineSelections,
                                      const GlobalSettings& settings) {
     const bool debug = std::getenv("FBPG_FOLD_DEBUG") != nullptr;
+    g_foldTime = FoldTimer{};
+    const double tStart = nowSec();
     LayoutInfo base = layoutBest(stages, machineSelections, settings, nullptr, false);
+    const double tBase = nowSec() - tStart;
+    struct Report {
+        double t0, base;
+        ~Report() {
+            if (!std::getenv("FBPG_FOLD_TIME")) return;
+            const auto& f = g_foldTime;
+            std::cerr << "FOLDTIME total " << nowSec() - t0 << " base " << base << " strips " << f.strips << " board " << f.board
+                      << " negotiate " << f.negotiate << " lay " << f.lay << " routes " << f.routes << " expanded " << f.expanded << std::endl;
+        }
+    } report{tStart, tBase};
     auto finished = [&](LayoutInfo l) {
         if (l.error.empty()) finishLayout(l, settings);
         return l;
@@ -383,9 +450,14 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         return 5;
     };
 
-    auto attempt = [&](int k, bool exportFirst, int spread) -> LayoutInfo {
-        LayoutInfo none;
-        none.error = "fold failed";
+    // The strips depend only on k: lay them out once per k, not per try.
+    struct Strips { bool ok = false; std::vector<StripIO> io; std::vector<LayoutInfo> L; };
+    std::map<int, Strips> stripCache;
+    auto layStrips = [&](int k) -> const Strips& {
+        auto cached = stripCache.find(k);
+        if (cached != stripCache.end()) return cached->second;
+        Strips& st = stripCache[k];
+        auto lay = [&]() -> bool {
         // Cut where the running width passes each k-th of the total.
         std::vector<int> stripOf(stages.size(), -1);
         double run = 0;
@@ -400,7 +472,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         for (size_t i = 0; i < stages.size(); ++i)
             if (stripOf[i] >= 0) parts[stripOf[i]].push_back(stages[i]);
         for (const auto& p : parts)
-            if (p.empty()) { if (debug) std::cerr << "FOLD empty strip" << std::endl; return none; }
+            if (p.empty()) { if (debug) std::cerr << "FOLD empty strip" << std::endl; return false; }
         // Flows: producer strip and the strips that use each item.
         // Only items one strip makes are handed on; anything made in several
         // strips stays with each (users elsewhere get it as an input).
@@ -410,7 +482,8 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             madeIn[stages[i].itemId].insert(stripOf[i]);
             for (const auto& u : uses[i]) usedIn[u].insert(stripOf[i]);
         }
-        std::vector<StripIO> io(k);
+        auto& io = st.io;
+        io.assign(k, StripIO{});
         for (const auto& [item, users] : usedIn) {
             auto m = madeIn.find(item);
             if (m == madeIn.end() || m->second.size() != 1) continue;
@@ -420,11 +493,12 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             for (int s = from + 1; s <= last; ++s) io[s].imports.insert(item);
         }
         for (int s = 0; s + 1 < k; ++s) io[s].bottom = false;
-        std::vector<LayoutInfo> L(k);
+        auto& L = st.L;
+        L.assign(k, LayoutInfo{});
         for (int round = 0; round < 2; ++round) {
         for (int s = 0; s < k; ++s) {
             L[s] = layoutBest(parts[s], machineSelections, stripSettings, &io[s], false);
-            if (!L[s].error.empty()) { if (debug) std::cerr << "FOLD strip error " << L[s].error << std::endl; return none; }
+            if (!L[s].error.empty()) { if (debug) std::cerr << "FOLD strip error " << L[s].error << std::endl; return false; }
             if (debug) {
                 std::cerr << "FOLD k=" << k << " strip " << s << " ports";
                 for (const auto& p : L[s].ports) std::cerr << " " << (p.import ? "in:" : "out:") << p.item << "@" << p.x << "," << p.y;
@@ -446,6 +520,21 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         for (auto& x : io)
             for (const auto& d : dropped) { x.imports.erase(d); x.exports.erase(d); }
         }
+        return true;
+        };
+        double t0 = nowSec();
+        st.ok = lay();
+        g_foldTime.strips += nowSec() - t0;
+        return st;
+    };
+
+    auto attempt = [&](int k, bool exportFirst, int spread) -> LayoutInfo {
+        LayoutInfo none;
+        none.error = "fold failed";
+        const Strips& st = layStrips(k);
+        if (!st.ok) return none;
+        const auto& io = st.io;
+        const auto& L = st.L;
         // Stack: strip s at offset oy[s]; gaps hold the transfers.
         auto weight = [&](int s) {
             int n = 0;
@@ -484,6 +573,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             out.overlaps += L[s].overlaps;
         }
         // Route the transfers between neighbouring strips.
+        double tBoard = nowSec();
         Board B;
         B.x0 = minX - margin;
         B.y0 = -2;
@@ -503,6 +593,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                     if (B.in(xx, yy)) B.cost[B.at(xx, yy)] = 6;
         }
         for (size_t i = 0; i < out.entities.size(); ++i) B.addEntity(out.entities[i], out.footprints[i]);
+        g_foldTime.board += nowSec() - tBoard;
         auto place = [&](const Placed& p) {
             BlueprintEntity e{};
             e.name = p.name;
@@ -571,6 +662,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             // and repeat until no tile is shared. The real routes below are
             // then steered off the others' negotiated paths.
             std::map<std::pair<int, int>, std::vector<Placed>> negotiated; // by export tile
+            double tNeg = nowSec();
             if (jobs.size() > 1 && !std::getenv("FBPG_FOLD_NONEG")) {
                 Board N = B;
                 const size_t cells = N.flags.size();
@@ -589,9 +681,13 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 }
                 std::vector<float> hist(cells, 0.0f), extraBelt(cells, 0.0f), extraPipe(cells, 0.0f);
                 std::vector<int> present(cells, 0), halo(cells, 0);
+                std::vector<int> live; // cells ever priced: only these need repricing
+                std::vector<char> isLive(cells, 0);
+                auto mark = [&](int c) { if (!isLive[c]) { isLive[c] = 1; live.push_back(c); } };
                 std::vector<std::vector<Placed>> paths(jobs.size());
                 float pf = 0.5f;
                 auto price = [&](int c) {
+                    mark(c);
                     extraBelt[c] = hist[c] + pf * (1.0f + hist[c]) * 4.0f * present[c];
                     extraPipe[c] = extraBelt[c] + pf * (1.0f + hist[c]) * 4.0f * halo[c];
                 };
@@ -650,13 +746,14 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                     if (over < bestOver) { bestOver = over; bestPaths = paths; sinceBest = 0; }
                     else ++sinceBest; // stalled: stop paying for more rounds
                     pf *= 1.8f;
-                    for (size_t c = 0; c < cells; ++c)
-                        if (present[c] || halo[c] || hist[c] > 0) price(static_cast<int>(c));
+                    for (size_t i = 0; i < live.size(); ++i) price(live[i]);
                 }
                 // Close is good enough to steer by; the passes below settle the rest.
                 if (!stuck && !bestPaths.empty())
                     for (size_t j = 0; j < jobs.size(); ++j) negotiated[{jobs[j].first.x, jobs[j].first.y}] = bestPaths[j];
             }
+            g_foldTime.negotiate += nowSec() - tNeg;
+            double tLay = nowSec();
             std::vector<float> steer;
             if (!negotiated.empty()) steer.assign(B.flags.size(), 0.0f);
             bool boundaryOk = false;
@@ -696,8 +793,10 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                     for (const auto& q : np)
                         if (B.in(q.x, q.y)) { steer[B.at(q.x, q.y)] = 8.0f; steered.push_back(B.at(q.x, q.y)); }
                 }
+                // A route that exists is found well within this; past it the
+                // search only proves there is none, at great cost.
                 auto path = route(B, ex, im, ex.fluid, ex.belt, ex.underground, ugReach(ex.underground), pipe, ptg, ptgReach,
-                                  negotiated.empty() ? nullptr : &steer);
+                                  negotiated.empty() ? nullptr : &steer, 400000);
                 for (int c : steered) steer[c] = 0.0f;
                 if (path.empty()) {
                     if (debug) {
@@ -745,6 +844,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             jobs.erase(jobs.begin() + failed);
             jobs.insert(jobs.begin(), jf);
             }
+            g_foldTime.lay += nowSec() - tLay;
             if (!boundaryOk) return none;
         }
         // Connections: an imported item comes from its producer upstream.
