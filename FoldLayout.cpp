@@ -90,7 +90,8 @@ struct Placed { std::string name; int x, y, dir; std::string ugType; };
 // (left moving East). Returns the entities to place, empty when no route.
 std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, const LayoutPort& from, const LayoutPort& to, bool fluid,
                               const std::string& belt, const std::string& underground, int ugReach,
-                              const std::string& pipe, const std::string& ptg, int ptgReach) {
+                              const std::string& pipe, const std::string& ptg, int ptgReach,
+                              const std::vector<float>* extra, int maxExpand) {
     const int N = B.w * B.h * 4;
     std::vector<float> g(N, 1e30f);
     std::vector<int> parent(N, -1);
@@ -183,14 +184,14 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
         int cell = k / 4, di = k % 4;
         int x = B.x0 + cell % B.w, y = B.y0 + cell / B.w, din = kDirs[di];
         if (fs - hcost(x, y) > g[k] + 1e-3f) continue;
-        if (++expanded > 2000000 || goalFrom >= 0) break;
+        if (++expanded > maxExpand || goalFrom >= 0) break;
         float gc = g[k];
         if (x == to.x && y == to.y && din != Direction::West) {
             bool ok = fluid ? pipeOk(x, y, (1 << dirIndex(opposite(din))) | (1 << dirIndex(Direction::East)))
                             : beltOk(x, y);
             if (ok) { goal = k; break; }
         }
-        float step = 1.0f + B.cost[cell];
+        float step = 1.0f + B.cost[cell] + (extra ? (*extra)[cell] : 0.0f);
         // Plain tile.
         bool plain = fluid ? pipeOk(x, y, 1 << dirIndex(opposite(din))) : beltOk(x, y);
         if (plain) {
@@ -209,7 +210,9 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
         bool entryOk = fluid ? !(B.f(x, y) & Board::Occupied) && !banned(x, y) : beltOk(x, y);
         // A pipe-to-ground only connects along its axis, so it may also start
         // where a plain pipe would touch another fluid.
-        if ((frontBlocked || (fluid && !plain)) && entryOk && nameU != -2) {
+        // Also under tiles other routes want (negotiation prices them).
+        bool frontPriced = extra && B.in(fx, fy) && (*extra)[B.at(fx, fy)] > 0.0f;
+        if ((frontBlocked || frontPriced || (fluid && !plain)) && entryOk && nameU != -2) {
             for (int L = 2; L <= reach; ++L) {
                 int qx = x + dxOf(din) * L, qy = y + dyOf(din) * L;
                 if (!B.in(qx, qy)) break;
@@ -225,7 +228,7 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
                 if (!B.in(nx, ny)) break;
                 if ((nx == from.x && ny == from.y) || onPath(k, B.at(nx, ny)) || onPath(k, B.at(qx, qy))) continue;
                 int nk = key(nx, ny, din);
-                float ng = gc + L + 3.0f;
+                float ng = gc + L + 3.0f + (extra ? (*extra)[B.at(qx, qy)] : 0.0f);
                 if (ng < g[nk]) { g[nk] = ng; parent[nk] = k; how[nk] = (L << 2) | dirIndex(din); open.push({ng + hcost(nx, ny), nk}); }
             }
         }
@@ -277,10 +280,11 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
 // tiles of such a loop and try again.
 std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPort& to, bool fluid,
                           const std::string& belt, const std::string& underground, int ugReach,
-                          const std::string& pipe, const std::string& ptg, int ptgReach) {
+                          const std::string& pipe, const std::string& ptg, int ptgReach,
+                          const std::vector<float>* extra = nullptr, int maxExpand = 2000000) {
     std::vector<char> ban(B.flags.size(), 0);
     for (int attempt = 0; attempt < 8; ++attempt) {
-        auto path = routeOnce(B, ban, from, to, fluid, belt, underground, ugReach, pipe, ptg, ptgReach);
+        auto path = routeOnce(B, ban, from, to, fluid, belt, underground, ugReach, pipe, ptg, ptgReach, extra, maxExpand);
         if (path.empty()) {
             if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  A* found nothing on attempt " << attempt << std::endl;
             return path;
@@ -293,6 +297,24 @@ std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPo
             clean = false;
             if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  path crosses itself at " << path[i].x << "," << path[i].y << " loop " << i - it->second << std::endl;
             if (B.in(path[i].x, path[i].y)) ban[B.at(path[i].x, path[i].y)] = 1;
+        }
+        // An underground pair must not span another of the route's own
+        // undergrounds of the same kind on its line: they would pair wrongly.
+        for (size_t i = 0; i + 1 < path.size() && clean; ++i) {
+            const Placed& a = path[i];
+            const Placed& b = path[i + 1];
+            bool ugA = a.name == underground || a.name == ptg;
+            if (!ugA || b.name != a.name || (a.x != b.x && a.y != b.y) || std::abs(a.x - b.x) + std::abs(a.y - b.y) < 2) continue;
+            for (size_t k = 0; k < path.size() && clean; ++k) {
+                const Placed& c = path[k];
+                if (k == i || k == i + 1 || c.name != a.name) continue;
+                bool between = a.x == b.x ? c.x == a.x && c.y > std::min(a.y, b.y) && c.y < std::max(a.y, b.y)
+                                          : c.y == a.y && c.x > std::min(a.x, b.x) && c.x < std::max(a.x, b.x);
+                if (!between) continue;
+                clean = false;
+                if (std::getenv("FBPG_FOLD_DEBUG")) std::cerr << "  underground spans its own at " << c.x << "," << c.y << std::endl;
+                if (B.in(c.x, c.y)) ban[B.at(c.x, c.y)] = 1;
+            }
         }
         if (clean) return path;
     }
@@ -544,6 +566,99 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             // first on the next pass.
             const Board snap = B;
             const size_t entSnap = out.entities.size();
+            // Negotiated congestion (PathFinder): route every transfer as if
+            // alone, make tiles that several want dearer (now and for good),
+            // and repeat until no tile is shared. The real routes below are
+            // then steered off the others' negotiated paths.
+            std::map<std::pair<int, int>, std::vector<Placed>> negotiated; // by export tile
+            if (jobs.size() > 1 && !std::getenv("FBPG_FOLD_NONEG")) {
+                Board N = B;
+                const size_t cells = N.flags.size();
+                std::vector<std::vector<int>> resv(jobs.size());
+                for (size_t j = 0; j < jobs.size(); ++j) {
+                    const auto& ex = jobs[j].first;
+                    const auto& im = jobs[j].second;
+                    for (int d = 0; d <= 2; ++d)
+                        for (auto t : {std::make_pair(ex.x + d, ex.y), std::make_pair(im.x - d, im.y)})
+                            if (N.in(t.first, t.second) && !(N.f(t.first, t.second) & Board::Occupied)) {
+                                N.flags[N.at(t.first, t.second)] |= Board::Occupied;
+                                resv[j].push_back(N.at(t.first, t.second));
+                            }
+                    for (const LayoutPort* p : {&ex, &im})
+                        if (N.in(p->x, p->y)) resv[j].push_back(N.at(p->x, p->y));
+                }
+                std::vector<float> hist(cells, 0.0f), extraBelt(cells, 0.0f), extraPipe(cells, 0.0f);
+                std::vector<int> present(cells, 0), halo(cells, 0);
+                std::vector<std::vector<Placed>> paths(jobs.size());
+                float pf = 0.5f;
+                auto price = [&](int c) {
+                    extraBelt[c] = hist[c] + pf * (1.0f + hist[c]) * 4.0f * present[c];
+                    extraPipe[c] = extraBelt[c] + pf * (1.0f + hist[c]) * 4.0f * halo[c];
+                };
+                // Tiles beside a route's plain pipes (pipe-to-grounds connect
+                // along their axis only), each once.
+                auto haloCells = [&](const std::vector<Placed>& path, auto&& fn) {
+                    std::set<int> seen;
+                    for (const auto& q : path) {
+                        if (q.name != pipe) continue;
+                        for (int d : kDirs) {
+                            int x = q.x + dxOf(d), y = q.y + dyOf(d);
+                            if (N.in(x, y) && seen.insert(N.at(x, y)).second) fn(N.at(x, y));
+                        }
+                    }
+                };
+                auto account = [&](size_t j, int sign) {
+                    for (const auto& q : paths[j])
+                        if (N.in(q.x, q.y)) { present[N.at(q.x, q.y)] += sign; price(N.at(q.x, q.y)); }
+                    if (jobs[j].first.fluid) haloCells(paths[j], [&](int c) { halo[c] += sign; price(c); });
+                };
+                bool converged = false, stuck = false;
+                int bestOver = INT_MAX;
+                std::vector<std::vector<Placed>> bestPaths;
+                int sinceBest = 0;
+                for (int iter = 0; iter < 12 && !converged && !stuck && sinceBest < 3; ++iter) {
+                    for (size_t j = 0; j < jobs.size() && !stuck; ++j) {
+                        const auto& ex = jobs[j].first;
+                        const auto& im = jobs[j].second;
+                        account(j, -1);
+                        std::vector<unsigned char> keep;
+                        for (int c : resv[j]) { keep.push_back(N.flags[c]); N.flags[c] &= ~Board::Occupied; }
+                        unsigned char exFlags = N.in(ex.x, ex.y) ? N.f(ex.x, ex.y) : 0;
+                        if (N.in(ex.x, ex.y)) N.flags[N.at(ex.x, ex.y)] &= ~Board::FedInto;
+                        paths[j] = route(N, ex, im, ex.fluid, ex.belt, ex.underground, ugReach(ex.underground), pipe, ptg, ptgReach,
+                                         ex.fluid ? &extraPipe : &extraBelt, 250000); // a sketch: cheap or nothing
+                        if (N.in(ex.x, ex.y)) N.flags[N.at(ex.x, ex.y)] = exFlags;
+                        for (size_t i = 0; i < resv[j].size(); ++i) N.flags[resv[j][i]] = keep[i];
+                        if (paths[j].empty()) stuck = true; // no way even alone: leave it to the passes below
+                        else account(j, +1);
+                    }
+                    if (stuck) break;
+                    // Shared tiles: two routes on one tile, or a pipe beside another fluid's.
+                    int over = 0, overTile = 0;
+                    for (size_t j = 0; j < jobs.size(); ++j) {
+                        std::set<int> own;
+                        if (jobs[j].first.fluid) haloCells(paths[j], [&](int c) { own.insert(c); });
+                        for (const auto& q : paths[j]) {
+                            if (!N.in(q.x, q.y)) continue;
+                            int c = N.at(q.x, q.y);
+                            bool clash = present[c] > 1 || (q.name == pipe && halo[c] > (own.count(c) ? 1 : 0));
+                            if (clash) { hist[c] += 1.0f; ++over; overTile += present[c] > 1; }
+                        }
+                    }
+                    if (debug) std::cerr << "FOLD negotiate strip " << s << " iter " << iter << " shared " << over << " (same tile " << overTile << ") jobs " << jobs.size() << std::endl;
+                    converged = over == 0;
+                    if (over < bestOver) { bestOver = over; bestPaths = paths; sinceBest = 0; }
+                    else ++sinceBest; // stalled: stop paying for more rounds
+                    pf *= 1.8f;
+                    for (size_t c = 0; c < cells; ++c)
+                        if (present[c] || halo[c] || hist[c] > 0) price(static_cast<int>(c));
+                }
+                // Close is good enough to steer by; the passes below settle the rest.
+                if (!stuck && !bestPaths.empty())
+                    for (size_t j = 0; j < jobs.size(); ++j) negotiated[{jobs[j].first.x, jobs[j].first.y}] = bestPaths[j];
+            }
+            std::vector<float> steer;
+            if (!negotiated.empty()) steer.assign(B.flags.size(), 0.0f);
             bool boundaryOk = false;
             for (int pass = 0; pass < 8 && !boundaryOk; ++pass) {
             if (pass > 0) {
@@ -574,7 +689,16 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 for (const LayoutPort* p : {&ex, &im})
                     if (B.in(p->x, p->y)) B.flags[B.at(p->x, p->y)] &= ~Board::Occupied;
                 if (B.in(ex.x, ex.y)) B.flags[B.at(ex.x, ex.y)] &= ~Board::FedInto; // the row's own end feeds it
-                auto path = route(B, ex, im, ex.fluid, ex.belt, ex.underground, ugReach(ex.underground), pipe, ptg, ptgReach);
+                // Keep off the tiles the other transfers negotiated.
+                std::vector<int> steered;
+                for (const auto& [key, np] : negotiated) {
+                    if (key == std::make_pair(ex.x, ex.y)) continue;
+                    for (const auto& q : np)
+                        if (B.in(q.x, q.y)) { steer[B.at(q.x, q.y)] = 8.0f; steered.push_back(B.at(q.x, q.y)); }
+                }
+                auto path = route(B, ex, im, ex.fluid, ex.belt, ex.underground, ugReach(ex.underground), pipe, ptg, ptgReach,
+                                  negotiated.empty() ? nullptr : &steer);
+                for (int c : steered) steer[c] = 0.0f;
                 if (path.empty()) {
                     if (debug) {
                         std::cerr << "FOLD no route for " << ex.item << " strip " << s << " from " << ex.x << "," << ex.y
