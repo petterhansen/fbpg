@@ -176,6 +176,12 @@ void MainWindow::setupUi() {
     m_settingsModeCombo->setCurrentIndex(1);
     connect(m_settingsModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsModeCombo);
+    m_settingsFoldCheck = new QCheckBox("Square fold - stack the line in strips");
+    m_settingsFoldCheck->setToolTip("Cuts a long line into strips stacked into a near-square, with belts and pipes "
+                                    "carrying items between strips. Slower to lay out; falls back to one line "
+                                    "when the transfers cannot be routed.");
+    connect(m_settingsFoldCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsFoldCheck);
 
     settingsLayout->addWidget(new QLabel("Electric Pole:"));
     m_settingsPoleCombo = new NoWheelComboBox();
@@ -479,6 +485,7 @@ void MainWindow::generateLayout() {
     settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
     settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
     settings.layoutMode = m_settingsModeCombo->currentData().toInt();
+    settings.squareFold = m_settingsFoldCheck->isChecked();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
 
     LayoutInfo info = m_processor.generateBlueprint(m_plan.stages, selections, settings);

@@ -73,6 +73,7 @@ private:
     QComboBox* m_settingsInserterCombo = nullptr;
     QComboBox* m_settingsPoleCombo = nullptr;
     QComboBox* m_settingsModeCombo = nullptr;
+    QCheckBox* m_settingsFoldCheck = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
 
     QTextEdit* m_blueprintOutput = nullptr;

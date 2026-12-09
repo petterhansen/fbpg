@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -163,6 +164,24 @@ struct LayoutMerge {
     std::string itemA, itemB;
 };
 
+// Fold (GlobalSettings::squareFold): a belt or pipe end where a strip hands an
+// item to a later strip. Exports: the first tile past the row's end (the row
+// arrives moving East). Imports: the tile left of the row's first tile, which
+// the transfer must enter moving East.
+struct LayoutPort {
+    std::string item;
+    bool fluid = false;
+    bool import = false;
+    int x = 0, y = 0;
+    std::string belt, underground; // the row's belt tier (belts)
+};
+
+// Fold: what one strip receives from earlier strips and hands to later ones.
+struct StripIO {
+    std::unordered_set<std::string> imports, exports;
+    bool bottom = true; // the lowest strip: raw inputs may enter from below
+};
+
 struct LayoutInfo {
     std::string error; // Non-empty when no layout was generated
     std::string blueprintString;
@@ -173,6 +192,9 @@ struct LayoutInfo {
     std::vector<LayoutMerge> merges;
     std::vector<std::string> unpipedRecipes; // stages whose fluids were left for the player
     int overlaps = 0; // tiles claimed twice (should always be 0)
+    std::vector<std::array<int, 4>> footprints; // per entity: tile x, y, w, h
+    std::vector<LayoutPort> ports;               // fold strips only
+    std::vector<std::array<int, 4>> stageSpans;  // per block, left to right: stage index, zone x0, x1, height
 };
 
 struct GlobalSettings {
@@ -182,6 +204,7 @@ struct GlobalSettings {
     std::string defaultPole; // electric pole placed for power coverage
     int layoutMode = 1;      // 0 spacious (one column per stage), 1 compact, 2 dense (mirrored column pairs)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
+    bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block
 };
 
 class DataProcessor {
@@ -227,7 +250,10 @@ public:
 
 private:
     // One layout attempt; generateBlueprint picks the best of several.
-    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch);
+    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
+    LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
+    LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     

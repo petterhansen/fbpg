@@ -56,6 +56,14 @@
 // unused by-products leave straight down through it, so no fluid row has to
 // span the whole layout. Pipe connection
 // points come from game-json/fluid-ports.json (tools/extract_fluid_ports.py).
+//
+// Square fold (GlobalSettings::squareFold, FoldLayout.cpp): the stages are cut
+// into strips by width and each strip is laid out as above with a StripIO: an
+// item made in one strip and used further down leaves its strip at the right
+// end of its row (a port) and enters the next strip's matching row at the left
+// edge. The strips are stacked with gaps and the transfers between them are
+// routed (A*, with undergrounds and pipe-to-grounds); if they cannot be, the
+// one-line layout is kept.
 #include "DataProcessor.h"
 #include <algorithm>
 #include <climits>
@@ -233,6 +241,8 @@ struct Row {
     bool fromProducer = false;
     bool fromBelow = false;    // external input enters from below the bus at `start` (dense: belts; compact, dense: fluids)
     bool drainDown = false;    // drain row that runs straight down through the bus instead of to the right edge
+    bool exportRight = false;  // fold: runs on to the right edge, where a later strip picks it up
+    bool imported = false;     // fold: arrives at the left edge from an earlier strip (no label)
     bool sink = false;         // collector row of a split product nobody consumes
     int sinkX = INT_MIN;       // sink rows: x of the last tile
     std::vector<int> joins;    // Out columns of further sub-columns side-loading in
@@ -270,9 +280,20 @@ std::string fmt(double v) {
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages,
                                             const std::unordered_map<std::string, std::string>& machineSelections,
                                             const GlobalSettings& settings) {
+    if (settings.squareFold) return foldLayout(stages, machineSelections, settings);
+    return layoutBest(stages, machineSelections, settings, nullptr, true);
+}
+
+LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
+                                     const std::unordered_map<std::string, std::string>& machineSelections,
+                                     const GlobalSettings& settings, const StripIO* io, bool finish) {
+    auto done = [&](LayoutInfo l) {
+        if (finish && l.error.empty()) finishLayout(l, settings);
+        return l;
+    };
     auto build = [&](bool chains) {
         if (settings.layoutMode >= 1 && !std::getenv("FBPG_PITCH2")) {
-            LayoutInfo tight = generateLayout(stages, machineSelections, settings, chains, 1);
+            LayoutInfo tight = generateLayout(stages, machineSelections, settings, chains, 1, false, io);
             bool ok = tight.error.empty() && tight.overlaps == 0;
             for (const auto& w : tight.warnings)
                 if (w.rfind("internal:", 0) == 0) {
@@ -282,11 +303,11 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
             if (tight.overlaps && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 overlaps " << tight.overlaps << std::endl;
             if (ok) return tight;
         }
-        return generateLayout(stages, machineSelections, settings, chains, 2);
+        return generateLayout(stages, machineSelections, settings, chains, 2, false, io);
     };
-    if (settings.layoutMode <= 0 || std::getenv("FBPG_NOCHAIN")) return build(false);
+    if (settings.layoutMode <= 0 || std::getenv("FBPG_NOCHAIN")) return done(build(false));
     LayoutInfo with = build(true);
-    if (std::getenv("FBPG_CHAIN") || !with.error.empty()) return with;
+    if (std::getenv("FBPG_CHAIN") || !with.error.empty()) return done(with);
     LayoutInfo without = build(false);
     auto area = [](const LayoutInfo& l) {
         if (!l.error.empty() || l.entities.empty()) return std::numeric_limits<double>::max();
@@ -297,12 +318,12 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
         }
         return (x1 - x0 + 1) * (y1 - y0 + 1);
     };
-    return area(without) < area(with) ? without : with;
+    return done(area(without) < area(with) ? without : with);
 }
 
 LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& stages,
                                          const std::unordered_map<std::string, std::string>& machineSelections,
-                                         const GlobalSettings& settings, bool useChains, int busPitch) {
+                                         const GlobalSettings& settings, bool useChains, int busPitch, bool finish, const StripIO* io) {
     LayoutInfo info;
     // FBPG_TIMING=1 prints phase times to stderr.
     const bool timing = std::getenv("FBPG_TIMING") != nullptr;
@@ -802,6 +823,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 for (const auto& g : b.groups)
                     for (const auto& i : g)
                         if (i == item) n.insert(b.stage);
+            if (io && io->exports.count(item)) return 99; // also leaves for a later strip
             return static_cast<int>(n.size());
         };
         auto chestRowsNeeded = [&](double perMachine) {
@@ -1086,6 +1108,34 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 outRow[key] = p.row;
             }
 
+    // Fold: products leaving for a later strip get a row even without a
+    // consumer here, and items only passing through get one from edge to edge.
+    if (io) {
+        for (const auto& b : blocks) {
+            const std::string& item = b.stage->itemId;
+            if (!b.solidOutput || b.chainNext || b.part != 0 || !io->exports.count(item) || itemRow.count(item)) continue;
+            Row r;
+            r.item = item;
+            r.sink = true;
+            itemRow[item] = static_cast<int>(rows.size());
+            rows.push_back(r);
+        }
+        for (const auto& item : io->exports) {
+            if (itemRow.count(item) || fluidRow.count(item)) continue;
+            bool produced = false;
+            for (const auto& row : rows) produced |= row.fluid && row.item == item && !row.drain; // by-products drain apart
+            for (const auto& b : blocks) produced |= b.stage->itemId == item;
+            if (produced) continue;
+            if (isFluid(item)) fluidRow[item] = newFluidRow(item, false);
+            else {
+                Row r;
+                r.item = item;
+                itemRow[item] = static_cast<int>(rows.size());
+                rows.push_back(r);
+            }
+        }
+    }
+
     // ---- Horizontal placement ---------------------------------------------------
     int cursor = 0;
     for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
@@ -1157,6 +1207,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                : std::max(cursor, b.rightEnd() + 1 + b.rightPad() + b.gap);
     }
     const int rightEdge = cursor;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        int x1 = i + 1 < blocks.size() ? blocks[i + 1].zoneStart : cursor;
+        info.stageSpans.push_back({static_cast<int>(blocks[i].stage - stages.data()), blocks[i].zoneStart, x1, blocks[i].spanH()});
+    }
 
     int maxHeight = 0;
     for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.spanH());
@@ -1299,7 +1353,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             row.start = p->second;
             row.fromProducer = true;
             row.joins = producerJoins[row.item];
-            row.sinkX = *std::max_element(row.joins.begin(), row.joins.end()) + 2;
+            row.sinkX = row.joins.empty() ? row.start + 2 : *std::max_element(row.joins.begin(), row.joins.end()) + 2;
             for (const auto& b : blocks)
                 if (b.stage->itemId == row.item) row.needSpeed += 2.0 * b.outputRate;
         } else if (p != producerX.end() && !row.taps.empty() && p->second < row.taps.front().x) {
@@ -1313,11 +1367,42 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
             row.start = kLeftEdge;
             row.external = true;
+            if (io && io->imports.count(row.item)) {
+                row.imported = true;
+                row.needSpeed *= 2.0; // arrives on one lane
+            }
         }
         row.tier = pickTier(row.needSpeed);
         if (row.tier.speed + 1e-9 < row.needSpeed) {
             warnOnce(getItemName(row.item) + ": needs " + fmt(row.needSpeed / (row.fromProducer ? 2.0 : 1.0)) +
                      "/s, more than the fastest belt carries" + (row.fromProducer ? " on one lane" : ""));
+        }
+    }
+
+    if (io) {
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+            Row& row = rows[r];
+            if (row.mixed || row.start == INT_MIN) continue;
+            if (row.fluid && row.external && io->imports.count(row.item)) row.imported = true;
+            if (!io->exports.count(row.item)) continue;
+            int main = -1;
+            if (row.fluid) {
+                auto f = fluidRow.find(row.item);
+                if (f != fluidRow.end() && rows[f->second].start != INT_MIN) main = f->second;
+                else
+                    for (int k = 0; k < static_cast<int>(rows.size()) && main < 0; ++k)
+                        if (rows[k].fluid && rows[k].item == row.item && rows[k].start != INT_MIN) main = k;
+            } else {
+                main = itemRow.count(row.item) ? itemRow[row.item] : -1;
+            }
+            if (main != r) continue;
+            row.exportRight = true;
+            if (row.fluid) continue;
+            double out = 0.0;
+            for (const auto& b : blocks)
+                if (b.solidOutput && b.stage->itemId == row.item) out += b.outputRate;
+            row.needSpeed = row.external ? std::max(row.needSpeed, tiers.back().speed) : std::max(row.needSpeed, 2.0 * out);
+            row.tier = pickTier(row.needSpeed);
         }
     }
 
@@ -1328,7 +1413,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // neighbours, for underground ends). Likewise a by-product fluid nobody here
     // uses leaves straight down through the bus instead of running to the right
     // edge, crossing the rows below it underground.
-    if (settings.layoutMode >= 1) {
+    if (settings.layoutMode >= 1 && (!io || io->bottom)) {
         std::set<int> busyX;
         auto busy = [&](int x) { for (int d = -2; d <= 2; ++d) busyX.insert(x + d); };
         for (const auto& row : rows) {
@@ -1345,8 +1430,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         for (auto& row : rows) {
             if (!row.fluid) continue;
-            if (row.drain && row.fromProducer && row.fluidJoins.empty()) row.drainDown = true;
-            if (!row.external || row.taps.empty()) continue;
+            if (row.drain && row.fromProducer && row.fluidJoins.empty() && !row.exportRight) row.drainDown = true;
+            if (!row.external || row.taps.empty() || row.imported) continue;
             int x = row.taps.front().x - 2;
             while (busyX.count(x)) --x;
             if (x <= row.start + 1) continue;
@@ -1360,7 +1445,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (const auto& row : rows)
             if (row.fluid && row.external && !row.fromBelow && row.start != INT_MIN) minX = std::max(minX, row.start + 2);
         for (auto& row : rows) {
-            if (settings.layoutMode < 2 || row.fluid || !row.external || row.taps.empty()) continue;
+            if (settings.layoutMode < 2 || row.fluid || !row.external || row.taps.empty() || row.imported) continue;
             int x = row.taps.front().x - 2;
             while (busyX.count(x)) --x;
             if (x <= minX || x <= row.start) continue;
@@ -1387,7 +1472,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (int jx : row.joins) { span(r, jx - 1); span(r, jx + 1); }
             for (const auto& j : row.fluidJoins) span(r, j.first);
             if (row.sink) span(r, row.sinkX);
-            if (row.drain && !row.drainDown) span(r, rightEdge + 1);
+            if ((row.drain && !row.drainDown) || row.exportRight) span(r, rightEdge + 1);
         }
         std::vector<std::vector<int>> above(n); // rows that must be on a smaller track
         for (int r = 0; r < n; ++r) {
@@ -1483,7 +1568,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
             for (const auto& row : rows) {
                 if (row.start == INT_MIN) continue;
-                std::cerr << "ROW " << row.fluid << ' ' << (row.external || row.fromBelow) << ' ' << row.drain << ' '
+                std::cerr << "ROW " << row.item << " mixed " << row.mixed << " exp " << row.exportRight << " " << row.fluid << ' ' << (row.external || row.fromBelow) << ' ' << row.drain << ' '
                           << row.start;
                 for (const auto& t : row.taps) std::cerr << ' ' << t.x;
                 if (row.drain) std::cerr << ' ' << rightEdge;
@@ -1516,7 +1601,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             int side = west ? jx - 1 : jx + 1;
             verticals.push_back({side, spareY(r), spareY(r)}); // turns onto the row there
         }
-        for (size_t i = 0; i + 1 < row.taps.size(); ++i) { // splitters' second tile
+        for (size_t i = 0; i + (row.exportRight ? 0 : 1) < row.taps.size(); ++i) { // splitters' second tile
             const Tap& t = row.taps[i];
             int y = t.up ? spareY(r) : rowY(r) + 1;
             verticals.push_back({t.x - 1, y, y});
@@ -1721,7 +1806,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         if (!row.fluid) continue;
-        if (row.start == INT_MIN || (row.taps.empty() && !row.drain)) continue;
+        if (row.start == INT_MIN || (row.taps.empty() && !row.drain && !row.exportRight)) continue;
         if (row.drainDown) { // the producer's line already runs down to busBottom
             LayoutConnection conn;
             conn.itemId = row.item;
@@ -1730,7 +1815,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             info.connections.push_back(conn);
             continue;
         }
-        int end = row.drain ? rightEdge : row.taps.back().x;
+        int end = row.drain || row.exportRight ? rightEdge : row.taps.back().x;
         std::set<int> keep;
         for (const auto& t : row.taps) keep.insert(t.x);
         for (const auto& j : row.fluidJoins) { keep.insert(j.first); end = std::max(end, j.first); }
@@ -1745,6 +1830,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             column(pipeName, row.start, rowY(r) + 1, busBottom, Direction::North);
             conn.from = {row.start, busBottom};
             addLabel(row.item, row.rate, row.start, busBottom + 1, "");
+        } else if (row.imported) {
+            info.ports.push_back({row.item, true, true, row.start - 1, rowY(r), "", ""});
         } else if (row.external) {
             addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
         }
@@ -1761,14 +1848,15 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else if (blockedRun(x - 1, r, keep)) add1(pipeToGround, x, rowY(r), Direction::East);
             else add1(pipeName, x, rowY(r), Direction::North);
         }
-        if (row.drain) addLabel(row.item, row.rate, end + 1, rowY(r), " out");
+        if (row.exportRight) info.ports.push_back({row.item, true, false, end + 1, rowY(r), "", ""});
+        else if (row.drain) addLabel(row.item, row.rate, end + 1, rowY(r), " out");
         info.connections.push_back(conn);
     }
 
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         if (row.fluid) continue;
-        if ((row.taps.empty() && !row.sink) || row.start == INT_MIN) continue;
+        if ((row.taps.empty() && !row.sink && !row.exportRight) || row.start == INT_MIN) continue;
         const Tier& tier = row.tier;
 
         LayoutConnection conn;
@@ -1808,6 +1896,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 column(tier.belt, row.start, rowY(r) + 1, busBottom, Direction::North);
                 conn.from = {row.start, busBottom};
                 addLabel(row.item, row.rate, row.start, busBottom + 1, "");
+            } else if (row.imported) {
+                info.ports.push_back({row.item, false, true, row.start - 1, rowY(r), tier.belt, tier.underground});
             } else if (row.external) {
                 addLabel(row.item, row.rate, row.start - 1, rowY(r), "");
             }
@@ -1817,7 +1907,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::set<int> splitterAt;
         for (size_t i = 0; i < row.taps.size(); ++i) {
             const Tap& t = row.taps[i];
-            bool last = (i + 1 == row.taps.size());
+            bool last = (i + 1 == row.taps.size()) && !row.exportRight;
             if (!last) splitterAt.insert(t.x - 1);
             if (t.targetRow < 0) {
                 column(tier.belt, t.x, t.columnTop, spareY(r), Direction::North);
@@ -1840,7 +1930,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         // A hop too long for the row's undergrounds uses the next faster tier's.
         std::string hopUg = tier.underground;
         int runStart = INT_MIN;
-        int endX = row.sink ? row.sinkX + 1 : row.taps.back().x;
+        int endX = row.exportRight ? rightEdge + 1 : row.sink ? row.sinkX + 1 : row.taps.back().x;
         for (int x = row.start + 1; x < endX; ++x) {
             bool isSplitter = splitterAt.count(x) > 0;
             if (blocked(x, r)) {
@@ -1879,7 +1969,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else add1(tier.belt, x, rowY(r), Direction::East);
         }
         if (runStart != INT_MIN) info.warnings.push_back("internal: underground runs into the row end at x=" + std::to_string(endX));
-        if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
+        if (row.exportRight) info.ports.push_back({row.item, false, false, rightEdge + 1, rowY(r), tier.belt, tier.underground});
+        else if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
         if (!row.mixed) {
             info.connections.push_back(conn);
             for (int jx : row.joins) {
@@ -1912,6 +2003,40 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
 
     lap("layout");
+    info.overlaps = grid.overlaps;
+    info.entities = std::move(entities);
+    for (const Rect& r : rects) info.footprints.push_back({r.x, r.y, r.w, r.h});
+    if (finish) finishLayout(info, settings);
+    lap("power+encode");
+    return info;
+}
+
+// Power poles and the blueprint string for a laid-out set of entities
+// (info.entities with their tile footprints in info.footprints).
+void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& settings) const {
+    struct Rect { int x, y, w, h; };
+    std::vector<BlueprintEntity> entities = std::move(info.entities);
+    std::vector<Rect> rects;
+    Grid grid;
+    for (const auto& f : info.footprints) {
+        rects.push_back({f[0], f[1], f[2], f[3]});
+        grid.claim(f[0], f[1], f[2], f[3], 0);
+    }
+    info.overlaps = grid.overlaps; // strips composed by fold may collide
+    grid.overlaps = 0;
+    for (size_t i = 0; i < entities.size(); ++i) entities[i].entity_number = static_cast<int>(i) + 1;
+    auto add = [&](const std::string& name, double cx, double cy, int dir, int tx, int ty, int tw, int th) -> BlueprintEntity& {
+        rects.push_back({tx, ty, tw, th});
+        BlueprintEntity e;
+        e.entity_number = static_cast<int>(entities.size()) + 1;
+        e.name = name;
+        e.x = cx;
+        e.y = cy;
+        e.direction = dir;
+        grid.claim(tx, ty, tw, th, e.entity_number);
+        entities.push_back(e);
+        return entities.back();
+    };
     // ---- Power ------------------------------------------------------------------
     // Greedy cover: for the first unpowered entity, put a pole on the free spot
     // in reach that powers the most unpowered entities. Then join the poles into
@@ -2121,10 +2246,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
 
-    lap("power");
-    info.overlaps = grid.overlaps;
-    if (grid.overlaps > 0) {
-        info.warnings.push_back("internal: " + std::to_string(grid.overlaps) + " overlapping tiles in the layout");
+    info.overlaps += grid.overlaps;
+    if (info.overlaps > 0) {
+        info.warnings.push_back("internal: " + std::to_string(info.overlaps) + " overlapping tiles in the layout");
     }
 
     // ---- Blueprint JSON -------------------------------------------------------
@@ -2157,7 +2281,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
 
     info.entities = std::move(entities);
+    info.footprints.clear();
+    for (const Rect& r : rects) info.footprints.push_back({r.x, r.y, r.w, r.h});
     info.blueprintString = compressAndEncode(bp);
-    lap("encode");
-    return info;
 }

@@ -42,6 +42,7 @@ add_executable(FactorioBlueprintGenerator
     NoWheelComboBox.h
     ProductionPlanner.cpp
     PipelineLayout.cpp
+    FoldLayout.cpp
 )
 
 target_link_libraries(FactorioBlueprintGenerator PRIVATE
@@ -79,6 +80,7 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     DataProcessor.cpp
     ProductionPlanner.cpp
     PipelineLayout.cpp
+    FoldLayout.cpp
 )
 target_include_directories(layout_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(layout_check PRIVATE Qt6::Core nlohmann_json::nlohmann_json zlibstatic)
