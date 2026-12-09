@@ -18,6 +18,7 @@ UG_MAX = 5  # default; per-tier maxima from fluid-ports.json
 
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 verbose = "--verbose" in sys.argv
+stats = "--stats" in sys.argv
 sizes = {}
 for it in data["items"]:
     if "machine" in it and "size" in it["machine"]:
@@ -74,6 +75,7 @@ def kind(name):
     if "splitter" in name: return "splitter"
     if "transport-belt" in name: return "belt"
     if "inserter" in name: return "inserter"
+    if name.endswith("-chest"): return "chest"
     return "machine"
 
 def validate(line):
@@ -129,7 +131,7 @@ def validate(line):
                 cur = t
                 for _ in range(UG_MAXES.get(e["name"], UG_MAX)):
                     cur = step(cur, d); o = tiles.get(cur)
-                    if o and o["_k"] == "ug" and o["_d"] == d:
+                    if o and o["_k"] == "ug" and o["_d"] == d and o["name"] == e["name"]:  # the game pairs same-tier ends only
                         if o.get("type") == "output": q.append(cur)
                         break
             elif e["_k"] == "ug":
@@ -194,13 +196,13 @@ def validate(line):
     for t, e in tiles.items():
         if e["_k"] not in ("pipe", "ptg"): continue
         find(("t", t))
-        for d in (0, 4, 8, 12):
+        for d in (4, 8):  # East and South: each neighbour pair once
             if pipe_side(t, d) and pipe_side(step(t, d), (d + 8) % 16): union(("t", t), ("t", step(t, d)))
         if e["_k"] == "ptg":
             ud = (e["_d"] + 8) % 16; cur = t
             for _ in range(PTG_MAX):
                 cur = step(cur, ud); o = tiles.get(cur)
-                if o and o["_k"] == "ptg":
+                if o and o["_k"] == "ptg" and o["_d"] in (ud, e["_d"]):  # perpendicular ones lie on another axis
                     if o["_d"] == ud: union(("t", t), ("t", cur))
                     break
     ports = []  # (node, kind, fluid, machine tile)
@@ -260,12 +262,18 @@ def validate(line):
     # ---- power: every electric entity inside a pole's supply area, one wired network
     poles = [e for e in ents if e["_k"] == "pole"]
     if ELECTRIC and any(e["name"] in ELECTRIC for e in ents) and not any("Power:" in w for w in rec["warnings"]):
+        CELL = 32  # poles bucketed by position; supply areas and entities are far smaller
+        grid = {}
+        for p in poles:
+            grid.setdefault((int(p["position"]["x"] // CELL), int(p["position"]["y"] // CELL)), []).append(
+                (p["position"]["x"], p["position"]["y"], POLES[p["name"]]["supply"]))
         for e in ents:
             if e["name"] not in ELECTRIC: continue
             xs = [t[0] for t in e["_occ"]]; ys = [t[1] for t in e["_occ"]]
             x0, x1, y0, y1 = min(xs) + 0.2, max(xs) + 0.8, min(ys) + 0.2, max(ys) + 0.8
-            if not any(x0 < p["position"]["x"] + POLES[p["name"]]["supply"] and x1 > p["position"]["x"] - POLES[p["name"]]["supply"] and
-                       y0 < p["position"]["y"] + POLES[p["name"]]["supply"] and y1 > p["position"]["y"] - POLES[p["name"]]["supply"] for p in poles):
+            cx, cy = int(x0 // CELL), int(y0 // CELL)
+            near = [q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in grid.get((cx + i, cy + j), ())]
+            if not any(x0 < px + sp and x1 > px - sp and y0 < py + sp and y1 > py - sp for px, py, sp in near):
                 problems.append(f"{e['name']} at {e['_occ'][0]} has no power")
         num = {p["entity_number"]: p for p in poles}
         par = {n: n for n in num}
@@ -283,6 +291,7 @@ def validate(line):
         if len({pf(n) for n in num}) > 1:
             problems.append(f"poles form {len({pf(n) for n in num})} separate networks")
 
+    chest_in, chest_out = {}, []  # chest handoffs: what goes in; (inserter, chest, consumer) taking out
     for e in ents:
         if e["_k"] not in ("inserter",): continue
         reach = 2 if "long" in e["name"] else 1
@@ -292,7 +301,12 @@ def validate(line):
         pe, de = tiles.get(pick), tiles.get(drop)
         if not pe or not de:
             problems.append(f"{e['name']} at {t}: nothing at {'pickup' if not pe else 'drop'}"); continue
-        if pe["_k"] == "belt" and de["_k"] == "machine":
+        if pe["_k"] == "machine" and de["_k"] == "chest":
+            r = recipes.get(pe.get("recipe", ""), {})
+            chest_in.setdefault(drop, set()).update(r.get("out", {}))
+        elif pe["_k"] == "chest" and de["_k"] == "machine":
+            chest_out.append((t, pick, de))
+        elif pe["_k"] in ("belt", "ug") and de["_k"] == "machine":
             r = recipes.get(de.get("recipe", ""), {})
             ings = set(r.get("in", {}))
             its = item_at.get(pick)
@@ -305,18 +319,54 @@ def validate(line):
                 problems.append(f"output inserter at {t}: drops onto {sorted(its)} belt, recipe makes {list(r.get('out', {}))}")
         else:
             problems.append(f"{e['name']} at {t}: picks from {pe['_k']} and drops into {de['_k']}")
+    # A chest must be filled by a machine making an ingredient of the machine it feeds.
+    for t, c, de in chest_out:
+        ings = set(recipes.get(de.get("recipe", ""), {}).get("in", {}))
+        if not chest_in.get(c): problems.append(f"chest at {c}: nothing fills it (inserter at {t})")
+        elif not chest_in[c] & ings: problems.append(f"chest at {c}: holds {sorted(chest_in[c])}, {de.get('recipe')} needs none of it")
+    for c in chest_in:
+        if not any(cc == c for _, cc, _ in chest_out): problems.append(f"chest at {c}: filled but never emptied")
     return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"warning: {w}" for w in rec["warnings"]]
 
-counts = {"ok": 0, "FAIL": 0, "skip": 0}
-fails = []
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    target, status, notes = validate(line)
-    counts[status] += 1
-    if status == "FAIL": fails.append((target, notes))
-    if verbose:
-        print(target, status); [print("   ", n) for n in notes]
-print(counts)
-for target, notes in fails[:15]:
-    print("FAIL", target); [print("   ", n) for n in [n for n in notes if not n.startswith("warning")][:6]]
+def size_stats(line):
+    rec = json.loads(line)
+    if "bp" not in rec: return None
+    ents = json.loads(zlib.decompress(base64.b64decode(rec["bp"][1:])))["blueprint"]["entities"]
+    xs = [e["position"]["x"] for e in ents]; ys = [e["position"]["y"] for e in ents]
+    h = max(ys) - min(ys) + 1
+    return (max(xs) - min(xs) + 1) * h, h, len(ents)
+
+def work(line):
+    out = validate(line)
+    return out + ((size_stats(line) if stats else None),)
+
+if __name__ == "__main__":
+    # Layouts are checked in parallel (--jobs N, default: all cores); results
+    # keep input order. --stats adds total area / max height / entity count.
+    import multiprocessing
+    jobs = multiprocessing.cpu_count()
+    for i, a in enumerate(sys.argv):
+        if a == "--jobs" and i + 1 < len(sys.argv): jobs = int(sys.argv[i + 1])
+    lines = [l.strip() for l in sys.stdin if l.strip()]
+    counts = {"ok": 0, "FAIL": 0, "skip": 0}
+    fails = []
+    area = maxh = ents = n = 0
+    # Biggest layouts first so no worker is left with a huge one at the end;
+    # results are put back in input order.
+    order = sorted(range(len(lines)), key=lambda i: -len(lines[i]))
+    results = [None] * len(lines)
+    with multiprocessing.Pool(jobs) as pool:
+        for i, res in zip(order, pool.imap(work, [lines[i] for i in order], chunksize=1)):
+            results[i] = res
+    if True:
+        for target, status, notes, st in results:
+            counts[status] += 1
+            if status == "FAIL": fails.append((target, notes))
+            if st:
+                area += st[0]; maxh = max(maxh, st[1]); ents += st[2]; n += 1
+            if verbose:
+                print(target, status); [print("   ", n_) for n_ in notes]
+    print(counts)
+    if stats: print(f"layouts {n} area {int(area)} max height {maxh} entities {ents}")
+    for target, notes in fails[:15]:
+        print("FAIL", target); [print("   ", n_) for n_ in [n_ for n_ in notes if not n_.startswith("warning")][:6]]

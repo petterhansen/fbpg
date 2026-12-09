@@ -3,6 +3,7 @@
 // and prints one JSON line per item for tools/validate_layout.py.
 //   layout_check.exe all | python tools/validate_layout.py game-json/data.json
 //   layout_check.exe item-electronic-circuit | python tools/validate_layout.py game-json/data.json --verbose
+//   layout_check.exe --list   (all target ids; tools/run_checks.py runs them in parallel)
 
 #include "DataProcessor.h"
 #include <iostream>
@@ -13,11 +14,17 @@ int main(int argc, char** argv) {
     PlannerOptions o; o.preferredMachine = "assembling-machine-3";
     double rate = 1.0;
     std::vector<std::string> targets;
+    if (argc > 1 && std::string(argv[1]) == "--list") { // target ids, one per line (for tools/run_checks.py)
+        for (const auto& t : p.getTargetItems()) std::cout << t << '\n';
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "all") targets = p.getTargetItems();
     else for (int i = 1; i < argc; ++i) targets.push_back(argv[i]);
     GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};
     if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
+    g.squareFold = std::getenv("FBPG_FOLD") != nullptr;
     for (auto& t : targets) {
+        if (std::getenv("FBPG_STACK_DUMP")) std::cerr << "TARGET " << t << std::endl;
         auto plan = p.planProduction(t, rate, o);
         json out; out["target"] = t;
         if (!plan.valid) { out["skip"] = plan.error; std::cout << out.dump() << "\n"; continue; }

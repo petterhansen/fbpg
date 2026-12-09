@@ -1,0 +1,25 @@
+# Quick check sample for tools/run_checks.py --quick: hand-picked regressions,
+# the biggest layouts, fluid-heavy ones, mixed belts, and a fixed random spread.
+item-advanced-circuit
+item-electronic-circuit
+item-boat-0
+item-processing-unit
+item-engine-unit
+item-plastic-bar
+item-vehicle-flame-tank-flame-tank-flamethrower
+item-se-space-fold-data
+item-se-space-warp-data
+item-se-space-dilation-data
+item-kr-advanced-tech-card
+item-se-space-injection-data
+item-se-significant-data
+item-se-delivery-cannon-package-lubricant-barrel
+item-kr-warehouse
+item-kr-buffer-strongbox
+item-kr-energy-absorber-equipment
+item-tree-palm-a
+item-tree-palm-b
+item-se-astronomic-science-pack-1
+item-se-space-rail
+item-vehicle-laser-tank
+item-se-beryllium-sulfate
