@@ -1433,6 +1433,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         std::cerr << "FLUIDROWS ext " << ext << " extLen " << extL << " drain " << drn << " drainLen " << drnL
                   << " prod " << prod << " prodLen " << prodL << " width " << cursor << std::endl;
+        long dead = 0;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            int x1 = i + 1 < blocks.size() ? blocks[i + 1].zoneStart : cursor;
+            dead += static_cast<long>(maxHeight - blocks[i].spanH()) * (x1 - blocks[i].zoneStart);
+        }
+        std::cerr << "DEAD " << dead << " stage " << static_cast<long>(maxHeight) * cursor << std::endl;
         std::cerr << "BUS tracks " << maxT << " fluidOnly " << ft << " belt " << bt << " maxHeight " << maxHeight
                   << " padCols " << padCols << " ports " << fports << " width " << cursor << std::endl;
     }
