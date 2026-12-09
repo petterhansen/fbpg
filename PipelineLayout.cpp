@@ -44,7 +44,10 @@
 // Fluids: machines with fluid ports are rotated so the ports they use face
 // left or right (into the inserter columns). Each port gets a pipe-to-ground
 // pair that runs under the belts to a vertical pipe line beside the stage
-// (left: x0-3-3k, right: outX+3+3k). The lines run down into fluid rows at the
+// (left: x0-3-off(k), right: outX+3+off(k); lines 2 apart in pairs, see
+// Block::lineOffset). Compact, dense: the only port on a side without
+// inserters runs its line down that inserter column instead, and a side
+// without belts drops its empty belt columns. The lines run down into fluid rows at the
 // bottom of the bus, which cross other lines underground. Compact and dense:
 // external fluids come up from below the bus next to their first consumer and
 // unused by-products leave straight down through it, so no fluid row has to
@@ -85,6 +88,9 @@ struct FluidPort {
     double rate = 0.0;   // whole stage
     int lineX = 0;       // x of the vertical pipe line
     int row = -1;        // bus row
+    // Compact, dense: the only port on a side with no inserters there runs its
+    // line straight down that inserter column (no pipe-to-ground, no padding).
+    bool inColumn = false;
 };
 
 struct Block {
@@ -139,8 +145,17 @@ struct Block {
         for (const auto& p : fluidPorts) n += (p.side == side);
         return n;
     }
-    int leftPad() const { int n = portsOn(-1); return n ? 3 * n + 1 : 0; }
-    int rightPad() const { int n = portsOn(1); return n ? 3 * n + 1 : 0; }
+    int padPorts(int side) const {
+        int n = 0;
+        for (const auto& p : fluidPorts) n += (p.side == side && !p.inColumn);
+        return n;
+    }
+    // Pipe lines beside a stage: 2 apart within a pair (a pipe-to-ground end
+    // between them only opens away from its neighbour), 3 between pairs so
+    // rows crossing them underground never need more than 3 tiles.
+    static int lineOffset(int k) { return 2 * k + k / 2; }
+    int leftPad() const { int n = padPorts(-1); return n ? lineOffset(n - 1) + 4 : 0; }
+    int rightPad() const { int n = padPorts(1); return n ? lineOffset(n - 1) + 4 : 0; }
     int zoneWidth() const {
         if (part > 0) return 0;
         int nz = mixedCount();
@@ -152,6 +167,10 @@ struct Block {
     }
     int width() const { return width(parts); }
     int outX() const { return X(5 + w); }
+    // Compact, dense: a side with no belts drops its empty belt columns
+    // (left: A and B overlap the gap before the stage; right: C and Out).
+    bool trimLeft = false, trimRight = false;
+    int rightEnd() const { return trimRight ? X(3 + w) : X(5 + w); } // last column before the right pipe lines
 };
 
 // ---- Column height -----------------------------------------------------------
@@ -362,7 +381,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::vector<FluidPort> ports;
     };
     auto planPorts = [&](const std::string& machine, const std::string& recipeId, const json& recipe,
-                         int w, int h, int leftNeed, int rightNeed) -> PortPlan {
+                         int w, int h, int leftNeed, int rightNeed, bool columns) -> PortPlan {
         PortPlan plan;
         if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(machine)) {
             plan.why = m_fluidPorts.contains("machines") ? "no pipe connection data for " + machine
@@ -475,6 +494,26 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (missing) continue;
             std::vector<int> pick(active.size(), 0), bestPick;
             int localBest = INT_MIN;
+            // Ports that can run down their inserter column: alone on a side with
+            // no inserters, and no other fluid box opens onto that side.
+            auto lineColumns = [&]() {
+                std::vector<size_t> out;
+                for (int side : {-1, 1}) {
+                    if ((side < 0 ? leftNeed : rightNeed) != 0) continue;
+                    int found = -1, n = 0;
+                    for (size_t k = 0; k < active.size(); ++k)
+                        if (cands[k][pick[k]].first == side) { found = static_cast<int>(k); ++n; }
+                    if (n != 1) continue;
+                    bool other = false;
+                    for (size_t j = 0; j < boxes.size(); ++j) {
+                        if (static_cast<int>(j) == active[found]) continue;
+                        for (const auto& c : conns[j])
+                            if (side < 0 ? (c.dir == Direction::West && c.col == 0) : (c.dir == Direction::East && c.col == rw - 1)) other = true;
+                    }
+                    if (!other) out.push_back(found);
+                }
+                return out;
+            };
             std::function<void(size_t)> walk = [&](size_t a) {
                 if (a == active.size()) {
                     std::set<int> L, R, B;
@@ -492,6 +531,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     int slackL = rh - nL - leftNeed, slackR = rh - nR - rightNeed;
                     if (slackL < 0 || slackR < 0) return;
                     int score = std::min(slackL, slackR) * 4 - (rot ? 1 : 0);
+                    if (columns) score += 100 * static_cast<int>(lineColumns().size());
                     if (score > localBest) { localBest = score; bestPick = pick; }
                     return;
                 }
@@ -505,12 +545,15 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             plan.w = rw;
             plan.h = rh;
             plan.ports.clear();
+            pick = bestPick;
+            std::vector<size_t> inCol = columns ? lineColumns() : std::vector<size_t>{};
             for (size_t k = 0; k < active.size(); ++k) {
                 FluidPort port;
                 port.fluid = boxFluid[active[k]];
                 port.input = boxIn[active[k]];
                 port.side = cands[k][bestPick[k]].first;
                 port.localRow = cands[k][bestPick[k]].second;
+                port.inColumn = std::find(inCol.begin(), inCol.end(), k) != inCol.end();
                 plan.ports.push_back(port);
             }
         }
@@ -576,7 +619,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (hasFluid) {
             int groups = static_cast<int>(b.groups.size());
             int leftNeed = std::min(groups, 2), rightNeed = (groups == 3 ? 1 : 0) + (b.solidOutput ? 1 : 0);
-            PortPlan pp = planPorts(b.machine.blueprintName, stage.recipeId, recipe, b.w, b.h, leftNeed, rightNeed);
+            PortPlan pp = planPorts(b.machine.blueprintName, stage.recipeId, recipe, b.w, b.h, leftNeed, rightNeed,
+                                    settings.layoutMode >= 1);
             if (!pp.ok) {
                 info.unpipedRecipes.push_back(stage.recipeId);
                 warnOnce(getItemName(stage.itemId) + ": fluids not piped, connect them by hand (" + pp.why + ")");
@@ -1027,6 +1071,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         Block& b = blocks[bi];
         b.zoneStart = cursor;
         b.x0 = cursor + b.zoneWidth() + b.leftPad();
+        b.trimLeft = settings.layoutMode >= 1 && bi > 0 && b.groups.empty() && b.zoneWidth() == 0 &&
+                     !b.pairable && !b.chainPrev;
+        b.trimRight = settings.layoutMode >= 1 && !b.solidOutput && b.groups.size() < 3 && !b.pairable && !b.chainNext;
+        if (b.trimLeft) b.x0 -= 2;
         // Dense: an even part mirrors and pairs with the next part of its stage;
         // the partner's A/B columns are this part's B/A columns.
         if (b.pairable && b.part % 2 == 0 && bi + 1 < static_cast<int>(blocks.size()) &&
@@ -1042,7 +1090,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         int kL = 0, kR = 0;
         for (auto& p : b.fluidPorts)
-            p.lineX = p.side < 0 ? b.x0 - 3 - 3 * kL++ : p.side > 0 ? b.outX() + 3 + 3 * kR++ : b.x0 + 3 + p.localRow;
+            p.lineX = p.inColumn ? (p.side < 0 ? b.X(2) : b.X(3 + b.w))
+                    : p.side < 0 ? b.x0 - (b.trimLeft ? 1 : 3) - Block::lineOffset(kL++)
+                    : p.side > 0 ? b.rightEnd() + 3 + Block::lineOffset(kR++) : b.x0 + 3 + p.localRow;
 
         b.groupRow.assign(b.groups.size(), -1);
         b.zoneT.assign(b.groups.size(), -1);
@@ -1083,7 +1133,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         cursor = b.mirror ? b.x0 + 4 + b.w
                : b.chainNext ? b.X(3 + b.w) + 1
-               : std::max(cursor, b.X(5 + b.w) + 1 + b.rightPad() + b.gap);
+               : std::max(cursor, b.rightEnd() + 1 + b.rightPad() + b.gap);
     }
     const int rightEdge = cursor;
 
@@ -1558,7 +1608,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             // A pipe-to-ground's direction is the side of its above-ground connection.
             for (const auto& p : b.fluidPorts) {
                 int y = top + p.localRow;
-                if (p.side == 0) continue; // chained through the column
+                if (p.side == 0 || p.inColumn) continue; // chained through the column / line in the inserter column
                 if (p.side > 0) {
                     add1(pipeToGround, b.x0 + 3 + b.w, y, Direction::West);
                     add1(pipeToGround, p.lineX - 1, y, Direction::East);
@@ -1590,7 +1640,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (p.row < 0) continue;
             column(pipeName, p.lineX, p.side == 0 ? b.top + b.spanH() : b.top + p.localRow,
                    rows[p.row].drainDown ? busBottom : spareY(p.row), Direction::North);
-            if (p.side == 0) continue;
+            if (p.side == 0 || p.inColumn) continue;
             if (std::abs((p.side > 0 ? p.lineX - 1 : p.lineX + 1) - (p.side > 0 ? b.x0 + 3 + b.w : b.x0 + 2)) > pipeToGroundMax)
                 info.warnings.push_back("internal: pipe-to-ground too long at x=" + std::to_string(p.lineX));
         }
