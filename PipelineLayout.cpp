@@ -1383,7 +1383,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (int pass = 0; pass < 2; ++pass) { // belts first, then pipes below them
             for (int r = 0; r < n; ++r) {
                 if (rows[r].fluid != (pass == 1)) continue;
-                int minTrack = pass == 1 ? beltTracks : 0;
+                // Spacious keeps pipes below all belts; compact and dense let a
+                // pipe row take any free span (crossings go underground either way).
+                int minTrack = pass == 1 && settings.layoutMode < 1 ? beltTracks : 0;
                 for (int a : above[r]) minTrack = std::max(minTrack, track[a] + 1);
                 int t = minTrack;
                 if (lo[r] <= hi[r]) {
