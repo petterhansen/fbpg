@@ -341,6 +341,10 @@ std::vector<Placed> withPumps(const std::vector<Placed>& path, const std::string
         return (dx == 0) != (dy == 0);
     };
     auto adjacent = [&](int a, int b, int dx, int dy) { return f[b].x - f[a].x == dx && f[b].y - f[a].y == dy; };
+    // The route itself is not on the board yet; it may pass over its own hops.
+    std::set<std::pair<int, int>> own;
+    for (const auto& p : f) own.insert({p.x, p.y});
+    auto free = [&](int x, int y) { return !own.count({x, y}) && freeTile(x, y); };
     // 1: pump on f[j], f[j+1]. 2: f[j] is a hop's exit; move it back two tiles, pump on the two freed.
     auto spot = [&](int j) {
         if (j < 1 || j + 1 >= n) return 0;
@@ -350,7 +354,7 @@ std::vector<Placed> withPumps(const std::vector<Placed>& path, const std::string
             return 1;
         if (f[j].name != pipe && f[j - 1].name == f[j].name && !f[j].ugType.size() && dirOf(j - 1, j, dx, dy) &&
             std::abs(f[j].x - f[j - 1].x) + std::abs(f[j].y - f[j - 1].y) >= 3 && adjacent(j, j + 1, dx, dy) &&
-            freeTile(f[j].x - dx, f[j].y - dy) && freeTile(f[j].x - 2 * dx, f[j].y - 2 * dy))
+            free(f[j].x - dx, f[j].y - dy) && free(f[j].x - 2 * dx, f[j].y - 2 * dy))
             return 2;
         return 0;
     };
@@ -596,6 +600,15 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         L.assign(k, LayoutInfo{});
         for (int round = 0; round < 2; ++round) {
         for (int s = 0; s < k; ++s) {
+            // Imports in the order the strip above hands them on.
+            io[s].importOrder.clear();
+            if (s > 0) {
+                std::vector<const LayoutPort*> ex;
+                for (const auto& p : L[s - 1].ports)
+                    if (!p.import) ex.push_back(&p);
+                std::stable_sort(ex.begin(), ex.end(), [](auto a, auto b) { return a->y < b->y; });
+                for (auto p : ex) io[s].importOrder.push_back(p->item);
+            }
             L[s] = layoutBest(parts[s], machineSelections, stripSettings, &io[s], false);
             if (!L[s].error.empty()) { if (debug) std::cerr << "FOLD strip error " << L[s].error << std::endl; return false; }
             if (debug) {

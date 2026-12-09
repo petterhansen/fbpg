@@ -1029,6 +1029,22 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     itemPos[i] = static_cast<int>(itemOrder.size());
                     itemOrder.push_back(i);
                 }
+    // Fold: imported items take their slots in the order the strip above
+    // exports them, so the transfers between strips need not cross.
+    std::unordered_map<std::string, int> importRank;
+    if (io)
+        for (size_t i = 0; i < io->importOrder.size(); ++i) importRank.emplace(io->importOrder[i], static_cast<int>(i));
+    if (!importRank.empty()) {
+        std::vector<int> slots;
+        std::vector<std::string> ranked;
+        for (size_t i = 0; i < itemOrder.size(); ++i)
+            if (importRank.count(itemOrder[i])) { slots.push_back(static_cast<int>(i)); ranked.push_back(itemOrder[i]); }
+        std::sort(ranked.begin(), ranked.end(), [&](const auto& a, const auto& b) { return importRank[a] < importRank[b]; });
+        for (size_t i = 0; i < slots.size(); ++i) {
+            itemOrder[slots[i]] = ranked[i];
+            itemPos[ranked[i]] = slots[i];
+        }
+    }
 
     std::vector<Row> rows;
     std::unordered_map<std::string, int> itemRow;
@@ -1083,6 +1099,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         rows.push_back(r);
         return static_cast<int>(rows.size()) - 1;
     };
+    if (!importRank.empty()) { // imported fluids first, in the order they arrive
+        std::vector<std::string> in;
+        for (const auto& b : blocks)
+            for (const auto& p : b.fluidPorts)
+                if (p.input && importRank.count(p.fluid) && std::find(in.begin(), in.end(), p.fluid) == in.end()) in.push_back(p.fluid);
+        std::sort(in.begin(), in.end(), [&](const auto& a, const auto& b) { return importRank[a] < importRank[b]; });
+        for (const auto& f : in) fluidRow[f] = newFluidRow(f, false);
+    }
     for (auto& b : blocks)
         for (auto& p : b.fluidPorts)
             if (p.input) {
@@ -1120,7 +1144,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             itemRow[item] = static_cast<int>(rows.size());
             rows.push_back(r);
         }
-        for (const auto& item : io->exports) {
+        std::vector<std::string> passing(io->exports.begin(), io->exports.end());
+        std::sort(passing.begin(), passing.end(), [&](const auto& a, const auto& b) {
+            auto ra = importRank.find(a), rb = importRank.find(b);
+            int x = ra == importRank.end() ? INT_MAX : ra->second, y = rb == importRank.end() ? INT_MAX : rb->second;
+            return x != y ? x < y : a < b;
+        });
+        for (const auto& item : passing) {
             if (itemRow.count(item) || fluidRow.count(item)) continue;
             bool produced = false;
             for (const auto& row : rows) produced |= row.fluid && row.item == item && !row.drain; // by-products drain apart
@@ -1485,6 +1515,18 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             std::sort(fed.begin(), fed.end());
             for (size_t i = 1; i < fed.size(); ++i) above[fed[i]].push_back(fed[i - 1]);
         }
+        // Imported rows keep the strip above's export order where they can:
+        // a row stays under every earlier-ranked one laid out before it (~a:
+        // one track lower is enough).
+        if (!importRank.empty())
+            for (int b = 0; b < n; ++b) {
+                if (!rows[b].imported || rows[b].start == INT_MIN || !importRank.count(rows[b].item)) continue;
+                for (int a = 0; a < n; ++a) {
+                    if (a == b || !rows[a].imported || rows[a].start == INT_MIN || !importRank.count(rows[a].item)) continue;
+                    bool before = rows[a].fluid != rows[b].fluid ? !rows[a].fluid : a < b;
+                    if (before && importRank[rows[a].item] < importRank[rows[b].item]) above[b].push_back(~a);
+                }
+            }
         track.assign(n, 0);
         const bool share = settings.layoutMode >= 1;
         std::vector<std::vector<std::pair<int, int>>> used; // per track: occupied spans
@@ -1496,7 +1538,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 // Spacious keeps pipes below all belts; compact and dense let a
                 // pipe row take any free span (crossings go underground either way).
                 int minTrack = pass == 1 && settings.layoutMode < 1 ? beltTracks : 0;
-                for (int a : above[r]) minTrack = std::max(minTrack, track[a] + (pitch == 1 ? 2 : 1));
+                for (int a : above[r]) minTrack = std::max(minTrack, a < 0 ? track[~a] + 1 : track[a] + (pitch == 1 ? 2 : 1));
                 int t = minTrack;
                 if (lo[r] <= hi[r]) {
                     for (;; ++t) {

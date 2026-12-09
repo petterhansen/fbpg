@@ -180,6 +180,9 @@ struct LayoutPort {
 struct StripIO {
     std::unordered_set<std::string> imports, exports;
     bool bottom = true; // the lowest strip: raw inputs may enter from below
+    // Imports top to bottom as the strip above exports them: rows in the same
+    // order let the transfers run side by side without crossing.
+    std::vector<std::string> importOrder;
 };
 
 struct LayoutInfo {
