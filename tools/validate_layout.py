@@ -30,9 +30,14 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 verbose = "--verbose" in sys.argv
 stats = "--stats" in sys.argv
 sizes = {}
+beacons = {}
 for it in data["items"]:
+    n = it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]
     if "machine" in it and "size" in it["machine"]:
-        sizes[it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]] = it["machine"]["size"]
+        sizes[n] = it["machine"]["size"]
+    if "beacon" in it and "size" in it["beacon"]:
+        sizes[n] = it["beacon"]["size"]
+        beacons[n] = it["beacon"]
 recipes = {r["id"]: r for r in data["recipes"]}
 item_names = {it["id"]: it.get("name", it["id"]) for it in data["items"]}
 speeds = {}  # machine -> crafting speed
@@ -99,10 +104,11 @@ def strip(i):
     return i
 
 POLES = fports.get("poles", {})
-ELECTRIC = set(fports.get("electric", [])) | {"pump", "kr-steel-pump"}
+ELECTRIC = set(fports.get("electric", [])) | {"pump", "kr-steel-pump"} | set(beacons.keys())
 
 def kind(name):
     if name in POLES: return "pole"
+    if name in beacons: return "beacon"
     if name == "straight-rail": return "rail"
     if name == "train-stop": return "stop"
     if name == "display-panel": return "label"
@@ -161,9 +167,9 @@ def validate(line):
         elif k == "pole":
             sz = POLES[e["name"]]["size"]
             occ = [(math.floor(x - sz / 2) + i, math.floor(y - sz / 2) + j) for i in range(sz) for j in range(sz)]
-        elif k == "machine":
+        elif k in ("machine", "beacon"):
             w, h = sizes.get(e["name"], [3, 3])
-            if d in (4, 12): w, h = h, w
+            if k == "machine" and d in (4, 12): w, h = h, w
             occ = [(math.floor(x - w / 2) + i, math.floor(y - h / 2) + j) for i in range(w) for j in range(h)]
         else:
             occ = [(math.floor(x), math.floor(y))]
@@ -452,6 +458,11 @@ def validate(line):
             its = item_at.get(drop)
             if its and not its <= set(r.get("out", {})):
                 problems.append(f"output inserter at {t}: drops onto {sorted(its)} belt, recipe makes {list(r.get('out', {}))}")
+        elif pe["_k"] == "machine" and de["_k"] == "machine":
+            pr = recipes.get(pe.get("recipe", ""), {})
+            dr = recipes.get(de.get("recipe", ""), {})
+            if not (set(pr.get("out", {})) & set(dr.get("in", {}))):
+                problems.append(f"direct inserter at {t}: {pe.get('recipe')} makes no ingredient of {de.get('recipe')}")
         else:
             problems.append(f"{e['name']} at {t}: picks from {pe['_k']} and drops into {de['_k']}")
     # A chest must be filled by a machine making an ingredient of the machine it feeds.

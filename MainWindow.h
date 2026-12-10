@@ -15,6 +15,7 @@
 #include <QVBoxLayout>
 #include <QTabWidget>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -64,8 +65,11 @@ private:
     // Planner tab
     QComboBox* m_targetCombo = nullptr;
     QDoubleSpinBox* m_targetRateSpin = nullptr;
+    QComboBox* m_targetRateUnitCombo = nullptr;
+    QLabel* m_effectiveRateLabel = nullptr;
     QSpinBox* m_maxDepthSpin = nullptr;
     QCheckBox* m_hiddenRecipesCheck = nullptr;
+    QCheckBox* m_lpSolverCheck = nullptr;
     QLabel* m_summaryLabel = nullptr;
     QLabel* m_warningsLabel = nullptr; // what the layout could not connect
     QListWidget* m_alternativesList = nullptr;
@@ -75,12 +79,18 @@ private:
 
     // Settings tab
     QComboBox* m_settingsBeltCombo = nullptr;
+    QComboBox* m_settingsMaxBeltCombo = nullptr;
     QComboBox* m_settingsInserterCombo = nullptr;
     QComboBox* m_settingsInserterResearchCombo = nullptr;
     QComboBox* m_settingsPoleCombo = nullptr;
     QComboBox* m_settingsModeCombo = nullptr;
     QCheckBox* m_settingsFoldCheck = nullptr;
     QCheckBox* m_settingsTrainsCheck = nullptr;
+    QComboBox* m_settingsMachineModuleModeCombo = nullptr;
+    QComboBox* m_settingsMachineModuleCombo = nullptr;
+    QCheckBox* m_settingsBeaconsCheck = nullptr;
+    QComboBox* m_settingsBeaconCombo = nullptr;
+    QComboBox* m_settingsBeaconModuleCombo = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
     QComboBox* m_settingsSurfaceCombo = nullptr; // SE: planet or space
 
@@ -89,13 +99,15 @@ private:
     QPushButton* m_copyButton = nullptr;
     QString m_lastLayoutKey;              // target + layout options: refit the view when it changes
     QTimer m_replanTimer;
+    QTimer m_layoutTickTimer;
+    QElapsedTimer m_layoutElapsed;
 
     // Planner state
     ProductionPlan m_plan;
     std::unordered_map<std::string, std::string> m_recipeChoices;  // item -> recipe
     std::unordered_map<std::string, std::string> m_machineChoices; // recipe -> machine
     std::unordered_set<std::string> m_suppliedItems;
-    std::unordered_map<std::string, ImportedModules> m_importedModules; // recipe -> modules from the last import (not used yet)
+    std::unordered_map<std::string, ImportedModules> m_importedModules; // recipe -> modules from the last import
     bool m_populating = false;
 
     // Alternatives run on a worker thread; a newer generation cancels older ones.

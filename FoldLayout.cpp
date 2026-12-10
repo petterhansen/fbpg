@@ -9,6 +9,7 @@
 // the right of the strip, back along the gap below its bus and down the left
 // side into the import port, hopping whatever it must cross underground.
 #include "DataProcessor.h"
+#include "GridRouter.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -22,71 +23,16 @@
 #include <chrono>
 
 namespace {
-int dxOf(int d) { return d == Direction::East ? 1 : d == Direction::West ? -1 : 0; }
-int dyOf(int d) { return d == Direction::South ? 1 : d == Direction::North ? -1 : 0; }
-int turnL(int d) { return (d + 12) % 16; }
-int turnR(int d) { return (d + 4) % 16; }
-int opposite(int d) { return (d + 8) % 16; }
-int dirIndex(int d) { return d / 4; }
-const int kDirs[4] = {Direction::North, Direction::East, Direction::South, Direction::West};
-bool contains(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
-
-// Everything already placed, as the router sees it.
-struct Board {
-    int x0 = 0, y0 = 0, w = 0, h = 0;
-    enum : unsigned char { Occupied = 1, FedInto = 2, Grabbed = 4, Fluidish = 8 };
-    std::vector<unsigned char> flags;
-    std::vector<int> ugName, ugDir; // underground belts and pipe-to-grounds: name id (-1 none), direction
-    std::vector<char> ugIn;          // underground belts: an input
-    std::vector<unsigned char> cost; // extra step cost (inside a strip)
-    std::map<std::string, int> names;
-
-    bool in(int x, int y) const { return x >= x0 && y >= y0 && x < x0 + w && y < y0 + h; }
-    int at(int x, int y) const { return (y - y0) * w + (x - x0); }
-    unsigned char f(int x, int y) const { return in(x, y) ? flags[at(x, y)] : Occupied; }
-    int nameId(const std::string& n) {
-        auto it = names.find(n);
-        if (it != names.end()) return it->second;
-        int id = static_cast<int>(names.size());
-        names[n] = id;
-        return id;
-    }
-    void mark(int x, int y, unsigned char bit) { if (in(x, y)) flags[at(x, y)] |= bit; }
-
-    void addEntity(const BlueprintEntity& e, const std::array<int, 4>& fp) {
-        for (int dx = 0; dx < fp[2]; ++dx)
-            for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx, fp[1] + dy, Occupied);
-        const std::string& n = e.name;
-        int d = e.direction, ex = dxOf(d), ey = dyOf(d);
-        if (contains(n, "splitter")) {
-            for (int dx = 0; dx < fp[2]; ++dx)
-                for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx + ex, fp[1] + dy + ey, FedInto);
-        } else if (contains(n, "underground-belt")) {
-            if (e.undergroundType == "output") mark(fp[0] + ex, fp[1] + ey, FedInto);
-            if (in(fp[0], fp[1])) {
-                ugName[at(fp[0], fp[1])] = nameId(n);
-                ugDir[at(fp[0], fp[1])] = d;
-                ugIn[at(fp[0], fp[1])] = e.undergroundType == "input";
-            }
-        } else if (contains(n, "transport-belt")) {
-            mark(fp[0] + ex, fp[1] + ey, FedInto);
-        } else if (contains(n, "inserter")) {
-            int r = contains(n, "long") ? 2 : 1;
-            mark(fp[0] + ex * r, fp[1] + ey * r, Grabbed);
-            mark(fp[0] - ex * r, fp[1] - ey * r, Grabbed);
-        } else if (contains(n, "pipe-to-ground")) {
-            mark(fp[0], fp[1], Fluidish);
-            if (in(fp[0], fp[1])) { ugName[at(fp[0], fp[1])] = nameId(n); ugDir[at(fp[0], fp[1])] = d; }
-        } else if (contains(n, "pipe")) {
-            mark(fp[0], fp[1], Fluidish);
-        }
-        if (fp[2] * fp[3] > 1 && !contains(n, "splitter"))
-            for (int dx = 0; dx < fp[2]; ++dx)
-                for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx, fp[1] + dy, Fluidish);
-    }
-};
-
-struct Placed { std::string name; int x, y, dir; std::string ugType; };
+using fbpg::dxOf;
+using fbpg::dyOf;
+using fbpg::turnL;
+using fbpg::turnR;
+using fbpg::opposite;
+using fbpg::dirIndex;
+using fbpg::kDirs;
+inline bool contains(const std::string& s, const char* part) { return fbpg::strHas(s, part); }
+using Board = fbpg::RouterBoard;
+using Placed = fbpg::PlacedTile;
 
 // FBPG_FOLD_TIME: where the fold spends its time.
 struct FoldTimer {
@@ -683,6 +629,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 if (std::find(out.warnings.begin(), out.warnings.end(), w) == out.warnings.end()) out.warnings.push_back(w);
             for (auto m : L[s].merges) { m.tile.second += oy[s]; out.merges.push_back(m); }
             for (const auto& u : L[s].unpipedRecipes) out.unpipedRecipes.push_back(u);
+            for (const auto& [rid, sm] : L[s].stageModules) out.stageModules[rid] = sm;
             for (const auto& st : L[s].stages) out.stages.push_back(st);
             out.overlaps += L[s].overlaps;
         }

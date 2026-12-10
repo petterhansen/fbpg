@@ -67,11 +67,28 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::string(argv[1]) == "--import") return importCheck(p, argv[2], argc > 3 ? argv[3] : "");
     if (argc > 1 && std::string(argv[1]) == "all") targets = p.getTargetItems();
     else for (int i = 1; i < argc; ++i) targets.push_back(argv[i]);
-    GlobalSettings g{"transport-belt", "inserter", "assembling-machine-3"};
+    GlobalSettings g;
+    g.defaultBelt = "transport-belt";
+    g.defaultInserter = "inserter";
+    g.defaultAssembler = "assembling-machine-3";
+    if (const char* mb = std::getenv("FBPG_MAX_BELT")) {
+        g.maxBelt = mb;
+        o.maxBeltSpeed = p.getBeltSpeed(mb);
+    }
+    if (const char* mm = std::getenv("FBPG_MACHINE_MODULES")) {
+        o.machineModuleMode = std::string(mm) == "always" ? MachineModuleMode::Always : MachineModuleMode::AutoShortfall;
+        o.defaultMachineModule = "item-productivity-module-3";
+    }
+    if (std::getenv("FBPG_LP")) o.useLpSolver = true;
     if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
     g.squareFold = std::getenv("FBPG_FOLD") != nullptr;
     if (const char* r = std::getenv("FBPG_INSERTER_RESEARCH")) g.inserterResearch = std::atoi(r); // 0-7
     g.trainStations = std::getenv("FBPG_TRAINS") != nullptr; // train stations for inputs and product
+    if (std::getenv("FBPG_BEACONS")) {
+        o.useBeacons = g.useBeacons = true;
+        o.defaultBeacon = g.defaultBeacon = "item-beacon";
+        o.defaultBeaconModule = g.defaultBeaconModule = "item-speed-module-3";
+    }
     const char* surface = std::getenv("FBPG_SURFACE"); // "space" or planet (default)
     if (surface && std::string(surface) == "space") o.surface = g.surface = Surface::Space;
     for (auto& t : targets) {

@@ -41,8 +41,11 @@ add_executable(FactorioBlueprintGenerator
     MachineGraphicsItem.h
     NoWheelComboBox.h
     ProductionPlanner.cpp
+    LpSolver.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    TrainStation.cpp
+    SynthLayout.cpp
     TrainStation.cpp
     PlannerImport.cpp
     PlannerImport.h
@@ -90,8 +93,11 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     tools/layout_check.cpp
     DataProcessor.cpp
     ProductionPlanner.cpp
+    LpSolver.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    TrainStation.cpp
+    SynthLayout.cpp
     TrainStation.cpp
     PlannerImport.cpp
     LoadAnalysis.cpp
@@ -108,8 +114,11 @@ add_executable(overlay_shot EXCLUDE_FROM_ALL
     MachineGraphicsItem.cpp
     DataProcessor.cpp
     ProductionPlanner.cpp
+    LpSolver.cpp
     PipelineLayout.cpp
     FoldLayout.cpp
+    TrainStation.cpp
+    SynthLayout.cpp
     LoadAnalysis.cpp
 )
 target_include_directories(overlay_shot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

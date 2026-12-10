@@ -36,6 +36,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_replanTimer.setSingleShot(true);
     m_replanTimer.setInterval(150); // coalesce bursts of edits (typing a rate, etc.)
     connect(&m_replanTimer, &QTimer::timeout, this, &MainWindow::replan);
+    m_layoutTickTimer.setInterval(500);
+    connect(&m_layoutTickTimer, &QTimer::timeout, this, [this] {
+        if (!m_layoutBusy) return;
+        qint64 secs = m_layoutElapsed.elapsed() / 1000;
+        m_layoutInfoLabel->setText(QString("Calculating layout… (%1s)").arg(secs));
+    });
 
     setupUi();
 
@@ -96,12 +102,31 @@ void MainWindow::setupUi() {
     form->addRow("Target item:", m_targetCombo);
 
     m_targetRateSpin = new QDoubleSpinBox();
-    m_targetRateSpin->setRange(0.01, 10000.0);
+    m_targetRateSpin->setRange(0.01, 100000.0);
     m_targetRateSpin->setDecimals(2);
     m_targetRateSpin->setValue(1.0);
-    m_targetRateSpin->setSuffix(" /s");
     connect(m_targetRateSpin, &QDoubleSpinBox::valueChanged, this, &MainWindow::requestReplan);
-    form->addRow("Target rate:", m_targetRateSpin);
+
+    m_targetRateUnitCombo = new NoWheelComboBox();
+    m_targetRateUnitCombo->addItem("items / s", 0);
+    m_targetRateUnitCombo->addItem("items / min", 1);
+    m_targetRateUnitCombo->addItem("belts (default)", 2);
+    m_targetRateUnitCombo->addItem("machines", 3);
+    m_targetRateUnitCombo->setToolTip("Rate unit: items/s, items/min (SPM), multiples of Default Belt speed, or exact target-machine count.");
+    connect(m_targetRateUnitCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+
+    auto* rateRow = new QWidget();
+    auto* rateLayout = new QHBoxLayout(rateRow);
+    rateLayout->setContentsMargins(0, 0, 0, 0);
+    rateLayout->setSpacing(4);
+    rateLayout->addWidget(m_targetRateSpin, 1);
+    rateLayout->addWidget(m_targetRateUnitCombo);
+    form->addRow("Target rate:", rateRow);
+
+    m_effectiveRateLabel = new QLabel();
+    m_effectiveRateLabel->setStyleSheet("color: #888; font-size: 11px;");
+    m_effectiveRateLabel->hide();
+    form->addRow("", m_effectiveRateLabel);
 
     m_maxDepthSpin = new QSpinBox();
     m_maxDepthSpin->setRange(1, 30);
@@ -117,6 +142,10 @@ void MainWindow::setupUi() {
         requestReplan();
     });
     form->addRow(m_hiddenRecipesCheck);
+    m_lpSolverCheck = new QCheckBox("LP solver (balance cycles & by-products)");
+    m_lpSolverCheck->setToolTip("Use Two-Phase Simplex linear programming to balance multi-output recipes (e.g. oil cracking) and recipe cycles.");
+    connect(m_lpSolverCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
+    form->addRow(m_lpSolverCheck);
     plannerLayout->addLayout(form);
 
     QHBoxLayout* summaryRow = new QHBoxLayout();
@@ -184,6 +213,12 @@ void MainWindow::setupUi() {
     connect(m_settingsBeltCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsBeltCombo);
 
+    settingsLayout->addWidget(new QLabel("Max Researched Belt:"));
+    m_settingsMaxBeltCombo = new NoWheelComboBox();
+    m_settingsMaxBeltCombo->setToolTip("Highest belt tier the layout is allowed to use. Defaults to the Default Belt so unresearched faster belts are never used.");
+    connect(m_settingsMaxBeltCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsMaxBeltCombo);
+
     settingsLayout->addWidget(new QLabel("Default Inserter:"));
     m_settingsInserterCombo = new NoWheelComboBox();
     connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
@@ -203,6 +238,8 @@ void MainWindow::setupUi() {
     m_settingsModeCombo->addItem("Spacious - one column per step", 0);
     m_settingsModeCombo->addItem("Compact - split tall steps", 1);
     m_settingsModeCombo->addItem("Dense - paired columns, small gaps", 2);
+    m_settingsModeCombo->addItem("Dual-sided - stages on both sides of the bus", 3);
+    m_settingsModeCombo->addItem("Synthesizer - 2D place & route (experimental)", 4);
     m_settingsModeCombo->setCurrentIndex(1);
     connect(m_settingsModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsModeCombo);
@@ -215,6 +252,31 @@ void MainWindow::setupUi() {
     m_settingsTrainsCheck = new QCheckBox("Train stations - unload inputs, load the product");
     connect(m_settingsTrainsCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsTrainsCheck);
+
+    settingsLayout->addWidget(new QLabel("Machine Modules:"));
+    m_settingsMachineModuleModeCombo = new NoWheelComboBox();
+    m_settingsMachineModuleModeCombo->addItem("Off (imported plans only)", static_cast<int>(MachineModuleMode::Off));
+    m_settingsMachineModuleModeCombo->addItem("Auto - deploy to fix shortfalls / quotas", static_cast<int>(MachineModuleMode::AutoShortfall));
+    m_settingsMachineModuleModeCombo->addItem("Always - fill all eligible machines", static_cast<int>(MachineModuleMode::Always));
+    connect(m_settingsMachineModuleModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsMachineModuleModeCombo);
+
+    settingsLayout->addWidget(new QLabel("Default Machine Module:"));
+    m_settingsMachineModuleCombo = new NoWheelComboBox();
+    connect(m_settingsMachineModuleCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsMachineModuleCombo);
+
+    m_settingsBeaconsCheck = new QCheckBox("Use beacons - speed-boost machine columns");
+    connect(m_settingsBeaconsCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsBeaconsCheck);
+    settingsLayout->addWidget(new QLabel("Beacon:"));
+    m_settingsBeaconCombo = new NoWheelComboBox();
+    connect(m_settingsBeaconCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsBeaconCombo);
+    settingsLayout->addWidget(new QLabel("Beacon Module:"));
+    m_settingsBeaconModuleCombo = new NoWheelComboBox();
+    connect(m_settingsBeaconModuleCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsBeaconModuleCombo);
 
     settingsLayout->addWidget(new QLabel("Electric Pole:"));
     m_settingsPoleCombo = new NoWheelComboBox();
@@ -272,9 +334,40 @@ void MainWindow::populateSettings() {
         if (idx >= 0) combo->setCurrentIndex(idx);
     };
     fill(m_settingsBeltCombo, m_processor.getAvailableBelts(), "transport-belt");
+    {
+        QSignalBlocker bMax(m_settingsMaxBeltCombo);
+        m_settingsMaxBeltCombo->clear();
+        m_settingsMaxBeltCombo->addItem("Same as Default Belt", QString(""));
+        for (const auto& v : m_processor.getAvailableBelts())
+            m_settingsMaxBeltCombo->addItem(QString::fromStdString(v), QString::fromStdString(v));
+        m_settingsMaxBeltCombo->addItem("Unlimited (all tiers)", QString("*"));
+        m_settingsMaxBeltCombo->setCurrentIndex(0);
+    }
     fill(m_settingsInserterCombo, m_processor.getAvailableInserters(), "inserter");
     fill(m_settingsPoleCombo, m_processor.getAvailablePoles(), "substation");
     fill(m_settingsAssemblerCombo, m_processor.getAvailableAssemblers(), "assembling-machine-3");
+    {
+        QSignalBlocker b1(m_settingsBeaconCombo), b2(m_settingsBeaconModuleCombo), b3(m_settingsMachineModuleCombo);
+        m_settingsBeaconCombo->clear();
+        for (const auto& id : m_processor.getAvailableBeacons())
+            m_settingsBeaconCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+        int bi = m_settingsBeaconCombo->findData(QString("item-beacon"));
+        if (bi >= 0) m_settingsBeaconCombo->setCurrentIndex(bi);
+
+        m_settingsBeaconModuleCombo->clear();
+        m_settingsMachineModuleCombo->clear();
+        for (const auto& id : m_processor.getAvailableModules()) {
+            ModuleInfo mi;
+            if (!m_processor.getModuleInfo(id, mi)) continue;
+            m_settingsMachineModuleCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+            if (mi.speed > 0.0 && mi.productivity == 0.0)
+                m_settingsBeaconModuleCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+        }
+        int miIdx = m_settingsBeaconModuleCombo->findData(QString("item-speed-module-3"));
+        if (miIdx >= 0) m_settingsBeaconModuleCombo->setCurrentIndex(miIdx);
+        int mmIdx = m_settingsMachineModuleCombo->findData(QString("item-speed-module-3"));
+        if (mmIdx >= 0) m_settingsMachineModuleCombo->setCurrentIndex(mmIdx);
+    }
 }
 
 void MainWindow::populateTargets() {
@@ -307,6 +400,28 @@ PlannerOptions MainWindow::currentOptions() const {
     o.recipeChoices = m_recipeChoices;
     o.machineChoices = m_machineChoices;
     o.suppliedItems = m_suppliedItems;
+    for (const auto& [rid, im] : m_importedModules) {
+        StageModules sm;
+        for (const auto& [modId, cnt] : im.modules)
+            if (cnt > 0) sm.modules.push_back({modId, std::max(1, static_cast<int>(std::round(cnt)))});
+        sm.beacon = im.beacon;
+        sm.beaconCount = im.beaconCount;
+        for (const auto& [modId, cnt] : im.beaconModules)
+            if (cnt > 0) sm.beaconModules.push_back({modId, std::max(1, static_cast<int>(std::round(cnt)))});
+        o.stageModules[rid] = std::move(sm);
+    }
+    o.useBeacons = m_settingsBeaconsCheck->isChecked();
+    o.defaultBeacon = m_settingsBeaconCombo->currentData().toString().toStdString();
+    o.defaultBeaconModule = m_settingsBeaconModuleCombo->currentData().toString().toStdString();
+    o.machineModuleMode = static_cast<MachineModuleMode>(m_settingsMachineModuleModeCombo->currentData().toInt());
+    o.defaultMachineModule = m_settingsMachineModuleCombo->currentData().toString().toStdString();
+    {
+        std::string mb = m_settingsMaxBeltCombo->currentData().toString().toStdString();
+        if (mb.empty()) mb = m_settingsBeltCombo->currentText().toStdString();
+        else if (mb == "*") mb.clear();
+        o.maxBeltSpeed = mb.empty() ? 0.0 : m_processor.getBeltSpeed(mb);
+    }
+    o.useLpSolver = m_lpSolverCheck->isChecked();
     o.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
     return o;
 }
@@ -328,6 +443,7 @@ void MainWindow::onTargetChanged() {
 void MainWindow::onResetClicked() {
     m_recipeChoices.clear();
     m_machineChoices.clear();
+    m_importedModules.clear();
     requestReplan();
 }
 
@@ -340,8 +456,9 @@ void MainWindow::onImportClicked() {
     m_suppliedItems = s.options.suppliedItems;
     m_importedModules = s.modules;
     {
-        QSignalBlocker b1(m_targetCombo), b2(m_targetRateSpin), b3(m_maxDepthSpin);
+        QSignalBlocker b1(m_targetCombo), b2(m_targetRateSpin), b3(m_maxDepthSpin), b4(m_targetRateUnitCombo);
         m_targetCombo->setCurrentIndex(m_targetCombo->findData(QString::fromStdString(s.targetItem)));
+        m_targetRateUnitCombo->setCurrentIndex(0);
         m_targetRateSpin->setValue(s.rate);
         m_maxDepthSpin->setValue(s.options.maxDepth);
     }
@@ -375,7 +492,41 @@ void MainWindow::replan() {
     std::string target = m_targetCombo->currentData().toString().toStdString();
     if (target.empty()) return;
 
-    m_plan = m_processor.planProduction(target, m_targetRateSpin->value(), currentOptions());
+    PlannerOptions opts = currentOptions();
+    double rawVal = m_targetRateSpin->value();
+    int unit = m_targetRateUnitCombo ? m_targetRateUnitCombo->currentData().toInt() : 0;
+    double ratePerSec = rawVal;
+    if (unit == 1) {
+        ratePerSec = rawVal / 60.0;
+    } else if (unit == 2) {
+        std::string beltId = m_settingsBeltCombo ? m_settingsBeltCombo->currentText().toStdString() : "transport-belt";
+        double beltSpd = m_processor.getBeltSpeed(beltId);
+        ratePerSec = rawVal * (beltSpd > 0.0 ? beltSpd : 15.0);
+    } else if (unit == 3) {
+        ProductionPlan probe = m_processor.planProduction(target, 1.0, opts);
+        double machForOne = 0.0;
+        if (probe.valid) {
+            for (const auto& st : probe.stages) {
+                if (st.itemId == target && st.machinesExact > 1e-9) {
+                    machForOne = st.machinesExact;
+                    break;
+                }
+            }
+        }
+        if (machForOne > 1e-9) ratePerSec = rawVal / machForOne;
+    }
+    if (m_effectiveRateLabel) {
+        if (unit == 0) {
+            m_effectiveRateLabel->hide();
+        } else {
+            m_effectiveRateLabel->setText(QString("= %1 /s (%2 /min)")
+                                              .arg(ratePerSec, 0, 'f', ratePerSec < 10.0 ? 2 : 1)
+                                              .arg(ratePerSec * 60.0, 0, 'f', 1));
+            m_effectiveRateLabel->show();
+        }
+    }
+
+    m_plan = m_processor.planProduction(target, ratePerSec, opts);
 
     if (!m_plan.valid) {
         m_summaryLabel->setText(QString::fromStdString(m_plan.error));
@@ -551,12 +702,20 @@ void MainWindow::generateLayout() {
 
     GlobalSettings settings;
     settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
+    {
+        std::string mb = m_settingsMaxBeltCombo->currentData().toString().toStdString();
+        if (mb.empty()) settings.maxBelt = settings.defaultBelt;
+        else if (mb != "*") settings.maxBelt = mb;
+    }
     settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
     settings.inserterResearch = m_settingsInserterResearchCombo->currentData().toInt();
     settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
     settings.layoutMode = m_settingsModeCombo->currentData().toInt();
     settings.squareFold = m_settingsFoldCheck->isChecked();
     settings.trainStations = m_settingsTrainsCheck->isChecked();
+    settings.useBeacons = m_settingsBeaconsCheck->isChecked();
+    settings.defaultBeacon = m_settingsBeaconCombo->currentData().toString().toStdString();
+    settings.defaultBeaconModule = m_settingsBeaconModuleCombo->currentData().toString().toStdString();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
     settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
 
@@ -568,9 +727,11 @@ void MainWindow::generateLayout() {
     // layout runs at a time; edits made meanwhile start a fresh one when it
     // ends, and its stale result is dropped.
     m_copyButton->setEnabled(false);
-    m_layoutInfoLabel->setText("Laying out…");
+    m_layoutInfoLabel->setText("Calculating layout…");
     if (m_layoutBusy) return;
     m_layoutBusy = true;
+    m_layoutElapsed.start();
+    m_layoutTickTimer.start();
     QApplication::setOverrideCursor(Qt::BusyCursor);
     const int gen = m_layoutGeneration;
     auto stages = m_plan.stages;
@@ -579,6 +740,7 @@ void MainWindow::generateLayout() {
         LayoutInfo info = processor->generateBlueprint(stages, selections, settings);
         QMetaObject::invokeMethod(this, [this, gen, info = std::move(info), key] {
             m_layoutBusy = false;
+            m_layoutTickTimer.stop();
             QApplication::restoreOverrideCursor();
             if (gen != m_layoutGeneration) {
                 if (m_plan.valid) generateLayout(); // the inputs changed meanwhile

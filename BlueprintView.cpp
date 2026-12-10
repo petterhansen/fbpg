@@ -307,6 +307,23 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
         } else if (n.find("chest") != std::string::npos || n.find("warehouse") != std::string::npos ||
                    n.find("strongbox") != std::string::npos) {
             addRect(ent.x - 0.4, ent.y - 0.4, 0.8, 0.8, QPen(QColor("#B08850")), QBrush(QColor("#6B5233")), 2);
+        } else if (n.find("beacon") != std::string::npos) {
+            double bw = 3.0, bh = 3.0;
+            if (ei < layoutInfo.footprints.size()) {
+                bw = layoutInfo.footprints[ei][2];
+                bh = layoutInfo.footprints[ei][3];
+            }
+            QRectF r((ent.x - bw / 2.0) * tileSize, (ent.y - bh / 2.0) * tileSize, bw * tileSize, bh * tileSize);
+            bounds |= r;
+            QPixmap pix;
+            IconCoords c;
+            if (m_iconLookup && m_iconLookup("item-" + n, c)) pix = icon(c.x, c.y, 64);
+            auto* item = new MachineGraphicsItem(r, QColor("#2D6B73"), pix);
+            QString tip = m_nameLookup ? m_nameLookup("item-" + n) : QString::fromStdString(n);
+            for (const auto& [mn, mc] : ent.items)
+                tip += QString("\n%1 × %2").arg(mc).arg(m_nameLookup ? m_nameLookup("item-" + mn) : QString::fromStdString(mn));
+            item->setToolTip(tip);
+            m_scene->addItem(item);
         } else {
             auto mit = machines.find(n);
             if (mit == machines.end()) continue;
@@ -320,6 +337,8 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             IconCoords c;
             if (!ent.recipe.empty() && m_iconLookup && m_iconLookup(ent.recipe, c)) pix = icon(c.x, c.y, 64);
             if (!ent.recipe.empty()) tip = name(ent.recipe) + " (" + tip + ")";
+            for (const auto& [mn, mc] : ent.items)
+                tip += QString("\n%1 × %2").arg(mc).arg(name("item-" + mn));
             if (pix.isNull()) pix = icon(m.iconCoords.x, m.iconCoords.y, 64);
             auto* item = new MachineGraphicsItem(r, machineColor(m.category), pix);
             item->setToolTip(tip);

@@ -142,11 +142,20 @@ struct Block {
     // with pipes chain when their pipes keep off the chest side.
     bool chainNext = false, chainPrev = false, kBelt = false;
     bool kForPrev = false; // K also carries an input of the producer (its inserters share K)
+    bool directChain = false; // 1-tile direct insertion (machine -> inserter -> machine, no chest)
+    bool stackedOnPrev = false; // Track 2: short stage stacked vertically above blocks[bi-1]
     std::string chainItem; // consumer: the item its chests hold
     int chestRow0 = 0, chestRow1 = -1;
     int perCell = 1, cellLen = 0; // cellLen 0: machines stacked without gaps
-    int machineOff(int i) const { return cellLen ? (i / perCell) * cellLen + (i % perCell) * h : i * h; }
-    int spanH() const { return cellLen ? (count / perCell) * cellLen : count * h; }
+    int poleEvery = 0, poleGap = 0; // reserved vertical pocket inside tall/wide columns for poles
+    int machineOff(int i) const {
+        if (cellLen) return (i / perCell) * cellLen + (i % perCell) * h;
+        return poleEvery ? i * h + (i / poleEvery) * poleGap : i * h;
+    }
+    int spanH() const {
+        if (cellLen) return (count / perCell) * cellLen;
+        return count > 0 ? machineOff(count - 1) + h : 0;
+    }
     int gap = kStageGap;
     // Column `local` of the normal order [A B insL machine.. insR C Out] -> x.
     int X(int local) const { return mirror ? x0 + 5 + w - local : x0 + local; }
@@ -154,6 +163,7 @@ struct Block {
     // splitColumns). Part 0 owns the mixer zone; all parts share its mixed rows.
     int parts = 1, part = 0, totalCount = 0;
     int first = -1; // index of part 0 (after expansion)
+    bool southSide = false; // mode 3: placed below the bus (belts tap South, Out flows North)
 
     int mixedCount() const {
         int n = 0;
@@ -238,6 +248,9 @@ struct Tap {
     bool up = true;       // up: branch North via spare above; down: South via spare below
     int targetRow = -1;   // mixed row fed by this tap, or -1 for a stage input belt
     int columnTop = 0;    // for stage inputs: y of the top of the input belt
+    double rate = 0.0;    // items/s drawn by this tap
+    int blockIdx = -1;    // consuming block index (-1 for mixed-row feed)
+    int groupIdx = -1;    // consuming group index in blocks[blockIdx]
 };
 
 struct Row {
@@ -292,6 +305,7 @@ std::string fmt(double v) {
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages,
                                             const std::unordered_map<std::string, std::string>& machineSelections,
                                             const GlobalSettings& settings) {
+    if (settings.layoutMode == 4) return synthLayout(stages, machineSelections, settings);
     if (settings.squareFold) return foldLayout(stages, machineSelections, settings);
     return layoutBest(stages, machineSelections, settings, nullptr, true);
 }
@@ -304,7 +318,7 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
         return l;
     };
     auto build = [&](bool chains) {
-        if (settings.layoutMode >= 1 && !std::getenv("FBPG_PITCH2")) {
+        if (settings.layoutMode >= 1 && settings.layoutMode != 3 && !std::getenv("FBPG_PITCH2")) {
             LayoutInfo tight = generateLayout(stages, machineSelections, settings, chains, 1, false, io);
             bool ok = tight.error.empty() && tight.overlaps == 0;
             for (const auto& w : tight.warnings)
@@ -315,7 +329,18 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
             if (tight.overlaps && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 overlaps " << tight.overlaps << std::endl;
             if (ok) return tight;
         }
-        return generateLayout(stages, machineSelections, settings, chains, 2, false, io);
+        LayoutInfo res = generateLayout(stages, machineSelections, settings, chains, 2, false, io);
+        if (settings.layoutMode == 3) {
+            bool ok = res.error.empty() && res.overlaps == 0;
+            for (const auto& w : res.warnings)
+                if (w.rfind("internal:", 0) == 0) ok = false;
+            if (!ok) {
+                GlobalSettings fb = settings;
+                fb.layoutMode = 2;
+                return generateLayout(stages, machineSelections, fb, chains, 2, false, io);
+            }
+        }
+        return res;
     };
     if (settings.layoutMode <= 0 || std::getenv("FBPG_NOCHAIN")) return done(build(false));
     LayoutInfo with = build(true);
@@ -369,6 +394,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     std::vector<Tier> tiers; // belts for the surface with matching undergrounds and splitters, slowest first
     double beltSpeedOfDefault = 15.0;
     std::string defaultBelt = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
+    const double maxBeltSpeed = !settings.maxBelt.empty() ? getBeltSpeed(settings.maxBelt) : 0.0;
     // Space: only space belts can be placed; deep space belts only when picked as the default.
     const bool space = settings.surface == Surface::Space;
     auto onSurface = [&](const std::string& name) {
@@ -382,6 +408,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             double speed = item["belt"]["speed"].get<double>();
             if (name == defaultBelt) beltSpeedOfDefault = speed;
             if (!onSurface(name) || name.find("transport-belt") == std::string::npos) continue;
+            if (!space && maxBeltSpeed > 0.0 && speed > maxBeltSpeed + 1e-9) continue;
             Tier t = tierFor(name, speed);
             if (t.underground.find(name.substr(0, name.find("transport-belt"))) == std::string::npos && name != "transport-belt") continue;
             tiers.push_back(t);
@@ -389,6 +416,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
     std::sort(tiers.begin(), tiers.end(), [](const Tier& a, const Tier& b) { return a.speed < b.speed; });
     if (tiers.empty()) tiers.push_back(space ? tierFor("se-space-transport-belt", 45.0) : tierFor("transport-belt", 15.0));
+    beltSpeedOfDefault = std::min(beltSpeedOfDefault, tiers.back().speed);
     auto pickTier = [&](double need) -> Tier {
         for (const auto& t : tiers) {
             if (t.speed + 1e-9 >= beltSpeedOfDefault && t.speed + 1e-9 >= need) return t;
@@ -716,8 +744,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         b.w = std::max(2, static_cast<int>(std::ceil(b.machine.width)));
         b.h = std::max(2, static_cast<int>(std::ceil(b.machine.height)));
         double yield = netYield(recipe, stage.itemId);
-        b.craftsPerSecond = yield > 0 ? stage.targetRate / yield : 0.0;
+        double prodMult = 1.0 + std::max(0.0, stage.productivityBonus);
+        b.craftsPerSecond = yield > 0 ? stage.targetRate / (yield * prodMult) : 0.0;
         b.outputRate = stage.targetRate;
+        if (!stage.modules.modules.empty() || !stage.modules.beacon.empty()) {
+            info.stageModules[stage.recipeId] = stage.modules;
+        }
 
         std::vector<std::pair<double, std::string>> solids; // (rate, item)
         if (recipe.contains("in") && recipe["in"].is_object()) {
@@ -807,6 +839,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         // (A third belt C would need its splitter on a mirrored part's Out column.)
         b.pairable = dense && b.fluidPorts.empty() && !b.groups.empty() && b.groups.size() <= 2;
         b.gap = dense ? 2 : kStageGap;
+        if (settings.useBeacons || !stage.modules.beacon.empty()) {
+            std::string bId = !stage.modules.beacon.empty() ? stage.modules.beacon
+                            : (settings.defaultBeacon.empty() ? "item-beacon" : settings.defaultBeacon);
+            BeaconInfo bi;
+            if (getBeaconInfo(bId, bi)) b.gap = std::max(b.gap, bi.width);
+        }
         blocks.push_back(std::move(b));
     }
     if (blocks.empty()) {
@@ -846,37 +884,75 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         return false;
     };
     auto estimate = [&](const std::vector<Block>& order) {
-        std::unordered_map<std::string, int> producerX, lastUse;
+        std::unordered_map<std::string, int> producerX, firstUse, lastUse;
+        std::unordered_map<std::string, int> prodIdx, lastIdx;
         int x = 0;
-        long long cost = 0;
-        for (const auto& b : order) {
+        const int n = static_cast<int>(order.size());
+        for (int idx = 0; idx < n; ++idx) {
+            const auto& b = order[idx];
+            auto touch = [&](const std::string& item) {
+                if (!firstUse.count(item)) firstUse[item] = x;
+                lastUse[item] = x;
+                lastIdx[item] = idx;
+            };
             for (const auto& g : b.groups)
-                for (const auto& i : g) lastUse[i] = x;
+                for (const auto& i : g) touch(i);
             for (const auto& p : b.fluidPorts)
-                if (p.input) lastUse[p.fluid] = x;
+                if (p.input) touch(p.fluid);
             producerX[b.stage->itemId] = x + b.width();
+            prodIdx[b.stage->itemId] = idx;
             x += b.width() + 1 + b.gap;
         }
+        long long wirelen = 0;
+        std::vector<int> cut(n + 1, 0);
         for (const auto& [item, last] : lastUse) {
             auto p = producerX.find(item);
-            int start = (p != producerX.end() && p->second < last) ? p->second : kLeftEdge;
-            cost += last - start;
+            bool local = (p != producerX.end() && p->second < last);
+            int start = local ? p->second : kLeftEdge;
+            wirelen += last - start;
+            int a = local ? prodIdx[item] : 0;
+            int b = lastIdx[item];
+            for (int k = a; k <= b && k < n; ++k) ++cut[k];
         }
-        return cost;
+        int peakCut = 0;
+        for (int c : cut) peakCut = std::max(peakCut, c);
+        // Balance total wirelength and peak concurrent bus tracks (cutwidth).
+        return wirelen + static_cast<long long>(peakCut) * std::max(1, x / 4);
     };
     {
+        // Topological insertion + adjacent swap pass: moves each stage anywhere
+        // within its legal [earliestProducer+1 .. earliestConsumer-1] window to
+        // minimize weighted wirelength + peak bus cutwidth.
         long long best = estimate(blocks);
-        for (int pass = 0; pass < static_cast<int>(blocks.size()); ++pass) {
+        const int n = static_cast<int>(blocks.size());
+        for (int pass = 0; pass < std::min(n, 8); ++pass) {
             bool improved = false;
-            for (size_t i = 0; i + 1 < blocks.size(); ++i) {
-                if (consumes(blocks[i + 1], blocks[i].stage->itemId)) continue; // keep producer first
-                std::swap(blocks[i], blocks[i + 1]);
-                long long c = estimate(blocks);
-                if (c < best) {
-                    best = c;
+            for (int i = 0; i < n; ++i) {
+                int lo = 0, hi = n - 1;
+                for (int j = 0; j < n; ++j) {
+                    if (j == i) continue;
+                    if (consumes(blocks[i], blocks[j].stage->itemId)) lo = std::max(lo, j < i ? j + 1 : j);
+                    if (consumes(blocks[j], blocks[i].stage->itemId)) hi = std::min(hi, j > i ? j - 1 : j);
+                }
+                if (lo >= hi) continue;
+                int bestPos = i;
+                for (int pos = lo; pos <= hi; ++pos) {
+                    if (pos == i) continue;
+                    std::vector<Block> cand = blocks;
+                    Block moved = std::move(cand[i]);
+                    cand.erase(cand.begin() + i);
+                    cand.insert(cand.begin() + pos, std::move(moved));
+                    long long c = estimate(cand);
+                    if (c < best) {
+                        best = c;
+                        bestPos = pos;
+                    }
+                }
+                if (bestPos != i) {
+                    Block moved = std::move(blocks[i]);
+                    blocks.erase(blocks.begin() + i);
+                    blocks.insert(blocks.begin() + bestPos, std::move(moved));
                     improved = true;
-                } else {
-                    std::swap(blocks[i], blocks[i + 1]);
                 }
             }
             if (!improved) break;
@@ -1389,14 +1465,42 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
 
     // ---- Horizontal placement ---------------------------------------------------
+    int estNorthMaxH = 0;
+    for (const auto& b : blocks) estNorthMaxH = std::max(estNorthMaxH, b.spanH());
     int cursor = 0;
+    int cursorN = 0, cursorS = 0;
+    bool hasSouthBlocks = false;
+    std::set<int> busyColsN, busyColsS; // vertical belt/splitter x-columns on each side
+    std::unordered_map<std::string, int> prodRightX; // rightmost Out x per produced item
     for (int bi = 0; bi < static_cast<int>(blocks.size()); ++bi) {
         Block& b = blocks[bi];
+        if (settings.layoutMode >= 3 && !io) {
+            if (b.part == 0) {
+                bool canSouth = b.fluidPorts.empty() && !b.chainPrev && !b.chainNext && b.mixedCount() == 0 &&
+                                !b.groups.empty() && b.spanH() <= 24;
+                int minX = 0;
+                for (const auto& g : b.groups)
+                    for (const auto& it : g)
+                        if (prodRightX.count(it)) minX = std::max(minX, prodRightX[it] + 3);
+                int tryN = std::max(cursorN, minX);
+                int tryS = std::max(cursorS, minX);
+                if (canSouth && tryS < tryN) {
+                    b.southSide = true;
+                    hasSouthBlocks = true;
+                    cursor = tryS;
+                } else {
+                    cursor = tryN;
+                }
+            } else {
+                b.southSide = blocks[b.first].southSide;
+                cursor = b.southSide ? cursorS : cursorN;
+            }
+        }
         b.zoneStart = cursor;
         b.x0 = cursor + b.zoneWidth() + b.leftPad();
         b.trimLeft = settings.layoutMode >= 1 && bi > 0 && b.groups.empty() && b.zoneWidth() == 0 &&
-                     !b.pairable && !b.chainPrev;
-        b.trimRight = settings.layoutMode >= 1 && !b.solidOutput && b.groups.size() < 3 && !b.pairable && !b.chainNext;
+                     !b.pairable && !b.chainPrev && !b.southSide;
+        b.trimRight = settings.layoutMode >= 1 && !b.solidOutput && b.groups.size() < 3 && !b.pairable && !b.chainNext && !b.southSide;
         if (b.trimLeft) b.x0 -= 2;
         // Dense: an even part mirrors and pairs with the next part of its stage;
         // the partner's A/B columns are this part's B/A columns.
@@ -1407,9 +1511,63 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             b.pairedWithPrev = true;
             b.x0 = blocks[bi - 1].x0 + 4 + b.w;
             b.zoneStart = b.x0;
-        } else if (b.chainPrev) { // K (= X(1)) right after the producer's output inserters
-            b.x0 = blocks[bi - 1].x0 + 3 + blocks[bi - 1].w;
+        } else if (b.chainPrev) {
+            // Track 4: 1-tile direct insertion (machine -> inserter -> machine) when equal height, no K belt, no pipes.
+            const Block& prev = blocks[bi - 1];
+            if (prev.h == b.h && prev.count == b.count && !b.cellLen && !b.kBelt &&
+                prev.fluidPorts.empty() && b.fluidPorts.empty() && !prev.chainPrev) {
+                b.directChain = true;
+                b.x0 = prev.x0 + 1 + prev.w; // 1-tile inserter column at b.X(2) = prev.x0 + 3 + prev.w
+            } else {
+                b.x0 = prev.x0 + 3 + prev.w; // K (= X(1)) right after the producer's output inserters
+            }
             b.zoneStart = b.x0;
+        }
+        // Track 2: Skyline vertical stacking of short single-input solid stages above the previous short stage.
+        if (settings.layoutMode >= 1 && !io && bi > 0 && !b.southSide && !b.chainPrev && !b.chainNext &&
+            !b.mirror && !b.pairedWithPrev && b.fluidPorts.empty() && b.mixedCount() == 0 &&
+            b.groups.size() == 1 && b.solidOutput) {
+            const Block& prev = blocks[bi - 1];
+            bool prevOk = !prev.southSide && !prev.stackedOnPrev && !prev.chainPrev && !prev.chainNext &&
+                          !prev.mirror && !prev.pairedWithPrev && prev.fluidPorts.empty() && prev.mixedCount() == 0 &&
+                          prev.w == b.w && prev.groups.size() == 1 && prev.solidOutput && prev.outNear &&
+                          !consumes(b, prev.stage->itemId) &&
+                          prev.spanH() + 2 + b.spanH() <= estNorthMaxH;
+            if (prevOk) {
+                int bRow = itemRow.count(b.groups[0][0]) ? itemRow[b.groups[0][0]] : -1;
+                int pRow = prev.groupRow.empty() ? -1 : prev.groupRow[0];
+                if (bRow >= 0 && pRow >= 0 && bRow < pRow) {
+                    b.stackedOnPrev = true;
+                    b.x0 = prev.x0;
+                    b.zoneStart = prev.zoneStart;
+                    b.trimLeft = false;
+                    b.trimRight = false;
+                }
+            }
+        }
+        // Dual-sided: nudge right if any vertical belt/pipe/splitter column comes within 2 tiles of the opposite side.
+        if (settings.layoutMode >= 3 && !io && !b.pairedWithPrev && !b.chainPrev) {
+            const auto& opp = b.southSide ? busyColsN : busyColsS;
+            auto nearOpp = [&](int c) {
+                for (int d = -3; d <= 3; ++d)
+                    if (opp.count(c + d)) return true;
+                return false;
+            };
+            auto collidesOpp = [&](int testX0) {
+                int cols[] = {testX0, testX0 + 1, testX0 + 4 + b.w, testX0 + 5 + b.w};
+                for (int c : cols) if (nearOpp(c)) return true;
+                if (b.leftPad() > 0)
+                    for (int c = testX0 - b.leftPad(); c < testX0; ++c) if (nearOpp(c)) return true;
+                if (b.rightPad() > 0)
+                    for (int c = testX0 + 5 + b.w + 1; c <= testX0 + 5 + b.w + b.rightPad(); ++c) if (nearOpp(c)) return true;
+                if (b.mirror) {
+                    int px0 = testX0 + 4 + b.w;
+                    int pcols[] = {px0, px0 + 1, px0 + 4 + b.w, px0 + 5 + b.w};
+                    for (int c : pcols) if (nearOpp(c)) return true;
+                }
+                return false;
+            };
+            while (collidesOpp(b.x0)) { ++b.x0; ++b.zoneStart; }
         }
         int kL = 0, kR = 0;
         for (auto& p : b.fluidPorts)
@@ -1452,17 +1610,32 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 b.groupColumn[order[1]] = b.X(4 + b.w);
             }
         } else if (order.size() == 1) {
-            b.groupColumn[order[0]] = b.X(b.mirror ? 0 : 1);
+            b.groupColumn[order[0]] = b.X((b.mirror || b.stackedOnPrev) ? 0 : 1);
         } else if (order.size() >= 2) {
-            b.groupColumn[order[0]] = b.X(b.mirror ? 1 : 0);
-            b.groupColumn[order[1]] = b.X(b.mirror ? 0 : 1);
+            bool swapAB = b.mirror ^ b.southSide;
+            b.groupColumn[order[0]] = b.X(swapAB ? 1 : 0);
+            b.groupColumn[order[1]] = b.X(swapAB ? 0 : 1);
             if (order.size() == 3) b.groupColumn[order[2]] = b.X(4 + b.w);
         }
-        b.outNear = b.solidOutput && !b.chainNext &&
+        b.outNear = b.solidOutput && !b.chainNext && !b.stackedOnPrev &&
                     std::find(b.groupColumn.begin(), b.groupColumn.end(), b.X(4 + b.w)) == b.groupColumn.end();
-        cursor = b.mirror ? b.x0 + 4 + b.w
-               : b.chainNext ? b.X(3 + b.w) + 1
-               : std::max(cursor, b.rightEnd() + 1 + b.rightPad() + b.gap);
+        int nextCur = b.stackedOnPrev ? cursor
+                    : b.mirror ? b.x0 + 4 + b.w
+                    : b.chainNext ? b.X(3 + b.w) + 1
+                    : std::max(cursor, b.rightEnd() + 1 + b.rightPad() + b.gap);
+        if (settings.layoutMode >= 3 && !io) {
+            auto& myCols = b.southSide ? busyColsS : busyColsN;
+            myCols.insert(b.outX());
+            for (int c : b.groupColumn) myCols.insert(c);
+            for (int t : b.zoneT) if (t >= 0) myCols.insert(t);
+            for (const auto& p : b.fluidPorts) myCols.insert(p.lineX);
+            if (b.southSide) cursorS = nextCur;
+            else cursorN = nextCur;
+            if (b.solidOutput) prodRightX[b.stage->itemId] = std::max(prodRightX[b.stage->itemId], b.outX());
+            cursor = std::max(cursorN, cursorS);
+        } else {
+            cursor = nextCur;
+        }
     }
     const int rightEdge = cursor;
     for (size_t i = 0; i < blocks.size(); ++i) {
@@ -1470,9 +1643,57 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         info.stageSpans.push_back({static_cast<int>(blocks[i].stage - stages.data()), blocks[i].zoneStart, x1, blocks[i].spanH()});
     }
 
+    // ---- Reserved power pockets inside tall/wide dense columns ----------------
+    // Wide multi-column stages (> 2 * supply tiles across and tall) leave no
+    // interior 2x2 space for substations unless we insert periodic vertical pockets.
+    {
+        int poleSize = 2;
+        double poleSupply = 9.0;
+        if (m_fluidPorts.contains("poles")) {
+            const json& P = m_fluidPorts["poles"];
+            for (const std::string& n : {settings.defaultPole, std::string("substation"), std::string("medium-electric-pole"),
+                                         std::string("small-electric-pole")}) {
+                if (!n.empty() && P.contains(n)) {
+                    poleSize = P[n].value("size", 1);
+                    poleSupply = P[n].value("supply", 2.5);
+                    break;
+                }
+            }
+        }
+        std::unordered_map<const ProductionStage*, int> stageParts;
+        for (const auto& b : blocks) ++stageParts[b.stage];
+        const int maxUnpoweredSpan = std::max(6, static_cast<int>(std::floor(2.0 * poleSupply - 4.0)));
+        for (auto& b : blocks) {
+            if (b.chainPrev || b.chainNext || b.cellLen || b.portsOn(0) > 0 || b.count < 2 || b.stackedOnPrev) continue;
+            if (stageParts[b.stage] >= 3 && b.count * b.h > maxUnpoweredSpan) {
+                b.poleGap = poleSize;
+                b.poleEvery = std::max(1, maxUnpoweredSpan / b.h);
+            }
+            // Track 3: reserve interior beacon pockets inside wide/tall beaconed columns.
+            if ((settings.useBeacons || !b.stage->modules.beacon.empty()) && stageParts[b.stage] >= 2) {
+                std::string bId = !b.stage->modules.beacon.empty() ? b.stage->modules.beacon
+                                : (settings.defaultBeacon.empty() ? "item-beacon" : settings.defaultBeacon);
+                BeaconInfo bi;
+                if (getBeaconInfo(bId, bi) && b.w >= bi.width && b.count * b.h > 2 * bi.range) {
+                    b.poleGap = std::max(b.poleGap, bi.height);
+                    int bEvery = std::max(1, (2 * bi.range) / b.h);
+                    b.poleEvery = b.poleEvery ? std::min(b.poleEvery, bEvery) : bEvery;
+                }
+            }
+        }
+    }
+
     int maxHeight = 0;
-    for (const auto& b : blocks) maxHeight = std::max(maxHeight, b.spanH());
-    for (auto& b : blocks) b.top = maxHeight - b.spanH(); // bottom-aligned
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].southSide) continue;
+        if (blocks[i].stackedOnPrev) maxHeight = std::max(maxHeight, blocks[i - 1].spanH() + 2 + blocks[i].spanH());
+        else maxHeight = std::max(maxHeight, blocks[i].spanH());
+    }
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].southSide) continue;
+        if (blocks[i].stackedOnPrev) blocks[i].top = blocks[i - 1].top - 2 - blocks[i].spanH();
+        else blocks[i].top = maxHeight - blocks[i].spanH(); // bottom-aligned
+    }
     const int busTop = maxHeight + 1;
     // Bus rows sit on tracks (two tiles each: spare above, belt). Rows whose
     // spans do not overlap may share a track (assigned below).
@@ -1499,7 +1720,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             int r = b.groupRow[gi];
             Tap tap;
             tap.x = b.groupColumn[gi];
-            tap.up = true;
+            tap.up = !b.southSide;
             tap.columnTop = b.top;
             // K belt: the stage drawing lays it between the chests; the tap
             // brings it up to just below the machines.
@@ -1511,12 +1732,20 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     double laneNeed = 0.0;
                     for (const auto& item : b.groups[gi]) laneNeed = std::max(laneNeed, b.ingredientRate.at(item));
                     rows[r].needSpeed += 2.0 * laneNeed;
+                } else {
+                    for (auto& pt : rows[r].taps)
+                        if (pt.targetRow < 0 && pt.x == tap.x) { pt.rate += b.ingredientRate.at(b.groups[gi][0]); break; }
                 }
                 for (const auto& item : b.groups[gi]) {
                     rows[itemRow[item]].needSpeed += b.ingredientRate.at(item);
                     rows[itemRow[item]].rate += b.ingredientRate.at(item);
                 }
                 continue;
+            }
+            if (b.groups[gi].size() == 1) {
+                tap.rate = b.ingredientRate.at(b.groups[gi][0]);
+                tap.blockIdx = bi;
+                tap.groupIdx = static_cast<int>(gi);
             }
             rows[r].taps.push_back(tap);
 
@@ -1526,15 +1755,23 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (b.groups[gi].size() == 2 && b.part == 0) {
                 Row& m = rows[r];
                 m.start = b.zoneT[gi];
+                double sumX = 0.0, sumY = 0.0;
+                for (const auto& ob : blocks) {
+                    if (ob.stage != b.stage) continue;
+                    if (ob.ingredientRate.count(m.itemX)) sumX += ob.ingredientRate.at(m.itemX);
+                    if (ob.ingredientRate.count(m.itemY)) sumY += ob.ingredientRate.at(m.itemY);
+                }
                 Tap fromX;
                 fromX.x = m.start;
                 fromX.up = false;
                 fromX.targetRow = r;
+                fromX.rate = sumX;
                 rows[itemRow[m.itemX]].taps.push_back(fromX);
                 Tap fromY;
                 fromY.x = m.start;
                 fromY.up = true;
                 fromY.targetRow = r;
+                fromY.rate = sumY;
                 rows[itemRow[m.itemY]].taps.push_back(fromY);
                 mergeRows.push_back({m.start, r});
             }
@@ -1619,7 +1856,24 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             row.start = p->second;
             row.fromProducer = true;
             row.joins = producerJoins[row.item];
-            row.needSpeed *= 2.0; // output inserters fill only the far lane
+            // A mirrored first sub-column turns East onto the South lane while
+            // joining sub-columns side-load from the North onto the North lane,
+            // filling both lanes of the bus row instead of just one.
+            double southCap = 0.0;
+            if (!row.joins.empty()) {
+                for (const auto& b : blocks)
+                    if (b.solidOutput && !b.chainNext && b.stage->itemId == row.item && b.outX() == row.start && b.mirror) {
+                        southCap = b.outputRate;
+                        break;
+                    }
+            }
+            if (southCap > 0.0) {
+                double southUsed = std::min(row.rate, southCap);
+                double northUsed = std::max(0.0, row.rate - southUsed);
+                row.needSpeed = 2.0 * std::max(southUsed, northUsed);
+            } else {
+                row.needSpeed *= 2.0; // output inserters fill only the far lane
+            }
         } else {
             if (p != producerX.end()) {
                 warnOnce(getItemName(row.item) + ": produced after a step that needs it (loop); fed from the left edge instead");
@@ -1632,6 +1886,173 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         }
         row.tier = pickTier(row.needSpeed);
+    }
+
+    // ---- Multi-belt bus tracks --------------------------------------------------
+    // When a solid item row needs more throughput than the fastest belt tier,
+    // split its consumer taps (and producer sub-columns, when produced locally)
+    // across multiple parallel bus rows so each row stays within belt capacity.
+    std::vector<int> rowOrderKey(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) rowOrderKey[i] = static_cast<int>(i);
+    {
+        const double maxSpeed = tiers.back().speed;
+        const int origCount = static_cast<int>(rows.size());
+        auto reassignTapBlock = [&](const Tap& t, int newRow) {
+            if (t.blockIdx < 0 || t.groupIdx < 0) return;
+            blocks[t.blockIdx].groupRow[t.groupIdx] = newRow;
+            if (blocks[t.blockIdx].mirror && t.blockIdx + 1 < static_cast<int>(blocks.size()) &&
+                blocks[t.blockIdx + 1].pairedWithPrev) {
+                blocks[t.blockIdx + 1].groupRow[t.groupIdx] = newRow;
+            }
+        };
+
+        for (int r = 0; r < origCount; ++r) {
+            if (rows[r].fluid || rows[r].mixed || rows[r].sink || rows[r].taps.empty()) continue;
+            if (rows[r].needSpeed <= maxSpeed + 1e-9) continue;
+            const std::string itemName = rows[r].item;
+            if (io && (io->imports.count(itemName) || io->exports.count(itemName))) continue;
+
+            std::vector<Tap> fixedTaps, directTaps;
+            double fixedRate = 0.0;
+            for (const auto& t : rows[r].taps) {
+                if (t.targetRow >= 0) { fixedTaps.push_back(t); fixedRate += t.rate; }
+                else directTaps.push_back(t);
+            }
+            if (directTaps.empty()) continue;
+
+            if (rows[r].external && !rows[r].imported) {
+                // External input: infinite supply at each row's start, pack taps <= maxSpeed.
+                struct Bucket { std::vector<Tap> taps; double rate = 0.0; };
+                std::vector<Bucket> buckets;
+                buckets.push_back({fixedTaps, fixedRate});
+                for (const auto& t : directTaps) {
+                    if (!buckets.back().taps.empty() && buckets.back().rate + t.rate > maxSpeed + 1e-9) {
+                        buckets.push_back({{}, 0.0});
+                    }
+                    buckets.back().taps.push_back(t);
+                    buckets.back().rate += t.rate;
+                }
+                if (buckets.size() >= 2) {
+                    std::sort(buckets[0].taps.begin(), buckets[0].taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+                    rows[r].taps = buckets[0].taps;
+                    rows[r].rate = buckets[0].rate;
+                    rows[r].needSpeed = buckets[0].rate;
+                    rows[r].tier = pickTier(rows[r].needSpeed);
+                    for (size_t bi = 1; bi < buckets.size(); ++bi) {
+                        Row nr;
+                        nr.item = itemName;
+                        nr.external = true;
+                        nr.start = kLeftEdge;
+                        nr.taps = buckets[bi].taps;
+                        std::sort(nr.taps.begin(), nr.taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+                        nr.rate = buckets[bi].rate;
+                        nr.needSpeed = buckets[bi].rate;
+                        nr.tier = pickTier(nr.needSpeed);
+                        int newIdx = static_cast<int>(rows.size());
+                        for (const auto& t : nr.taps) reassignTapBlock(t, newIdx);
+                        rows.push_back(std::move(nr));
+                        rowOrderKey.push_back(r);
+                    }
+                }
+            } else if (rows[r].fromProducer && !rows[r].joins.empty()) {
+                // Locally produced split stage: partition producer sub-columns and consumer taps
+                // into balanced parallel rows. A bucket starting with a mirrored sub-column
+                // fills both lanes (up to maxSpeed); otherwise 1 lane (maxSpeed / 2).
+                struct ProdCol { int x; double rate; bool mirror; };
+                std::vector<ProdCol> prods;
+                for (const auto& b : blocks) {
+                    if (b.solidOutput && !b.chainNext && b.stage->itemId == itemName) {
+                        prods.push_back({b.outX(), b.outputRate, b.mirror});
+                    }
+                }
+                std::sort(prods.begin(), prods.end(), [](const ProdCol& a, const ProdCol& b) { return a.x < b.x; });
+                if (prods.size() >= 2) {
+                    const double laneCap = maxSpeed / 2.0;
+                    const bool hasMirroredPairs = prods[0].mirror;
+                    const double bucketCap = hasMirroredPairs ? maxSpeed : laneCap;
+                    struct Bucket {
+                        std::vector<Tap> taps;
+                        std::vector<ProdCol> prods;
+                        double demand = 0.0;
+                        double supply = 0.0;
+                    };
+                    std::vector<Bucket> buckets;
+                    buckets.push_back({fixedTaps, {}, fixedRate, 0.0});
+                    for (const auto& t : directTaps) {
+                        if (!buckets.back().taps.empty() && buckets.back().demand + t.rate > bucketCap + 1e-9) {
+                            buckets.push_back({{}, {}, 0.0, 0.0});
+                        }
+                        buckets.back().taps.push_back(t);
+                        buckets.back().demand += t.rate;
+                    }
+                    if (buckets.size() >= 2) {
+                        // Assign producer sub-columns left-to-right so each bucket's supply >= demand.
+                        size_t pi = 0;
+                        bool ok = true;
+                        for (size_t bi = 0; bi < buckets.size(); ++bi) {
+                            int minTapX = INT_MAX;
+                            for (const auto& t : buckets[bi].taps) minTapX = std::min(minTapX, t.x);
+                            while (pi < prods.size() && (buckets[bi].supply + 1e-6 < buckets[bi].demand || buckets[bi].prods.empty())) {
+                                if (prods[pi].x >= minTapX) { ok = false; break; }
+                                buckets[bi].prods.push_back(prods[pi]);
+                                buckets[bi].supply += prods[pi].rate;
+                                ++pi;
+                            }
+                            if (!ok || buckets[bi].prods.empty() || buckets[bi].supply + 1e-6 < buckets[bi].demand) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        // Attach any remaining surplus producer sub-columns to the last bucket.
+                        while (ok && pi < prods.size()) {
+                            int minTapX = INT_MAX;
+                            for (const auto& t : buckets.back().taps) minTapX = std::min(minTapX, t.x);
+                            if (prods[pi].x >= minTapX) { ok = false; break; }
+                            buckets.back().prods.push_back(prods[pi]);
+                            buckets.back().supply += prods[pi].rate;
+                            ++pi;
+                        }
+                        if (ok) {
+                            auto bucketNeed = [](const Bucket& bk) {
+                                if (bk.prods.size() >= 2 && bk.prods[0].mirror) {
+                                    double s = std::min(bk.demand, bk.prods[0].rate);
+                                    double n = std::max(0.0, bk.demand - s);
+                                    return 2.0 * std::max(s, n);
+                                }
+                                return 2.0 * bk.demand;
+                            };
+                            std::sort(buckets[0].taps.begin(), buckets[0].taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+                            rows[r].start = buckets[0].prods[0].x;
+                            rows[r].joins.clear();
+                            for (size_t j = 1; j < buckets[0].prods.size(); ++j) rows[r].joins.push_back(buckets[0].prods[j].x);
+                            rows[r].taps = buckets[0].taps;
+                            rows[r].rate = buckets[0].demand;
+                            rows[r].needSpeed = bucketNeed(buckets[0]);
+                            rows[r].tier = pickTier(rows[r].needSpeed);
+                            for (size_t bi = 1; bi < buckets.size(); ++bi) {
+                                Row nr;
+                                nr.item = itemName;
+                                nr.fromProducer = true;
+                                nr.start = buckets[bi].prods[0].x;
+                                for (size_t j = 1; j < buckets[bi].prods.size(); ++j) nr.joins.push_back(buckets[bi].prods[j].x);
+                                nr.taps = buckets[bi].taps;
+                                std::sort(nr.taps.begin(), nr.taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+                                nr.rate = buckets[bi].demand;
+                                nr.needSpeed = bucketNeed(buckets[bi]);
+                                nr.tier = pickTier(nr.needSpeed);
+                                int newIdx = static_cast<int>(rows.size());
+                                for (const auto& t : nr.taps) reassignTapBlock(t, newIdx);
+                                rows.push_back(std::move(nr));
+                                rowOrderKey.push_back(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& row : rows) {
+        if (row.fluid || row.mixed) continue;
         if (row.tier.speed + 1e-9 < row.needSpeed) {
             warnOnce(getItemName(row.item) + ": needs " + fmt(row.needSpeed / (row.fromProducer ? 2.0 : 1.0)) +
                      "/s, more than the fastest belt carries" + (row.fromProducer ? " on one lane" : ""));
@@ -1672,7 +2093,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // neighbours, for underground ends). Likewise a by-product fluid nobody here
     // uses leaves straight down through the bus instead of running to the right
     // edge, crossing the rows below it underground.
-    if (settings.layoutMode >= 1 && (!io || io->bottom)) {
+    if (!hasSouthBlocks && settings.layoutMode >= 1 && (!io || io->bottom)) {
         std::set<int> busyX;
         auto busy = [&](int x) { for (int d = -2; d <= 2; ++d) busyX.insert(x + d); };
         for (const auto& row : rows) {
@@ -1704,7 +2125,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (const auto& row : rows)
             if (row.fluid && row.external && !row.fromBelow && row.start != INT_MIN) minX = std::max(minX, row.start + 2);
         for (auto& row : rows) {
-            if (settings.layoutMode < 2 || row.fluid || !row.external || row.taps.empty() || row.imported) continue;
+            if (hasSouthBlocks || settings.layoutMode < 2 || row.fluid || !row.external || row.taps.empty() || row.imported) continue;
             int x = row.taps.front().x - 2;
             while (busyX.count(x)) --x;
             if (x <= minX || x <= row.start) continue;
@@ -1739,10 +2160,16 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             above[r].push_back(itemRow[rows[r].itemX]);
             above[itemRow[rows[r].itemY]].push_back(r);
         }
-        for (const auto& b : blocks) {
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            const auto& b = blocks[bi];
             std::vector<int> fed(b.groupRow.begin(), b.groupRow.end());
-            std::sort(fed.begin(), fed.end());
+            std::sort(fed.begin(), fed.end(), [&](int a, int c) {
+                return rowOrderKey[a] != rowOrderKey[c] ? rowOrderKey[a] < rowOrderKey[c] : a < c;
+            });
             for (size_t i = 1; i < fed.size(); ++i) above[fed[i]].push_back(fed[i - 1]);
+            if (b.stackedOnPrev && !b.groupRow.empty() && !blocks[bi - 1].groupRow.empty()) {
+                above[blocks[bi - 1].groupRow[0]].push_back(b.groupRow[0]);
+            }
         }
         // Imported rows keep the strip above's export order where they can:
         // a row stays under every earlier-ranked one laid out before it (~a:
@@ -1761,8 +2188,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::vector<std::vector<std::pair<int, int>>> used; // per track: occupied spans
         std::vector<std::vector<char>> usedFluid;            // per track: span is a pipe row
         int beltTracks = 0;
+        std::vector<int> rowOrder(n);
+        for (int i = 0; i < n; ++i) rowOrder[i] = i;
+        std::sort(rowOrder.begin(), rowOrder.end(), [&](int a, int b) {
+            return rowOrderKey[a] != rowOrderKey[b] ? rowOrderKey[a] < rowOrderKey[b] : a < b;
+        });
         for (int pass = 0; pass < 2; ++pass) { // belts first, then pipes below them
-            for (int r = 0; r < n; ++r) {
+            for (int r : rowOrder) {
                 if (rows[r].fluid != (pass == 1)) continue;
                 // Spacious keeps pipes below all belts; compact and dense let a
                 // pipe row take any free span (crossings go underground either way).
@@ -1802,6 +2234,20 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     int busBottom = busTop; // first tile below the last track
     for (size_t r = 0; r < rows.size(); ++r)
         if (rows[r].start != INT_MIN) busBottom = std::max(busBottom, rowY(static_cast<int>(r)) + 1);
+    if (hasSouthBlocks) {
+        for (auto& b : blocks)
+            if (b.southSide) b.top = busBottom + 2;
+        for (auto& row : rows) {
+            if (row.fluid) continue;
+            for (auto& t : row.taps)
+                if (t.targetRow < 0 && !t.up && t.blockIdx >= 0) {
+                    int bot = blocks[t.blockIdx].top + blocks[t.blockIdx].spanH() - 1;
+                    if (blocks[t.blockIdx].mirror && t.blockIdx + 1 < static_cast<int>(blocks.size()) && blocks[t.blockIdx + 1].pairedWithPrev)
+                        bot = std::max(bot, blocks[t.blockIdx + 1].top + blocks[t.blockIdx + 1].spanH() - 1);
+                    t.columnTop = bot;
+                }
+        }
+    }
     if (std::getenv("FBPG_BUS_DEBUG")) {
         int ft = 0, bt = 0, maxT = 0, padCols = 0, fports = 0;
         std::set<int> fT, bT;
@@ -1862,15 +2308,26 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (const auto& t : row.taps) verticals.push_back({t.x, t.columnTop, spareY(r)});
             continue;
         }
-        if (row.fromProducer) verticals.push_back({row.start, 0, spareY(r)}); // y0 refined later, conservative
+        if (row.fromProducer) {
+            const Block* prod = nullptr;
+            for (const auto& b : blocks) if (b.outX() == row.start) { prod = &b; break; }
+            if (prod && prod->southSide) verticals.push_back({row.start, rowY(r) + 1, prod->top + prod->spanH() - 1});
+            else verticals.push_back({row.start, 0, spareY(r)});
+        }
         if (row.fromBelow) verticals.push_back({row.start, rowY(r) + 1, busBottom});
         for (int jx : row.joins) {
-            verticals.push_back({jx, 0, spareY(r)});
-            bool west = false;
+            bool west = false, isSouth = false;
+            int jbot = busBottom + 2;
             for (const auto& b : blocks)
-                if (b.outX() == jx) west = b.mirror;
+                if (b.outX() == jx) { west = b.mirror; isSouth = b.southSide; jbot = b.top + b.spanH() - 1; }
             int side = west ? jx - 1 : jx + 1;
-            verticals.push_back({side, spareY(r), spareY(r)}); // turns onto the row there
+            if (isSouth) {
+                verticals.push_back({jx, rowY(r) + 1, jbot});
+                verticals.push_back({side, rowY(r) + 1, rowY(r) + 1});
+            } else {
+                verticals.push_back({jx, 0, spareY(r)});
+                verticals.push_back({side, spareY(r), spareY(r)}); // turns onto the row there
+            }
         }
         for (size_t i = 0; i + (row.exportRight ? 0 : 1) < row.taps.size(); ++i) { // splitters' second tile
             const Tap& t = row.taps[i];
@@ -1878,8 +2335,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             verticals.push_back({t.x - 1, y, y});
         }
         for (const auto& t : row.taps) {
-            if (t.targetRow < 0) verticals.push_back({t.x, t.columnTop, spareY(r)});
-            else if (t.up) verticals.push_back({t.x, rowY(t.targetRow) + 1, spareY(r)});
+            if (t.targetRow < 0) {
+                if (t.up) verticals.push_back({t.x, t.columnTop, spareY(r)});
+                else verticals.push_back({t.x, rowY(r) + 1, t.columnTop});
+            } else if (t.up) verticals.push_back({t.x, rowY(t.targetRow) + 1, spareY(r)});
             else verticals.push_back({t.x, rowY(r) + 1, spareY(t.targetRow)});
         }
     }
@@ -2067,6 +2526,18 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.h / 2.0, b.direction,
                                      b.x0 + 3, top, b.w, b.h);
             m.recipe = b.stage->recipeId;
+            if (b.machine.moduleSlots > 0 && !b.stage->modules.modules.empty()) {
+                bool allowProd = recipeAllowsProductivity(b.stage->recipeId);
+                int used = 0;
+                for (const auto& [modId, cnt] : b.stage->modules.modules) {
+                    if (cnt <= 0 || used >= b.machine.moduleSlots) continue;
+                    ModuleInfo miMod;
+                    if (getModuleInfo(modId, miMod) && miMod.productivity > 0.0 && !allowProd) continue;
+                    int take = std::min(cnt, b.machine.moduleSlots - used);
+                    used += take;
+                    m.items.push_back({stripPrefix(modId), take});
+                }
+            }
             // An inserter's direction points at its pickup side.
             size_t slot = 0;
             for (size_t f = 0; f < left.size(); ++f)
@@ -2091,12 +2562,20 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                                               right[f].name == outLoader ? (right[f].dir + 8) % 16 : right[f].dir);
                     if (right[f].name == outLoader) e.undergroundType = "output"; // unloads the machine, faces the belt
                 }
-            if (b.chainPrev) // chest, the inserter filling it (producer's side) and the one emptying it
-                for (int k = b.chestRow0; k <= b.chestRow1; ++k) {
-                    add1(inserterName, b.X(0), top + k, Direction::West);
-                    add1(chestName, b.X(1), top + k, Direction::North);
-                    add1(inserterName, b.X(2), top + k, Direction::West);
+            if (b.chainPrev) {
+                if (b.directChain) {
+                    // Track 4: 1-tile direct insertion (machine -> inserter -> machine, no chest).
+                    for (int k = b.chestRow0; k <= b.chestRow1; ++k)
+                        add1(inserterName, b.X(2), top + k, Direction::West);
+                } else {
+                    // chest, the inserter filling it (producer's side) and the one emptying it
+                    for (int k = b.chestRow0; k <= b.chestRow1; ++k) {
+                        add1(inserterName, b.X(0), top + k, Direction::West);
+                        add1(chestName, b.X(1), top + k, Direction::North);
+                        add1(inserterName, b.X(2), top + k, Direction::West);
+                    }
                 }
+            }
             // Pipes: a pipe-to-ground pair from the port, under the belts, to the line.
             // A pipe-to-ground's direction is the side of its above-ground connection.
             for (const auto& p : b.fluidPorts) {
@@ -2345,6 +2824,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         info.connections.push_back(conn);
     }
 
+    std::vector<std::vector<int>> rowConns(rows.size());
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         if (row.fluid) continue;
@@ -2360,22 +2840,35 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             const Block* producer = nullptr;
             for (const auto& b : blocks)
                 if (b.outX() == row.start) producer = &b;
-            int top = producer ? producer->top : 0;
-            column(tier.belt, row.start, top, spareY(r), Direction::South);
-            add1(tier.belt, row.start, rowY(r), Direction::East);
-            conn.from = {row.start, top};
+            if (producer && producer->southSide) {
+                int bot = producer->top + producer->spanH() - 1;
+                column(tier.belt, row.start, rowY(r) + 1, bot, Direction::North);
+                add1(tier.belt, row.start, rowY(r), Direction::East);
+                conn.from = {row.start, bot};
+            } else {
+                int top = producer ? producer->top : 0;
+                column(tier.belt, row.start, top, spareY(r), Direction::South);
+                add1(tier.belt, row.start, rowY(r), Direction::East);
+                conn.from = {row.start, top};
+            }
             // Further sub-columns: Out turns East on the spare row, then South
             // one tile later, side-loading onto the same lane as the first.
             // Mirrored parts have Out on their left, so they turn West instead.
             for (int jx : row.joins) {
-                int jtop = 0;
-                bool west = false;
+                int jtop = 0, jbot = 0;
+                bool west = false, isSouth = false;
                 for (const auto& b : blocks)
-                    if (b.outX() == jx) { jtop = b.top; west = b.mirror; }
+                    if (b.outX() == jx) { jtop = b.top; jbot = b.top + b.spanH() - 1; west = b.mirror; isSouth = b.southSide; }
                 int side = west ? jx - 1 : jx + 1;
-                column(tier.belt, jx, jtop, spareY(r) - 1, Direction::South);
-                add1(tier.belt, jx, spareY(r), west ? Direction::West : Direction::East);
-                add1(tier.belt, side, spareY(r), Direction::South);
+                if (isSouth) {
+                    column(tier.belt, jx, rowY(r) + 2, jbot, Direction::North);
+                    add1(tier.belt, jx, rowY(r) + 1, west ? Direction::West : Direction::East);
+                    add1(tier.belt, side, rowY(r) + 1, Direction::North);
+                } else {
+                    column(tier.belt, jx, jtop, spareY(r) - 1, Direction::South);
+                    add1(tier.belt, jx, spareY(r), west ? Direction::West : Direction::East);
+                    add1(tier.belt, side, spareY(r), Direction::South);
+                }
                 if (blocked(jx, r) || blocked(side, r) || (!west && blocked(jx + 2, r)))
                     info.warnings.push_back("internal: output join blocked at x=" + std::to_string(jx));
             }
@@ -2402,8 +2895,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             bool last = (i + 1 == row.taps.size()) && !row.exportRight;
             if (!last) splitterAt.insert(t.x - 1);
             if (t.targetRow < 0) {
-                column(tier.belt, t.x, t.columnTop, spareY(r), Direction::North);
-                if (last) add1(tier.belt, t.x, rowY(r), Direction::North);
+                if (t.up) {
+                    column(tier.belt, t.x, t.columnTop, spareY(r), Direction::North);
+                    if (last) add1(tier.belt, t.x, rowY(r), Direction::North);
+                } else {
+                    column(tier.belt, t.x, rowY(r) + 1, t.columnTop, Direction::South);
+                    if (last) add1(tier.belt, t.x, rowY(r), Direction::South);
+                }
                 if (!row.mixed) conn.to.push_back({t.x, t.columnTop});
             } else if (t.up) {
                 column(tier.belt, t.x, rowY(t.targetRow) + 1, spareY(r), Direction::North);
@@ -2464,10 +2962,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (row.exportRight) info.ports.push_back({row.item, false, false, rightEdge + 1, rowY(r), tier.belt, tier.underground});
         else if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
         if (!row.mixed) {
+            rowConns[r].push_back(static_cast<int>(info.connections.size()));
             info.connections.push_back(conn);
             for (int jx : row.joins) {
                 for (const auto& b : blocks)
-                    if (b.outX() == jx) conn.from = {jx, b.top};
+                    if (b.outX() == jx) conn.from = {jx, b.southSide ? b.top + b.spanH() - 1 : b.top};
+                rowConns[r].push_back(static_cast<int>(info.connections.size()));
                 info.connections.push_back(conn);
             }
         }
@@ -2480,8 +2980,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (!row.mixed) continue;
         for (const auto& t : row.taps) {
             if (t.targetRow >= 0) continue;
-            for (auto& c : info.connections) {
-                if (c.itemId == row.itemX || c.itemId == row.itemY) c.to.push_back({t.x, t.columnTop});
+            for (const std::string& srcItem : {row.itemX, row.itemY}) {
+                auto it = itemRow.find(srcItem);
+                if (it == itemRow.end()) continue;
+                for (int ci : rowConns[it->second]) info.connections[ci].to.push_back({t.x, t.columnTop});
             }
         }
     }
@@ -2491,7 +2993,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (!b.solidOutput || b.chainNext) continue;
         auto it = itemRow.find(b.stage->itemId);
         if (it != itemRow.end() && rows[it->second].fromProducer) continue;
-        column(pickTier(b.outputRate * 2.0).belt, b.outX(), b.top, busTop - 1, Direction::South);
+        if (b.southSide) column(pickTier(b.outputRate * 2.0).belt, b.outX(), busBottom + 1, b.top + b.spanH() - 1, Direction::North);
+        else column(pickTier(b.outputRate * 2.0).belt, b.outX(), b.top, busTop - 1, Direction::South);
     }
 
     lap("layout");
@@ -2545,15 +3048,154 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         entities.push_back(e);
         return entities.back();
     };
+    // ---- Beacons ----------------------------------------------------------------
+    // Place beacons beside machines whose stages request them (or globally when
+    // settings.useBeacons is on). Respects Space Exploration's single-beacon
+    // overload profile ([1, 0]) so no machine is ever overloaded.
+    std::set<std::string> placedBeaconNames;
+    {
+        struct BeaconRequest {
+            int entityIdx = -1;
+            BeaconInfo bi;
+            std::vector<std::pair<std::string, int>> mods;
+            bool singleOnly = true;
+            int maxBeacons = 1;
+        };
+        std::vector<int> allMachines;
+        std::vector<BeaconRequest> requests;
+        for (size_t i = 0; i < entities.size(); ++i) {
+            if (entities[i].recipe.empty()) continue;
+            allMachines.push_back(static_cast<int>(i));
+            MachineInfo mi;
+            if (!getMachineInfo("item-" + entities[i].name, mi) && !getMachineInfo("entity-" + entities[i].name, mi))
+                continue;
+            if (mi.moduleSlots <= 0) continue;
+
+            StageModules sm;
+            auto it = info.stageModules.find(entities[i].recipe);
+            if (it != info.stageModules.end()) sm = it->second;
+            if (sm.beacon.empty() && settings.useBeacons) {
+                sm.beacon = settings.defaultBeacon.empty() ? "item-beacon" : settings.defaultBeacon;
+                sm.beaconCount = 1.0;
+                BeaconInfo biTmp;
+                if (getBeaconInfo(sm.beacon, biTmp)) {
+                    std::string mId = settings.defaultBeaconModule.empty() ? "item-speed-module-3" : settings.defaultBeaconModule;
+                    sm.beaconModules = {{mId, biTmp.moduleSlots}};
+                }
+            }
+            if (sm.beacon.empty() || sm.beaconCount <= 0.0) continue;
+            BeaconInfo bi;
+            if (!getBeaconInfo(sm.beacon, bi) || !canPlaceOn(bi.blueprintName, settings.surface)) continue;
+
+            BeaconRequest req;
+            req.entityIdx = static_cast<int>(i);
+            req.bi = bi;
+            req.singleOnly = (bi.profile.size() >= 2 && bi.profile[1] == 0.0);
+            req.maxBeacons = req.singleOnly ? 1 : std::max(1, static_cast<int>(std::round(sm.beaconCount)));
+            int used = 0;
+            for (const auto& [mId, cnt] : sm.beaconModules) {
+                if (cnt <= 0 || used >= bi.moduleSlots) continue;
+                int take = std::min(cnt, bi.moduleSlots - used);
+                used += take;
+                req.mods.push_back({stripPrefix(mId), take});
+            }
+            requests.push_back(std::move(req));
+        }
+
+        if (!requests.empty()) {
+            int bx0 = INT_MAX, by0 = INT_MAX, bx1 = INT_MIN, by1 = INT_MIN;
+            for (const Rect& r : rects) {
+                bx0 = std::min(bx0, r.x); by0 = std::min(by0, r.y);
+                bx1 = std::max(bx1, r.x + r.w - 1); by1 = std::max(by1, r.y + r.h - 1);
+            }
+            std::unordered_map<int, int> machineHits; // entity index -> beacons affecting it
+            std::unordered_map<int, int> reqIndex;
+            for (size_t k = 0; k < requests.size(); ++k) reqIndex[requests[k].entityIdx] = static_cast<int>(k);
+
+            auto covers = [](int bx, int by, int bw, int bh, int range, const Rect& r) {
+                return r.x < bx + bw + range && r.x + r.w > bx - range &&
+                       r.y < by + bh + range && r.y + r.h > by - range;
+            };
+            auto freeRect = [&](int px, int py, int pw, int ph) {
+                for (int dx = 0; dx < pw; ++dx)
+                    for (int dy = 0; dy < ph; ++dy)
+                        if (grid.tiles.count({px + dx, py + dy})) return false;
+                return true;
+            };
+
+            int unbeaconed = 0;
+            for (size_t k = 0; k < requests.size(); ++k) {
+                const BeaconRequest& req = requests[k];
+                while (machineHits[req.entityIdx] < req.maxBeacons) {
+                    const Rect& mr = rects[req.entityIdx];
+                    const int bw = req.bi.width, bh = req.bi.height, rng = req.bi.range;
+                    int bestScore = 0, bestX = 0, bestY = 0;
+                    int bestDist = INT_MAX;
+                    const int xMin = mr.x - rng - bw + 1, xMax = mr.x + mr.w + rng - 1;
+                    const int yMin = mr.y - rng - bh + 1, yMax = mr.y + mr.h + rng - 1;
+
+                    for (int pass = 0; pass < 2 && bestScore == 0; ++pass) {
+                        bool keepInside = (pass == 0);
+                        for (int px = xMin; px <= xMax; ++px) {
+                            for (int py = yMin; py <= yMax; ++py) {
+                                if (keepInside && (px < bx0 || py < by0 || px + bw - 1 > bx1 || py + bh - 1 > by1))
+                                    continue;
+                                if (!covers(px, py, bw, bh, rng, mr) || !freeRect(px, py, bw, bh)) continue;
+
+                                bool overload = false;
+                                int score = 0;
+                                for (int mIdx : allMachines) {
+                                    if (!covers(px, py, bw, bh, rng, rects[mIdx])) continue;
+                                    if (req.singleOnly && machineHits[mIdx] >= 1) { overload = true; break; }
+                                    auto rit = reqIndex.find(mIdx);
+                                    if (rit != reqIndex.end()) {
+                                        const BeaconRequest& other = requests[rit->second];
+                                        if (other.bi.id == req.bi.id && other.mods == req.mods &&
+                                            machineHits[mIdx] < other.maxBeacons) {
+                                            ++score;
+                                        }
+                                    }
+                                }
+                                if (overload || score == 0) continue;
+                                int dist = std::abs(px - mr.x) + std::abs(py - mr.y);
+                                if (score > bestScore || (score == bestScore && dist < bestDist)) {
+                                    bestScore = score;
+                                    bestDist = dist;
+                                    bestX = px;
+                                    bestY = py;
+                                }
+                            }
+                        }
+                    }
+
+                    if (bestScore == 0) {
+                        ++unbeaconed;
+                        break;
+                    }
+                    BlueprintEntity& be = add(req.bi.blueprintName, bestX + bw / 2.0, bestY + bh / 2.0,
+                                              Direction::North, bestX, bestY, bw, bh);
+                    be.items = req.mods;
+                    placedBeaconNames.insert(req.bi.blueprintName);
+                    for (int mIdx : allMachines) {
+                        if (covers(bestX, bestY, bw, bh, rng, rects[mIdx])) ++machineHits[mIdx];
+                    }
+                }
+            }
+            if (unbeaconed > 0) {
+                info.warnings.push_back("Beacons: no room for a beacon near " + std::to_string(unbeaconed) + " machines");
+            }
+        }
+    }
+
     // ---- Power ------------------------------------------------------------------
     // Greedy cover: for the first unpowered entity, put a pole on the free spot
     // in reach that powers the most unpowered entities. Then join the poles into
     // one network (bridging gaps with extra poles) and wire a spanning tree.
     std::vector<std::pair<int, int>> wires;
     {
-        std::string poleName;
-        int ps = 1;
-        double supply = 0, reach = 0;
+        std::string poleName, fbPoleName;
+        int ps = 1, fbPs = 1;
+        double supply = 0, reach = 0, fbSupply = 0, fbReach = 0;
         if (m_fluidPorts.contains("poles")) {
             const json& P = m_fluidPorts["poles"];
             for (const std::string& n : {settings.defaultPole, std::string("substation"), std::string("medium-electric-pole"),
@@ -2566,12 +3208,26 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                     break;
                 }
             }
+            if (ps > 1) {
+                for (const std::string& n : {std::string("medium-electric-pole"), std::string("small-electric-pole")}) {
+                    if (P.contains(n) && P[n].value("size", 1) == 1) {
+                        fbPoleName = n;
+                        fbPs = 1;
+                        fbSupply = P[n].value("supply", 3.5);
+                        fbReach = P[n].value("wire", 9.0);
+                        break;
+                    }
+                }
+            }
         }
         std::set<std::string> electric;
         if (m_fluidPorts.contains("electric"))
             for (const auto& n : m_fluidPorts["electric"]) electric.insert(n.get<std::string>());
         electric.insert("pump");
         electric.insert("kr-steel-pump");
+        for (const auto& bn : placedBeaconNames) electric.insert(bn);
+        for (const auto& e : entities)
+            if (e.name.find("beacon") != std::string::npos) electric.insert(e.name);
         if (poleName.empty() || electric.empty()) {
             info.warnings.push_back("Power: no pole data (game-json/fluid-ports.json); place electric poles by hand");
         } else {
@@ -2589,11 +3245,11 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 for (int cx = cellOf(r.x); cx <= cellOf(r.x + r.w - 1); ++cx)
                     for (int cy = cellOf(r.y); cy <= cellOf(r.y + r.h - 1); ++cy) buckets[{cx, cy}].push_back(i);
             }
-            // Supply area is a square of +-supply around the pole centre; an entity
+            // Supply area is a square of +-sup around the pole centre; an entity
             // is powered when its collision box (tile box minus a margin) overlaps it.
-            auto powers = [&](double cx, double cy, const Rect& r) {
-                return r.x + 0.2 < cx + supply && r.x + r.w - 0.2 > cx - supply &&
-                       r.y + 0.2 < cy + supply && r.y + r.h - 0.2 > cy - supply;
+            auto powersWith = [](double cx, double cy, double sup, const Rect& r) {
+                return r.x + 0.2 < cx + sup && r.x + r.w - 0.2 > cx - sup &&
+                       r.y + 0.2 < cy + sup && r.y + r.h - 0.2 > cy - sup;
             };
             // Poles stay inside the layout's bounding box unless there is no room.
             int bx0 = INT_MAX, by0 = INT_MAX, bx1 = INT_MIN, by1 = INT_MIN;
@@ -2602,54 +3258,75 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 bx1 = std::max(bx1, r.x + r.w - 1); by1 = std::max(by1, r.y + r.h - 1);
             }
             bool inside = true;
-            auto freeAt = [&](int px, int py) {
-                if (inside && (px < bx0 || py < by0 || px + ps - 1 > bx1 || py + ps - 1 > by1)) return false;
-                for (int dx = 0; dx < ps; ++dx)
-                    for (int dy = 0; dy < ps; ++dy)
+            auto freeAtSize = [&](int px, int py, int sz) {
+                if (inside && (px < bx0 || py < by0 || px + sz - 1 > bx1 || py + sz - 1 > by1)) return false;
+                for (int dx = 0; dx < sz; ++dx)
+                    for (int dy = 0; dy < sz; ++dy)
                         if (grid.tiles.count({px + dx, py + dy})) return false;
                 return true;
             };
             std::vector<char> powered(entities.size(), 0);
-            std::vector<int> poleIdx; // entity indices of poles
-            auto placePole = [&](int px, int py) {
-                add(poleName, px + ps / 2.0, py + ps / 2.0, Direction::North, px, py, ps, ps);
+            std::vector<int> poleIdx;      // entity indices of poles
+            std::vector<double> poleReach; // wire reach per placed pole
+            auto placePoleSpec = [&](const std::string& pName, int sz, double sup, double wr, int px, int py) {
+                add(pName, px + sz / 2.0, py + sz / 2.0, Direction::North, px, py, sz, sz);
                 int idx = static_cast<int>(entities.size()) - 1;
                 poleIdx.push_back(idx);
-                double cx = px + ps / 2.0, cy = py + ps / 2.0;
-                for (int bx = cellOf(static_cast<int>(std::floor(cx - supply))); bx <= cellOf(static_cast<int>(std::floor(cx + supply))); ++bx)
-                    for (int by = cellOf(static_cast<int>(std::floor(cy - supply))); by <= cellOf(static_cast<int>(std::floor(cy + supply))); ++by) {
+                poleReach.push_back(wr);
+                double cx = px + sz / 2.0, cy = py + sz / 2.0;
+                for (int bx = cellOf(static_cast<int>(std::floor(cx - sup))); bx <= cellOf(static_cast<int>(std::floor(cx + sup))); ++bx)
+                    for (int by = cellOf(static_cast<int>(std::floor(cy - sup))); by <= cellOf(static_cast<int>(std::floor(cy + sup))); ++by) {
                         auto it = buckets.find({bx, by});
                         if (it == buckets.end()) continue;
                         for (int j : it->second)
-                            if (powers(cx, cy, rects[j])) powered[j] = 1;
+                            if (powersWith(cx, cy, sup, rects[j])) powered[j] = 1;
                     }
             };
+            auto bestSpotFor = [&](const Rect& r, int sz, double sup, int& outX, int& outY) {
+                int bestScore = 0;
+                const int R = static_cast<int>(std::ceil(sup)) + sz;
+                for (int px = r.x - R; px <= r.x + r.w + R; ++px) {
+                    for (int py = r.y - R; py <= r.y + r.h + R; ++py) {
+                        double cx = px + sz / 2.0, cy = py + sz / 2.0;
+                        if (!powersWith(cx, cy, sup, r) || !freeAtSize(px, py, sz)) continue;
+                        int score = 0;
+                        for (int bx = cellOf(static_cast<int>(std::floor(cx - sup))); bx <= cellOf(static_cast<int>(std::floor(cx + sup))); ++bx)
+                            for (int by = cellOf(static_cast<int>(std::floor(cy - sup))); by <= cellOf(static_cast<int>(std::floor(cy + sup))); ++by) {
+                                auto it = buckets.find({bx, by});
+                                if (it == buckets.end()) continue;
+                                for (int j : it->second)
+                                    if (!powered[j] && powersWith(cx, cy, sup, rects[j])) ++score;
+                            }
+                        if (score > bestScore) { bestScore = score; outX = px; outY = py; }
+                    }
+                }
+                return bestScore;
+            };
             int unpowered = 0;
-            const int R = static_cast<int>(std::ceil(supply)) + ps;
             for (size_t n = 0; n < needs.size(); ++n) {
                 const int i = needs[n];
                 if (powered[i]) continue;
                 const Rect& r = rects[i];
-                int bestScore = 0, bestX = 0, bestY = 0;
-                for (int px = r.x - R; px <= r.x + r.w + R; ++px) {
-                    for (int py = r.y - R; py <= r.y + r.h + R; ++py) {
-                        double cx = px + ps / 2.0, cy = py + ps / 2.0;
-                        if (!powers(cx, cy, r) || !freeAt(px, py)) continue;
-                        int score = 0;
-                        for (int bx = cellOf(static_cast<int>(std::floor(cx - supply))); bx <= cellOf(static_cast<int>(std::floor(cx + supply))); ++bx)
-                            for (int by = cellOf(static_cast<int>(std::floor(cy - supply))); by <= cellOf(static_cast<int>(std::floor(cy + supply))); ++by) {
-                                auto it = buckets.find({bx, by});
-                                if (it == buckets.end()) continue;
-                                for (int j : it->second)
-                                    if (!powered[j] && powers(cx, cy, rects[j])) ++score;
-                            }
-                        if (score > bestScore) { bestScore = score; bestX = px; bestY = py; }
+                int bestX = 0, bestY = 0;
+                int bestScore = bestSpotFor(r, ps, supply, bestX, bestY);
+                if (bestScore > 0) {
+                    placePoleSpec(poleName, ps, supply, reach, bestX, bestY);
+                    inside = true;
+                    continue;
+                }
+                // Tight dense block: try a 1x1 fallback pole (e.g. medium-electric-pole) inside before expanding outside.
+                if (!fbPoleName.empty()) {
+                    int fbX = 0, fbY = 0;
+                    if (bestSpotFor(r, fbPs, fbSupply, fbX, fbY) > 0) {
+                        placePoleSpec(fbPoleName, fbPs, fbSupply, fbReach, fbX, fbY);
+                        inside = true;
+                        continue;
                     }
                 }
-                if (bestScore == 0 && inside) { inside = false; --n; continue; }
+                if (inside) { inside = false; --n; continue; }
                 inside = true;
-                if (bestScore == 0) { ++unpowered; powered[i] = 1; continue; }
-                placePole(bestX, bestY);
+                ++unpowered;
+                powered[i] = 1;
             }
             if (unpowered > 0)
                 info.warnings.push_back("Power: no room for a " + poleName + " near " + std::to_string(unpowered) + " entities");
@@ -2661,6 +3338,7 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 auto [bx, by] = centre(b);
                 return std::hypot(ax - bx, ay - by);
             };
+            auto pairReach = [&](int pi, int pj) { return std::min(poleReach[pi], poleReach[pj]); };
             std::vector<int> parent;
             std::function<int(int)> find = [&](int a) { return parent[a] == a ? a : parent[a] = find(parent[a]); };
             auto unite = [&](int a, int b) { parent[find(a)] = find(b); };
@@ -2687,36 +3365,45 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             };
             // Walk from pole a towards pole b, adding poles in reach of the previous one.
             auto bridge = [&](int a, int b) {
-                int cur = poleIdx[a];
+                int curIdx = a;
                 const int target = poleIdx[b];
-                while (dist(cur, target) > reach) {
-                    auto [cx, cy] = centre(cur);
+                while (dist(poleIdx[curIdx], target) > pairReach(curIdx, b)) {
+                    auto [cx, cy] = centre(poleIdx[curIdx]);
                     auto [tx, ty] = centre(target);
-                    double bestD = 1e18;
-                    int bx = 0, by = 0;
-                    int span = static_cast<int>(reach) + 1;
-                    for (int px = static_cast<int>(std::floor(cx)) - span; px <= static_cast<int>(std::floor(cx)) + span; ++px)
-                        for (int py = static_cast<int>(std::floor(cy)) - span; py <= static_cast<int>(std::floor(cy)) + span; ++py) {
-                            double qx = px + ps / 2.0, qy = py + ps / 2.0;
-                            if (std::hypot(qx - cx, qy - cy) > reach || !freeAt(px, py)) continue;
-                            double d = std::hypot(qx - tx, qy - ty);
-                            if (d < bestD) { bestD = d; bx = px; by = py; }
-                        }
-                    if (bestD >= dist(cur, target) - 0.5) return false;
-                    placePole(bx, by);
-                    grow();
-                    unite(static_cast<int>(poleIdx.size()) - 1, a);
-                    cur = poleIdx.back();
+                    auto tryStep = [&](const std::string& pName, int sz, double sup, double wr) {
+                        double stepReach = std::min(poleReach[curIdx], wr);
+                        double bestD = 1e18;
+                        int bx = 0, by = 0;
+                        int span = static_cast<int>(stepReach) + 1;
+                        for (int px = static_cast<int>(std::floor(cx)) - span; px <= static_cast<int>(std::floor(cx)) + span; ++px)
+                            for (int py = static_cast<int>(std::floor(cy)) - span; py <= static_cast<int>(std::floor(cy)) + span; ++py) {
+                                double qx = px + sz / 2.0, qy = py + sz / 2.0;
+                                if (std::hypot(qx - cx, qy - cy) > stepReach || !freeAtSize(px, py, sz)) continue;
+                                double d = std::hypot(qx - tx, qy - ty);
+                                if (d < bestD) { bestD = d; bx = px; by = py; }
+                            }
+                        if (bestD >= dist(poleIdx[curIdx], target) - 0.5) return false;
+                        placePoleSpec(pName, sz, sup, wr, bx, by);
+                        grow();
+                        int newIdx = static_cast<int>(poleIdx.size()) - 1;
+                        unite(newIdx, a);
+                        curIdx = newIdx;
+                        return true;
+                    };
+                    if (!tryStep(poleName, ps, supply, reach)) {
+                        if (fbPoleName.empty() || !tryStep(fbPoleName, fbPs, fbSupply, fbReach)) return false;
+                    }
                 }
                 unite(a, b);
                 return true;
             };
             grow();
             bool joined = true;
+            const double maxReach = std::max(reach, fbReach);
             // Kruskal over nearby pairs, bridging the gaps that are too long.
-            for (const auto& [d, i, j] : nearPairs(2.0 * reach)) {
+            for (const auto& [d, i, j] : nearPairs(2.0 * maxReach)) {
                 if (find(i) == find(j)) continue;
-                if (d <= reach) unite(i, j);
+                if (d <= pairReach(i, j)) unite(i, j);
                 else if (!bridge(i, j)) {
                     inside = false;
                     if (!bridge(i, j)) joined = false;
@@ -2748,8 +3435,8 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             // Wires: minimum spanning tree over pole pairs in reach.
             parent.clear();
             grow();
-            for (const auto& [d, i, j] : nearPairs(reach)) {
-                if (d > reach || find(i) == find(j)) continue;
+            for (const auto& [d, i, j] : nearPairs(maxReach)) {
+                if (d > pairReach(i, j) || find(i) == find(j)) continue;
                 unite(i, j);
                 wires.push_back({entities[poleIdx[i]].entity_number, entities[poleIdx[j]].entity_number});
             }
@@ -2788,6 +3475,29 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         if (!ent.recipe.empty()) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
         if (!ent.station.empty()) e["station"] = ent.station;
+        if (!ent.items.empty()) {
+            // Factorio 2.0 BlueprintInsertPlan array (defines.inventory.*_modules):
+            // beacon_modules = 1, mining_drill_modules = 2, lab_modules = 3, crafter_modules = 4.
+            int invId = 4;
+            if (ent.name.find("beacon") != std::string::npos) invId = 1;
+            else if (ent.name.find("mining-drill") != std::string::npos) invId = 2;
+            else if (ent.name.find("lab") != std::string::npos) invId = 3;
+
+            json plans = json::array();
+            int stackIdx = 0;
+            for (const auto& [itemName, cnt] : ent.items) {
+                if (cnt <= 0) continue;
+                json inInv = json::array();
+                for (int k = 0; k < cnt; ++k) {
+                    inInv.push_back({{"inventory", invId}, {"stack", stackIdx++}, {"count", 1}});
+                }
+                plans.push_back({
+                    {"id", {{"name", itemName}}},
+                    {"items", {{"in_inventory", std::move(inInv)}}}
+                });
+            }
+            if (!plans.empty()) e["items"] = std::move(plans);
+        }
         if (!ent.text.empty()) {
             e["text"] = ent.text;
             e["icon"] = {{"type", ent.iconType}, {"name", ent.iconName}};

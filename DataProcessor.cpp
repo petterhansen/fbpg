@@ -45,9 +45,16 @@ bool DataProcessor::loadData(const std::string& filePath) {
         
         m_recipes.clear();
         m_machines.clear();
+        m_modules.clear();
+        m_beacons.clear();
         m_icons.clear();
         m_itemIconRef.clear();
         m_itemNames.clear();
+        m_availableBelts.clear();
+        m_availableInserters.clear();
+        m_availableAssemblers.clear();
+        m_availableBeacons.clear();
+        m_availableModules.clear();
 
         if (m_data.contains("icons") && m_data["icons"].is_array()) {
             for (const auto& icon : m_data["icons"]) {
@@ -110,12 +117,46 @@ bool DataProcessor::loadData(const std::string& filePath) {
 
                     const auto& m = item["machine"];
                     if (m.contains("speed")) mi.speed = m["speed"].get<double>();
+                    mi.moduleSlots = m.value("modules", 0);
                     mi.entityType = m.value("entityType", std::string());
                     if (m.contains("size") && m["size"].is_array() && m["size"].size() == 2) {
                         mi.width = m["size"][0].get<double>();
                         mi.height = m["size"][1].get<double>();
                     }
                     m_machines[id] = mi;
+                }
+                if (item.contains("id") && item.contains("module") && item["module"].is_object()) {
+                    std::string id = item["id"].get<std::string>();
+                    const auto& mod = item["module"];
+                    ModuleInfo mi;
+                    mi.id = id;
+                    mi.blueprintName = stripPrefix(id);
+                    mi.speed = mod.value("speed", 0.0);
+                    mi.productivity = mod.value("productivity", 0.0);
+                    mi.consumption = mod.value("consumption", 0.0);
+                    mi.pollution = mod.value("pollution", 0.0);
+                    m_modules[id] = mi;
+                    m_availableModules.push_back(id);
+                }
+                if (item.contains("id") && item.contains("beacon") && item["beacon"].is_object()) {
+                    std::string id = item["id"].get<std::string>();
+                    const auto& bc = item["beacon"];
+                    BeaconInfo bi;
+                    bi.id = id;
+                    bi.blueprintName = stripPrefix(id);
+                    bi.effectivity = bc.value("effectivity", 0.5);
+                    bi.moduleSlots = bc.value("modules", 2);
+                    bi.range = bc.value("range", 3);
+                    if (bc.contains("size") && bc["size"].is_array() && bc["size"].size() == 2) {
+                        bi.width = bc["size"][0].get<int>();
+                        bi.height = bc["size"][1].get<int>();
+                    }
+                    if (bc.contains("profile") && bc["profile"].is_array()) {
+                        for (const auto& pv : bc["profile"])
+                            if (pv.is_number()) bi.profile.push_back(pv.get<double>());
+                    }
+                    m_beacons[id] = bi;
+                    m_availableBeacons.push_back(id);
                 }
             }
         }
@@ -252,6 +293,104 @@ bool DataProcessor::getMachineInfo(const std::string& machineId, MachineInfo& ou
     return false;
 }
 
+bool DataProcessor::getBeaconInfo(const std::string& beaconId, BeaconInfo& outInfo) const {
+    auto it = m_beacons.find(beaconId);
+    if (it != m_beacons.end()) {
+        outInfo = it->second;
+        return true;
+    }
+    it = m_beacons.find("item-" + beaconId);
+    if (it != m_beacons.end()) {
+        outInfo = it->second;
+        return true;
+    }
+    return false;
+}
+
+bool DataProcessor::getModuleInfo(const std::string& moduleId, ModuleInfo& outInfo) const {
+    auto it = m_modules.find(moduleId);
+    if (it != m_modules.end()) {
+        outInfo = it->second;
+        return true;
+    }
+    it = m_modules.find("item-" + moduleId);
+    if (it != m_modules.end()) {
+        outInfo = it->second;
+        return true;
+    }
+    return false;
+}
+
+bool DataProcessor::recipeAllowsProductivity(const std::string& recipeId) const {
+    auto it = m_recipes.find(recipeId);
+    if (it == m_recipes.end()) return false;
+    const auto& r = it->second;
+    if (r.contains("disallowedEffects") && r["disallowedEffects"].is_array()) {
+        for (const auto& ef : r["disallowedEffects"])
+            if (ef.is_string() && ef.get<std::string>() == "productivity") return false;
+    }
+    return true;
+}
+
+double DataProcessor::getBeltSpeed(const std::string& beltName) const {
+    if (beltName.empty() || !m_data.contains("items") || !m_data["items"].is_array()) return 0.0;
+    std::string target = stripPrefix(beltName);
+    for (const auto& item : m_data["items"]) {
+        if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
+        if (stripPrefix(item.value("id", "")) == target) return item["belt"]["speed"].get<double>();
+    }
+    return 0.0;
+}
+
+void DataProcessor::computeModuleBonuses(const std::string& machineId, const StageModules& mods,
+                                         double& outSpeedMult, double& outProdBonus,
+                                         const std::string& recipeId) const {
+    MachineInfo mi;
+    int modSlots = getMachineInfo(machineId, mi) ? mi.moduleSlots : 0;
+    bool allowProd = recipeId.empty() || recipeAllowsProductivity(recipeId);
+    double totalSpeed = 0.0;
+    double totalProd = 0.0;
+
+    int used = 0;
+    for (const auto& [modId, count] : mods.modules) {
+        if (count <= 0 || used >= modSlots) continue;
+        ModuleInfo m;
+        if (!getModuleInfo(modId, m)) continue;
+        if (m.productivity > 0.0 && !allowProd) continue;
+        int take = std::min(count, modSlots - used);
+        used += take;
+        totalSpeed += m.speed * take;
+        totalProd += m.productivity * take;
+    }
+
+    if (!mods.beacon.empty() && mods.beaconCount > 0.0 && modSlots > 0) {
+        BeaconInfo bi;
+        if (getBeaconInfo(mods.beacon, bi)) {
+            double bSpeed = 0.0;
+            int bUsed = 0;
+            for (const auto& [modId, count] : mods.beaconModules) {
+                if (count <= 0 || bUsed >= bi.moduleSlots) continue;
+                ModuleInfo m;
+                if (!getModuleInfo(modId, m)) continue;
+                int take = std::min(count, bi.moduleSlots - bUsed);
+                bUsed += take;
+                bSpeed += m.speed * take;
+            }
+            double effCount = mods.beaconCount;
+            if (bi.profile.size() >= 2 && bi.profile[1] == 0.0) {
+                effCount = std::min(effCount, 1.0); // SE single-beacon overload limit
+            } else if (!bi.profile.empty()) {
+                size_t idx = std::min(bi.profile.size() - 1, static_cast<size_t>(std::max(1.0, std::round(effCount)) - 1.0));
+                effCount *= bi.profile[idx];
+            }
+            totalSpeed += bSpeed * bi.effectivity * effCount;
+        }
+    }
+
+    outSpeedMult = std::max(0.2, 1.0 + totalSpeed);
+    outProdBonus = std::max(0.0, totalProd);
+}
+
 int DataProcessor::computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const {
     std::string selectedMachine = settings.defaultAssembler.empty() ? "assembling-machine-3" : settings.defaultAssembler;
     auto selIt = machineSelections.find(stage.recipeId);
@@ -273,7 +412,9 @@ int DataProcessor::computeStageMachines(const ProductionStage& stage, const nloh
     double recipeTime = recipe.value("time", 0.5);
     if (recipeYield <= 0 || recipeTime <= 0 || outMachine.speed <= 0) return 0;
 
-    double raw = stage.targetRate / ((recipeYield / recipeTime) * outMachine.speed);
+    double prodMult = 1.0 + std::max(0.0, stage.productivityBonus);
+    double speedMult = stage.speedMultiplier > 0.0 ? stage.speedMultiplier : 1.0;
+    double raw = stage.targetRate / ((recipeYield * prodMult / recipeTime) * outMachine.speed * speedMult);
     if (!std::isfinite(raw) || raw > 1e9) return INT32_MAX;
     return static_cast<int>(std::ceil(raw));
 }

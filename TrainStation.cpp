@@ -21,6 +21,7 @@
 // (A*, with undergrounds and pipe-to-grounds) lays the belt or pipe from each
 // group to where the input enters, or from the exit to the loading belt.
 #include "DataProcessor.h"
+#include "GridRouter.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -33,75 +34,16 @@
 using json = nlohmann::json;
 
 namespace {
-int dxOf(int d) { return d == Direction::East ? 1 : d == Direction::West ? -1 : 0; }
-int dyOf(int d) { return d == Direction::South ? 1 : d == Direction::North ? -1 : 0; }
-int turnL(int d) { return (d + 12) % 16; }
-int turnR(int d) { return (d + 4) % 16; }
-int opposite(int d) { return (d + 8) % 16; }
-int dirIndex(int d) { return d / 4; }
-const int kDirs[4] = {Direction::North, Direction::East, Direction::South, Direction::West};
-bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+using fbpg::dxOf;
+using fbpg::dyOf;
+using fbpg::turnL;
+using fbpg::turnR;
+using fbpg::opposite;
+using fbpg::dirIndex;
+using fbpg::kDirs;
+inline bool has(const std::string& s, const char* part) { return fbpg::strHas(s, part); }
 int floorEven(int v) { return v >= 0 ? v - v % 2 : v - ((v % 2) + 2) % 2; }
-
-// Everything placed so far, as the router sees it.
-struct Board {
-    int x0 = 0, y0 = 0, w = 0, h = 0;
-    enum : unsigned char { Occupied = 1, FedInto = 2, Grabbed = 4, Fluidish = 8 };
-    std::vector<unsigned char> flags;
-    std::vector<int> ugName, ugDir; // underground belts and pipe-to-grounds
-    std::vector<char> ugIn;
-    std::map<std::string, int> names;
-
-    void init(int bx0, int by0, int bx1, int by1) {
-        x0 = bx0; y0 = by0; w = bx1 - bx0 + 1; h = by1 - by0 + 1;
-        flags.assign(static_cast<size_t>(w) * h, 0);
-        ugName.assign(flags.size(), -1);
-        ugDir.assign(flags.size(), 0);
-        ugIn.assign(flags.size(), 0);
-    }
-    bool in(int x, int y) const { return x >= x0 && y >= y0 && x < x0 + w && y < y0 + h; }
-    int at(int x, int y) const { return (y - y0) * w + (x - x0); }
-    unsigned char f(int x, int y) const { return in(x, y) ? flags[at(x, y)] : Occupied; }
-    int nameId(const std::string& n) {
-        auto it = names.find(n);
-        if (it != names.end()) return it->second;
-        int id = static_cast<int>(names.size());
-        names[n] = id;
-        return id;
-    }
-    void mark(int x, int y, unsigned char bit) { if (in(x, y)) flags[at(x, y)] |= bit; }
-    void add(const BlueprintEntity& e, const std::array<int, 4>& fp) {
-        for (int dx = 0; dx < fp[2]; ++dx)
-            for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx, fp[1] + dy, Occupied);
-        const std::string& n = e.name;
-        const int d = e.direction, ex = dxOf(d), ey = dyOf(d);
-        if (has(n, "splitter")) {
-            for (int dx = 0; dx < fp[2]; ++dx)
-                for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx + ex, fp[1] + dy + ey, FedInto);
-        } else if (has(n, "underground-belt")) {
-            if (e.undergroundType == "output") mark(fp[0] + ex, fp[1] + ey, FedInto);
-            if (in(fp[0], fp[1])) {
-                ugName[at(fp[0], fp[1])] = nameId(n);
-                ugDir[at(fp[0], fp[1])] = d;
-                ugIn[at(fp[0], fp[1])] = e.undergroundType == "input";
-            }
-        } else if (has(n, "transport-belt")) {
-            mark(fp[0] + ex, fp[1] + ey, FedInto);
-        } else if (has(n, "inserter")) {
-            int r = has(n, "long") ? 2 : 1;
-            mark(fp[0] + ex * r, fp[1] + ey * r, Grabbed);
-            mark(fp[0] - ex * r, fp[1] - ey * r, Grabbed);
-        } else if (has(n, "pipe-to-ground")) {
-            mark(fp[0], fp[1], Fluidish);
-            if (in(fp[0], fp[1])) { ugName[at(fp[0], fp[1])] = nameId(n); ugDir[at(fp[0], fp[1])] = d; }
-        } else if (has(n, "pipe")) {
-            mark(fp[0], fp[1], Fluidish);
-        }
-        if (fp[2] * fp[3] > 1 && !has(n, "splitter"))
-            for (int dx = 0; dx < fp[2]; ++dx)
-                for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx, fp[1] + dy, Fluidish);
-    }
-};
+using Board = fbpg::RouterBoard;
 
 struct Piece { std::string name; int x, y, dir; std::string ugType; };
 
@@ -340,6 +282,7 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
     std::vector<Tier> tiers;
     double defaultSpeed = 15.0;
     const std::string defaultBelt = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
+    const double maxBeltSpeed = !settings.maxBelt.empty() ? getBeltSpeed(settings.maxBelt) : 0.0;
     double insSpeed = 308.0;
     const std::string inserterName = settings.defaultInserter.empty() ? "inserter" : settings.defaultInserter;
     double pumpRate = 1200.0;
@@ -350,6 +293,7 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
         if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
         double speed = item["belt"]["speed"].get<double>();
         if (name == defaultBelt) defaultSpeed = speed;
+        if (maxBeltSpeed > 0.0 && speed > maxBeltSpeed + 1e-9) continue;
         size_t pos = name.find("transport-belt");
         if (pos == std::string::npos || has(name, "space")) continue;
         std::string ug = name;
@@ -359,6 +303,7 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
     }
     std::sort(tiers.begin(), tiers.end(), [](const Tier& a, const Tier& b) { return a.speed < b.speed; });
     if (tiers.empty()) tiers.push_back({"transport-belt", "underground-belt", 15.0});
+    defaultSpeed = std::min(defaultSpeed, tiers.back().speed);
     auto pickTier = [&](double need) {
         for (const auto& t : tiers)
             if (t.speed + 1e-9 >= defaultSpeed && t.speed + 1e-9 >= need) return t;

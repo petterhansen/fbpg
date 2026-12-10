@@ -1,9 +1,11 @@
 // Production planning: treats the recipe data as an AND/OR graph and builds
 // one production tree per set of recipe choices. See DataProcessor.h.
 #include "DataProcessor.h"
+#include "LpSolver.h"
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <queue>
 
 using json = nlohmann::json;
 
@@ -52,6 +54,63 @@ bool isHiddenRecipe(const std::string& id, const json& recipe) {
 
 double numberOr(const json& j, double fallback) {
     return j.is_number() ? j.get<double>() : fallback;
+}
+
+std::string matchingSpeedModule(const DataProcessor& dp, const std::string& modId) {
+    std::string s = modId;
+    size_t pos = s.find("productivity-module");
+    if (pos != std::string::npos) {
+        s.replace(pos, std::string("productivity-module").size(), "speed-module");
+        ModuleInfo m;
+        if (dp.getModuleInfo(s, m)) return m.id;
+    }
+    pos = s.find("efficiency-module");
+    if (pos != std::string::npos) {
+        s.replace(pos, std::string("efficiency-module").size(), "speed-module");
+        ModuleInfo m;
+        if (dp.getModuleInfo(s, m)) return m.id;
+    }
+    ModuleInfo m;
+    if (dp.getModuleInfo(modId, m) && m.speed > 0.0) return m.id;
+    if (dp.getModuleInfo("item-speed-module-3", m)) return m.id;
+    return "";
+}
+
+StageModules resolveStageModules(const DataProcessor& dp, const std::string& recipeId,
+                                 const std::string& machineId, const PlannerOptions& options) {
+    StageModules sm;
+    auto it = options.stageModules.find(recipeId);
+    if (it != options.stageModules.end()) sm = it->second;
+    MachineInfo mi;
+    const bool hasSlots = dp.getMachineInfo(machineId, mi) && mi.moduleSlots > 0;
+
+    if (options.machineModuleMode == MachineModuleMode::Always && sm.modules.empty() && hasSlots) {
+        std::string mId = options.defaultMachineModule.empty() ? "item-productivity-module-3" : options.defaultMachineModule;
+        ModuleInfo mod;
+        if (dp.getModuleInfo(mId, mod)) {
+            if (mod.productivity > 0.0 && !dp.recipeAllowsProductivity(recipeId)) {
+                mId = matchingSpeedModule(dp, mId);
+                if (!mId.empty() && dp.getModuleInfo(mId, mod)) sm.modules = {{mod.id, mi.moduleSlots}};
+            } else {
+                sm.modules = {{mod.id, mi.moduleSlots}};
+            }
+        }
+    }
+
+    if (options.useBeacons && sm.beacon.empty() && hasSlots) {
+        std::string bId = options.defaultBeacon.empty() ? "item-beacon" : options.defaultBeacon;
+        BeaconInfo bi;
+        if (dp.getBeaconInfo(bId, bi) && dp.canPlaceOn(bi.blueprintName, options.surface)) {
+            sm.beacon = bi.id;
+            sm.beaconCount = 1.0;
+            std::string mId = options.defaultBeaconModule.empty() ? "item-speed-module-3" : options.defaultBeaconModule;
+            ModuleInfo mod;
+            if (dp.getModuleInfo(mId, mod)) {
+                sm.beaconModules = {{mod.id, bi.moduleSlots}};
+            }
+        }
+    }
+    return sm;
 }
 } // namespace
 
@@ -249,19 +308,25 @@ double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext
         if (rit == m_recipes.end()) continue;
         const json& recipe = rit->second;
         double yield = netYield(recipe, itemId);
+        std::string machId = machineFor(rid, opt);
         double speed = machineSpeedFor(rid, opt);
         double time = numberOr(recipe.value("time", json(0.5)), 0.5);
         if (speed <= 0 && !getProducersForRecipe(rid).empty()) ctx.surfaceBlocked.insert(itemId);
         if (yield <= 0 || speed <= 0 || time <= 0) { sawCycleOnly = false; continue; }
 
-        double cost = time / (yield * speed);
+        double speedMult = 1.0, prodBonus = 0.0;
+        StageModules sm = resolveStageModules(*this, rid, machId, opt);
+        computeModuleBonuses(machId, sm, speedMult, prodBonus, rid);
+        double effYield = yield * (1.0 + prodBonus);
+
+        double cost = time / (effYield * speed * speedMult);
         if (selfFed(recipe, itemId)) cost += kSelfFedCost;
         if (recipe.contains("in") && recipe["in"].is_object()) {
             for (auto el = recipe["in"].begin(); el != recipe["in"].end() && cost < best; ++el) {
                 double consumed = numberOr(el.value(), 0.0);
                 if (touchesItem(recipe, "out", el.key())) consumed -= numberOr(recipe["out"][el.key()], 0.0);
                 if (consumed <= 0) continue; // catalyst, returned in full
-                cost += (consumed / yield) * bestCost(el.key(), depth + 1, ctx);
+                cost += (consumed / effYield) * bestCost(el.key(), depth + 1, ctx);
             }
         }
         if (cost < kInf / 2) sawCycleOnly = false;
@@ -301,6 +366,203 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
     if (m_rawItems.count(targetItem)) {
         plan.error = getItemName(targetItem) + " is a raw resource; nothing to build.";
         return plan;
+    }
+
+    // Optional Two-Phase Simplex LP solver: balances multi-output by-products
+    // (e.g. oil cracking) and recipe cycles without breaking them into external inputs.
+    if (options.useLpSolver) {
+        std::vector<std::string> items;
+        std::unordered_map<std::string, int> itemIdx;
+        std::unordered_map<std::string, int> itemDepth;
+        std::vector<std::string> recipeList;
+        std::unordered_set<std::string> seenRecipes;
+        auto addItem = [&](const std::string& id, int depth) {
+            auto it = itemIdx.find(id);
+            if (it != itemIdx.end()) {
+                itemDepth[id] = std::min(itemDepth[id], depth);
+                return it->second;
+            }
+            int idx = static_cast<int>(items.size());
+            items.push_back(id);
+            itemIdx[id] = idx;
+            itemDepth[id] = depth;
+            return idx;
+        };
+
+        addItem(targetItem, 0);
+        constexpr size_t kMaxLpItems = 160;
+        constexpr size_t kMaxLpRecipes = 220;
+        bool tooBig = false;
+        for (size_t qi = 0; qi < items.size() && !tooBig; ++qi) {
+            std::string itId = items[qi];
+            int depth = itemDepth[itId];
+            bool isTarget = (itId == targetItem);
+            if (!isTarget && (options.suppliedItems.count(itId) || m_rawItems.count(itId) || depth >= options.maxDepth))
+                continue;
+            std::vector<std::string> cands;
+            auto forced = options.recipeChoices.find(itId);
+            if (forced != options.recipeChoices.end()) cands.push_back(forced->second);
+            else cands = getRecipesForItem(itId, options.includeHiddenRecipes);
+
+            for (const auto& rid : cands) {
+                if (!seenRecipes.insert(rid).second) continue;
+                auto rit = m_recipes.find(rid);
+                if (rit == m_recipes.end()) continue;
+                if (machineSpeedFor(rid, options) <= 0.0) continue;
+                recipeList.push_back(rid);
+                if (recipeList.size() > kMaxLpRecipes) { tooBig = true; break; }
+                const json& r = rit->second;
+                if (r.contains("in") && r["in"].is_object()) {
+                    for (auto el = r["in"].begin(); el != r["in"].end(); ++el) {
+                        if (items.size() >= kMaxLpItems && !itemIdx.count(el.key())) { tooBig = true; break; }
+                        addItem(el.key(), depth + 1);
+                    }
+                }
+                if (r.contains("out") && r["out"].is_object()) {
+                    for (auto el = r["out"].begin(); el != r["out"].end(); ++el) {
+                        if (items.size() >= kMaxLpItems && !itemIdx.count(el.key())) { tooBig = true; break; }
+                        addItem(el.key(), depth + 1);
+                    }
+                }
+            }
+        }
+
+        if (!tooBig && !recipeList.empty()) {
+            const int nRec = static_cast<int>(recipeList.size());
+            const int nIt = static_cast<int>(items.size());
+            const int nVars = nRec + nIt; // [0..nRec-1]: recipe crafts/s; [nRec..nVars-1]: external supply/s
+            std::vector<std::vector<double>> A(nIt, std::vector<double>(nVars, 0.0));
+            std::vector<double> b(nIt, 0.0);
+            std::vector<double> c(nVars, 0.0);
+            b[itemIdx[targetItem]] = rate;
+
+            std::vector<StageModules> recMods(nRec);
+            std::vector<double> recSpeedMult(nRec, 1.0), recProd(nRec, 0.0);
+            std::vector<std::string> recMach(nRec);
+
+            for (int rj = 0; rj < nRec; ++rj) {
+                const std::string& rid = recipeList[rj];
+                const json& r = m_recipes.at(rid);
+                recMach[rj] = machineFor(rid, options);
+                recMods[rj] = resolveStageModules(*this, rid, recMach[rj], options);
+                computeModuleBonuses(recMach[rj], recMods[rj], recSpeedMult[rj], recProd[rj], rid);
+                double baseSpeed = machineSpeedFor(rid, options);
+                double time = numberOr(r.value("time", json(0.5)), 0.5);
+                c[rj] = (baseSpeed > 0 && time > 0) ? (time / (baseSpeed * recSpeedMult[rj])) : 1e6;
+                if (r.contains("out") && r["out"].is_object()) {
+                    for (auto el = r["out"].begin(); el != r["out"].end(); ++el) {
+                        auto it = itemIdx.find(el.key());
+                        if (it != itemIdx.end()) A[it->second][rj] += numberOr(el.value(), 0.0) * (1.0 + recProd[rj]);
+                    }
+                }
+                if (r.contains("in") && r["in"].is_object()) {
+                    for (auto el = r["in"].begin(); el != r["in"].end(); ++el) {
+                        auto it = itemIdx.find(el.key());
+                        if (it != itemIdx.end()) A[it->second][rj] -= numberOr(el.value(), 0.0);
+                    }
+                }
+            }
+            for (int i = 0; i < nIt; ++i) {
+                A[i][nRec + i] = 1.0;
+                const std::string& itId = items[i];
+                bool isTarget = (itId == targetItem);
+                if (isTarget) c[nRec + i] = 1e6; // forbid external supply of the target itself
+                else if (options.suppliedItems.count(itId)) c[nRec + i] = 0.0;
+                else if (m_rawItems.count(itId) || itemDepth[itId] >= options.maxDepth) c[nRec + i] = kRawCost;
+                else c[nRec + i] = kNoRecipeCost;
+            }
+
+            LpResult lp = solveLpMinGe(A, b, c);
+            if (lp.feasible && lp.bounded && lp.x[nRec + itemIdx[targetItem]] < 1e-6) {
+                // Collect active recipes and build producer-first order via Kahn's algorithm.
+                std::vector<int> active;
+                for (int rj = 0; rj < nRec; ++rj)
+                    if (lp.x[rj] > 1e-7) active.push_back(rj);
+
+                std::vector<std::string> primaryItem(active.size());
+                for (size_t k = 0; k < active.size(); ++k) {
+                    int rj = active[k];
+                    double bestY = -1.0;
+                    for (int i = 0; i < nIt; ++i) {
+                        if (A[i][rj] <= 1e-9) continue;
+                        if (items[i] == targetItem) { primaryItem[k] = targetItem; break; }
+                        if (A[i][rj] > bestY) { bestY = A[i][rj]; primaryItem[k] = items[i]; }
+                    }
+                }
+                const int mAct = static_cast<int>(active.size());
+                std::vector<std::vector<int>> adj(mAct);
+                std::vector<int> indeg(mAct, 0);
+                for (int u = 0; u < mAct; ++u) {
+                    for (int v = 0; v < mAct; ++v) {
+                        if (u == v) continue;
+                        bool feeds = false;
+                        for (int i = 0; i < nIt && !feeds; ++i)
+                            if (A[i][active[u]] > 1e-9 && A[i][active[v]] < -1e-9) feeds = true;
+                        if (feeds) { adj[u].push_back(v); ++indeg[v]; }
+                    }
+                }
+                std::queue<int> q;
+                for (int u = 0; u < mAct; ++u) if (indeg[u] == 0) q.push(u);
+                std::vector<int> order;
+                std::vector<char> placed(mAct, 0);
+                while (static_cast<int>(order.size()) < mAct) {
+                    if (q.empty()) {
+                        // Break any cycle by picking the unplaced node with smallest indegree.
+                        int pick = -1;
+                        for (int u = 0; u < mAct; ++u)
+                            if (!placed[u] && (pick < 0 || indeg[u] < indeg[pick])) pick = u;
+                        q.push(pick);
+                    }
+                    int u = q.front(); q.pop();
+                    if (placed[u]) continue;
+                    placed[u] = 1;
+                    order.push_back(u);
+                    for (int v : adj[u])
+                        if (!placed[v] && --indeg[v] == 0) q.push(v);
+                }
+
+                for (int u : order) {
+                    int rj = active[u];
+                    const std::string& rid = recipeList[rj];
+                    const std::string& item = primaryItem[u];
+                    if (item.empty()) continue;
+                    const json& recipe = m_recipes.at(rid);
+                    ProductionStage stage;
+                    stage.itemId = item;
+                    stage.recipeId = rid;
+                    stage.targetRate = lp.x[rj] * A[itemIdx[item]][rj];
+                    stage.availableRecipes = getRecipesForItem(item, options.includeHiddenRecipes);
+                    if (std::find(stage.availableRecipes.begin(), stage.availableRecipes.end(), rid) == stage.availableRecipes.end())
+                        stage.availableRecipes.insert(stage.availableRecipes.begin(), rid);
+                    for (const auto& id : getProducersForRecipe(rid))
+                        if (machineUsableOn(id, options.surface)) stage.availableMachines.push_back(id);
+                    stage.machineId = recMach[rj];
+                    stage.modules = recMods[rj];
+                    stage.speedMultiplier = recSpeedMult[rj];
+                    stage.productivityBonus = recProd[rj];
+                    double time = numberOr(recipe.value("time", json(0.5)), 0.5);
+                    double speed = machineSpeedFor(rid, options);
+                    stage.machinesExact = (speed > 0 && time > 0) ? (lp.x[rj] * time / (speed * stage.speedMultiplier)) : 0.0;
+                    plan.choices[item] = rid;
+                    plan.totalMachinesExact += stage.machinesExact;
+                    plan.totalMachines += static_cast<int>(std::ceil(stage.machinesExact - 1e-9));
+                    plan.stages.push_back(std::move(stage));
+                }
+                for (int i = 0; i < nIt; ++i) {
+                    double sup = lp.x[nRec + i];
+                    if (sup <= 1e-7) continue;
+                    const std::string& itId = items[i];
+                    InputReason rsn = options.suppliedItems.count(itId) ? InputReason::Supplied
+                                    : m_rawItems.count(itId)            ? InputReason::Raw
+                                    : itemDepth[itId] >= options.maxDepth ? InputReason::DepthLimit
+                                                                          : InputReason::NoRecipe;
+                    plan.inputs.push_back({itId, sup, rsn});
+                }
+                std::sort(plan.inputs.begin(), plan.inputs.end(), [](const PlanInput& a, const PlanInput& b) { return a.rate > b.rate; });
+                plan.valid = !plan.stages.empty();
+                if (plan.valid) return plan;
+            }
+        }
     }
 
     const bool space = options.surface == Surface::Space;
@@ -376,13 +638,95 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
     // 3. Push demand from the target down to the inputs (consumers first).
     std::unordered_map<std::string, double> demand;
     std::unordered_map<std::string, double> cycleDemand;
+    std::unordered_map<std::string, StageModules> resolvedModules;
     demand[targetItem] = rate;
+    const double beltCap = options.maxBeltSpeed > 0.0 ? options.maxBeltSpeed : 45.0;
     for (auto it = postOrder.rbegin(); it != postOrder.rend(); ++it) {
         const std::string& item = *it;
         const Node& n = nodes.at(item);
         if (!n.produced) continue;
         const json& recipe = m_recipes.at(n.recipe);
-        double crafts = demand[item] / netYield(recipe, item);
+        std::string machId = machineFor(n.recipe, options);
+        double speedMult = 1.0, prodBonus = 0.0;
+        StageModules sm = resolveStageModules(*this, n.recipe, machId, options);
+        computeModuleBonuses(machId, sm, speedMult, prodBonus, n.recipe);
+
+        // AutoShortfall: deploy modules into individual machines when this stage
+        // would otherwise cause a belt/throughput shortfall or need an extra machine
+        // just to cover a small fractional quota.
+        if (options.machineModuleMode == MachineModuleMode::AutoShortfall && sm.modules.empty()) {
+            MachineInfo mi;
+            if (getMachineInfo(machId, mi) && mi.moduleSlots > 0) {
+                double yield = netYield(recipe, item);
+                double baseCrafts = yield > 0 ? demand[item] / (yield * (1.0 + prodBonus)) : 0.0;
+                double time = numberOr(recipe.value("time", json(0.5)), 0.5);
+                double baseMachines = (mi.speed > 0 && time > 0) ? baseCrafts * time / (mi.speed * speedMult) : 0.0;
+
+                bool beltPressure = (item.rfind("fluid-", 0) != 0 && demand[item] > beltCap * 0.5 + 1e-9);
+                if (!beltPressure && recipe.contains("in") && recipe["in"].is_object()) {
+                    for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
+                        if (el.key().rfind("fluid-", 0) == 0) continue;
+                        double consumed = numberOr(el.value(), 0.0);
+                        if (touchesItem(recipe, "out", el.key())) consumed -= numberOr(recipe["out"][el.key()], 0.0);
+                        if (consumed > 0 && baseCrafts * consumed > beltCap + 1e-9) { beltPressure = true; break; }
+                    }
+                }
+
+                std::string mId = options.defaultMachineModule.empty() ? "item-speed-module-3" : options.defaultMachineModule;
+                ModuleInfo chosen;
+                bool hasChosen = getModuleInfo(mId, chosen);
+                std::string spdId = matchingSpeedModule(*this, mId);
+                ModuleInfo spdMod;
+                bool hasSpd = !spdId.empty() && getModuleInfo(spdId, spdMod) && spdMod.speed > 0.0;
+                if (beltPressure && hasChosen && chosen.productivity > 0.0 && recipeAllowsProductivity(n.recipe)) {
+                    if (!sm.beacon.empty()) {
+                        sm.modules = {{chosen.id, mi.moduleSlots}};
+                    } else if (hasSpd) {
+                        // Without beacons, mix prod + speed so net output/machine >= 1.0x (never inflates machine count).
+                        for (int p = mi.moduleSlots; p >= 1; --p) {
+                            int s = mi.moduleSlots - p;
+                            StageModules trial = sm;
+                            trial.modules.push_back({chosen.id, p});
+                            if (s > 0) trial.modules.push_back({spdMod.id, s});
+                            double tSpd = 1.0, tProd = 0.0;
+                            computeModuleBonuses(machId, trial, tSpd, tProd, n.recipe);
+                            if (tSpd * (1.0 + tProd) >= 1.0 - 1e-6) {
+                                sm.modules = std::move(trial.modules);
+                                break;
+                            }
+                        }
+                        if (sm.modules.empty()) sm.modules = {{spdMod.id, mi.moduleSlots}};
+                    } else {
+                        sm.modules = {{chosen.id, mi.moduleSlots}};
+                    }
+                } else {
+                    // Quota shortfall: if deploying speed modules lets floor(baseMachines)
+                    // meet the exact quota (or relieves high output rate), deploy the minimum count.
+                    int floorM = static_cast<int>(std::floor(baseMachines + 1e-9));
+                    if (hasSpd) {
+                        if (beltPressure) {
+                            sm.modules = {{spdMod.id, mi.moduleSlots}};
+                        } else if (floorM >= 1 && baseMachines - floorM > 1e-4) {
+                            for (int cnt = 1; cnt <= mi.moduleSlots; ++cnt) {
+                                StageModules trial = sm;
+                                trial.modules = {{spdMod.id, cnt}};
+                                double tSpd = 1.0, tProd = 0.0;
+                                computeModuleBonuses(machId, trial, tSpd, tProd, n.recipe);
+                                double mNeed = baseCrafts * time / (mi.speed * tSpd);
+                                if (mNeed <= floorM + 1e-6) {
+                                    sm.modules = {{spdMod.id, cnt}};
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!sm.modules.empty()) computeModuleBonuses(machId, sm, speedMult, prodBonus, n.recipe);
+            }
+        }
+
+        resolvedModules[n.recipe] = sm;
+        double crafts = demand[item] / (netYield(recipe, item) * (1.0 + prodBonus));
         if (recipe.contains("in") && recipe["in"].is_object()) {
             for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
                 double consumed = numberOr(el.value(), 0.0);
@@ -417,10 +761,13 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
         for (const auto& id : getProducersForRecipe(n.recipe))
             if (machineUsableOn(id, options.surface)) stage.availableMachines.push_back(id);
         stage.machineId = machineFor(n.recipe, options);
+        auto rmit = resolvedModules.find(n.recipe);
+        stage.modules = rmit != resolvedModules.end() ? rmit->second : resolveStageModules(*this, n.recipe, stage.machineId, options);
+        computeModuleBonuses(stage.machineId, stage.modules, stage.speedMultiplier, stage.productivityBonus, n.recipe);
 
         double speed = machineSpeedFor(n.recipe, options);
         double time = numberOr(recipe.value("time", json(0.5)), 0.5);
-        double perMachine = (netYield(recipe, item) / time) * speed;
+        double perMachine = (netYield(recipe, item) * (1.0 + stage.productivityBonus) / time) * speed * stage.speedMultiplier;
         stage.machinesExact = perMachine > 0 ? stage.targetRate / perMachine : 0.0;
 
         plan.choices[item] = n.recipe;

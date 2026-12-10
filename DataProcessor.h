@@ -54,9 +54,39 @@ struct BlueprintEntity {
     };
     std::vector<Filter> filters;
     
+    // Module / item requests (blueprint name -> count)
+    std::vector<std::pair<std::string, int>> items;
+
     // For UI Rendering
     std::vector<std::string> beltIngredients;
     std::vector<IconCoords> beltIcons;
+};
+
+struct ModuleInfo {
+    std::string id;
+    std::string blueprintName;
+    double speed = 0.0;
+    double productivity = 0.0;
+    double consumption = 0.0;
+    double pollution = 0.0;
+};
+
+struct BeaconInfo {
+    std::string id;
+    std::string blueprintName;
+    double effectivity = 0.5;
+    int moduleSlots = 2;
+    int range = 3;
+    int width = 3;
+    int height = 3;
+    std::vector<double> profile;
+};
+
+struct StageModules {
+    std::vector<std::pair<std::string, int>> modules;       // module item id -> count
+    std::string beacon;                                     // beacon item id ("" = none)
+    double beaconCount = 0.0;                               // beacons affecting each machine
+    std::vector<std::pair<std::string, int>> beaconModules; // module item id -> count per beacon
 };
 
 // Represents a parsed machine from data.json
@@ -67,6 +97,7 @@ struct MachineInfo {
     double speed = 1.0;
     double width = 3.0;
     double height = 3.0;
+    int moduleSlots = 0;
     std::string entityType; // prototype type, e.g. "assembling-machine", "furnace"
     IconCoords iconCoords;
 };
@@ -86,6 +117,9 @@ struct ProductionStage {
     std::vector<std::string> availableMachines;
     std::string machineId;      // machine the planner costed this stage with
     double machinesExact = 0.0; // fractional machine count at targetRate
+    StageModules modules;       // modules & beacon applied to this stage
+    double speedMultiplier = 1.0;
+    double productivityBonus = 0.0;
 };
 
 // ---------------------------------------------------------------------------
@@ -114,6 +148,12 @@ struct PlanInput {
     InputReason reason = InputReason::Raw;
 };
 
+enum class MachineModuleMode {
+    Off = 0,
+    AutoShortfall = 1, // deploy modules into machines to fix throughput/quota shortfalls
+    Always = 2         // deploy modules into all eligible machines
+};
+
 struct PlannerOptions {
     // Machine to prefer when a recipe allows it (blueprint name, e.g. "assembling-machine-3").
     std::string preferredMachine;
@@ -126,6 +166,15 @@ struct PlannerOptions {
     std::unordered_map<std::string, std::string> machineChoices;
     // Items the user supplies from outside (bus, train stop, ...).
     std::unordered_set<std::string> suppliedItems;
+    // Per-recipe modules and beacons (recipe id -> StageModules).
+    std::unordered_map<std::string, StageModules> stageModules;
+    bool useBeacons = false;
+    std::string defaultBeacon;
+    std::string defaultBeaconModule;
+    MachineModuleMode machineModuleMode = MachineModuleMode::Off;
+    std::string defaultMachineModule;
+    double maxBeltSpeed = 0.0; // >0: belt capacity cap (for auto-module shortfall detection)
+    bool useLpSolver = false;  // use Two-Phase Simplex LP solver to balance cycles and by-products
     Surface surface = Surface::Planet;
 };
 
@@ -223,18 +272,23 @@ struct LayoutInfo {
     std::vector<std::array<int, 4>> stageSpans;  // per block, left to right: stage index, zone x0, x1, height
     std::vector<StationFeed> stationFeeds;       // train stations only
     std::vector<std::string> products;           // stage items no other stage uses (what the line delivers)
+    std::unordered_map<std::string, StageModules> stageModules; // recipe id -> modules & beacon (for finishLayout)
 };
 
 struct GlobalSettings {
     std::string defaultBelt;
+    std::string maxBelt;     // highest researched belt tier ("" = uncapped)
     std::string defaultInserter;
     std::string defaultAssembler;
     std::string defaultPole; // electric pole placed for power coverage
     int inserterResearch = 0; // inserter capacity bonus research done (0-7): items per swing
-    int layoutMode = 1;      // 0 spacious (one column per stage), 1 compact, 2 dense (mirrored column pairs)
+    int layoutMode = 1;      // 0 spacious, 1 compact, 2 dense (mirrored pairs), 3 dual-sided, 4 synthesizer (2D place & route)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
     bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block
     bool trainStations = false; // add an unloading station for the inputs and a loading one for the product
+    bool useBeacons = false; // place beacons beside machine columns
+    std::string defaultBeacon;       // beacon item id (e.g. "item-beacon")
+    std::string defaultBeaconModule; // module item id for beacons (e.g. "item-speed-module-3")
     Surface surface = Surface::Planet; // space: space belts and pipes, scaffolding tiles under the layout
 };
 
@@ -279,12 +333,21 @@ public:
     std::vector<std::string> getAvailableInserters() const { return m_availableInserters; }
     std::vector<std::string> getAvailablePoles() const; // from fluid-ports.json
     std::vector<std::string> getAvailableAssemblers() const { return m_availableAssemblers; }
+    std::vector<std::string> getAvailableBeacons() const { return m_availableBeacons; }
+    std::vector<std::string> getAvailableModules() const { return m_availableModules; }
 
     // Get producers for a given recipe
     std::vector<std::string> getProducersForRecipe(const std::string& recipeId) const;
 
-    // Get the machine info
+    // Get the machine, beacon, or module info
     bool getMachineInfo(const std::string& machineId, MachineInfo& outInfo) const;
+    bool getBeaconInfo(const std::string& beaconId, BeaconInfo& outInfo) const;
+    bool getModuleInfo(const std::string& moduleId, ModuleInfo& outInfo) const;
+    bool recipeAllowsProductivity(const std::string& recipeId) const;
+    double getBeltSpeed(const std::string& beltName) const;
+    void computeModuleBonuses(const std::string& machineId, const StageModules& mods,
+                              double& outSpeedMult, double& outProdBonus,
+                              const std::string& recipeId = "") const;
 
     // Raw data.json and fluid-ports.json (LoadAnalysis reads them as validate_layout.py does).
     const nlohmann::json& gameData() const { return m_data; }
@@ -295,6 +358,8 @@ private:
     LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
     LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = 0);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;
@@ -310,12 +375,16 @@ private:
     std::unordered_map<std::string, std::string> m_itemNames;
     std::unordered_set<std::string> m_rawItems;
     std::unordered_map<std::string, MachineInfo> m_machines;
+    std::unordered_map<std::string, ModuleInfo> m_modules;
+    std::unordered_map<std::string, BeaconInfo> m_beacons;
     std::unordered_map<std::string, IconCoords> m_icons;
     std::unordered_map<std::string, std::string> m_itemIconRef; // item/fluid id -> its "icons" entry
     
     std::vector<std::string> m_availableBelts;
     std::vector<std::string> m_availableInserters;
     std::vector<std::string> m_availableAssemblers;
+    std::vector<std::string> m_availableBeacons;
+    std::vector<std::string> m_availableModules;
     
     std::string compressAndEncode(const nlohmann::json& blueprintJson) const;
     std::string stripPrefix(const std::string& id) const;
