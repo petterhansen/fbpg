@@ -151,7 +151,8 @@ struct PlanInput {
 enum class MachineModuleMode {
     Off = 0,
     AutoShortfall = 1, // deploy modules into machines to fix throughput/quota shortfalls
-    Always = 2         // deploy modules into all eligible machines
+    Always = 2,        // deploy modules into all eligible machines
+    SmartProdSpeed = 3 // Productivity in eligible stages + Speed elsewhere (and with beacons)
 };
 
 struct PlannerOptions {
@@ -273,6 +274,17 @@ struct LayoutInfo {
     std::vector<StationFeed> stationFeeds;       // train stations only
     std::vector<std::string> products;           // stage items no other stage uses (what the line delivers)
     std::unordered_map<std::string, StageModules> stageModules; // recipe id -> modules & beacon (for finishLayout)
+    std::string layoutBadge; // optional status badge (e.g. Mode 4 "2D Synthesized" vs "Dense fallback")
+    bool layoutFallback = false;
+    double estimatedPowerMW = 0.0; // estimated total electric demand (or output for power plants) in MW
+};
+
+enum class PowerPlantType {
+    SteamBoilers = 0, // Boiler + Steam Engine (1:2)
+    Nuclear2xN   = 1, // 2xN Nuclear Reactor + Heat Exchangers + Steam Turbines
+    SolarAccum      = 2, // Solar Panels + Accumulators (~25:21)
+    GasPower        = 3, // Krastorio2 Gas Power Stations (if available)
+    BiomethanolLoop = 4  // Self-sustaining Water + Air -> Wood/Oxygen/Steam -> Biomethanol -> Gas Power
 };
 
 struct GlobalSettings {
@@ -290,6 +302,11 @@ struct GlobalSettings {
     std::string defaultBeacon;       // beacon item id (e.g. "item-beacon")
     std::string defaultBeaconModule; // module item id for beacons (e.g. "item-speed-module-3")
     Surface surface = Surface::Planet; // space: space belts and pipes, scaffolding tiles under the layout
+    int rotation = 0;        // 0=0°, 1=90° CW, 2=180°, 3=270° CW
+    int synthSeedOffset = 0; // Mode 4 re-roll seed offset
+    double synthTimeBudget = 12.0; // Mode 4 max search time (seconds)
+    int synthMaxAttempts = 3;      // Mode 4 max SA/routing attempts
+    bool synthKeepBest = false;    // true: search up to synthMaxAttempts within budget and keep smallest area
 };
 
 class DataProcessor {
@@ -318,6 +335,7 @@ public:
     bool machineUsableOn(const std::string& machineId, Surface surface) const;
 
     ProductionPlan planProduction(const std::string& targetItem, double rate, const PlannerOptions& options) const;
+    ProductionPlan planProductionMulti(const std::vector<std::pair<std::string, double>>& targets, const PlannerOptions& options) const;
     // Single-choice variations of `current`, cheapest first.
     // Safe to call from a worker thread; stops early when shouldStop() returns true.
     std::vector<PlanAlternative> findAlternatives(const ProductionPlan& current, const PlannerOptions& options, int maxResults,
@@ -325,6 +343,9 @@ public:
 
     // Calculate required machines and generate layout using column strategy
     LayoutInfo generateBlueprint(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    // Bundle multiple encoded ("0eN...") blueprints into a Factorio 2.0 Blueprint Book string.
+    std::string encodeBlueprintBook(const std::vector<std::pair<std::string, std::string>>& entries,
+                                    const std::string& bookLabel = "FBPG Blueprint Book") const;
     
     // Return a list of all recipe IDs
     std::vector<std::string> getAllRecipeIds() const;
@@ -335,6 +356,8 @@ public:
     std::vector<std::string> getAvailableAssemblers() const { return m_availableAssemblers; }
     std::vector<std::string> getAvailableBeacons() const { return m_availableBeacons; }
     std::vector<std::string> getAvailableModules() const { return m_availableModules; }
+
+    LayoutInfo generatePowerPlant(PowerPlantType type, double targetMW, const GlobalSettings& settings);
 
     // Get producers for a given recipe
     std::vector<std::string> getProducersForRecipe(const std::string& recipeId) const;
@@ -359,7 +382,7 @@ private:
     LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
-    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = 0);
+    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;

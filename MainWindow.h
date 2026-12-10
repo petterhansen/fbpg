@@ -55,6 +55,11 @@ private:
     void showAlternatives(const std::vector<PlanAlternative>& alternatives);
     void generateLayout();
     void showLayout(const LayoutInfo& info, const QString& key);
+    void saveSettings() const;
+    void loadSettings();
+    void updateBomTab(const LayoutInfo& info);
+    void onGeneratePowerPlant();
+    void onOptimize2DClicked();
 
     QString itemLabel(const std::string& itemId) const;
     static QString formatRate(double rate);
@@ -67,6 +72,9 @@ private:
     QDoubleSpinBox* m_targetRateSpin = nullptr;
     QComboBox* m_targetRateUnitCombo = nullptr;
     QLabel* m_effectiveRateLabel = nullptr;
+    QPushButton* m_addTargetBtn = nullptr;
+    QWidget* m_extraTargetsWidget = nullptr;
+    QListWidget* m_extraTargetsList = nullptr;
     QSpinBox* m_maxDepthSpin = nullptr;
     QCheckBox* m_hiddenRecipesCheck = nullptr;
     QCheckBox* m_lpSolverCheck = nullptr;
@@ -93,10 +101,29 @@ private:
     QComboBox* m_settingsBeaconModuleCombo = nullptr;
     QComboBox* m_settingsAssemblerCombo = nullptr;
     QComboBox* m_settingsSurfaceCombo = nullptr; // SE: planet or space
+    QComboBox* m_settingsRotationCombo = nullptr;
+
+    // Power Plant tab
+    QComboBox* m_powerTypeCombo = nullptr;
+    QDoubleSpinBox* m_powerTargetSpin = nullptr;
+    QPushButton* m_powerMatchBtn = nullptr;
+    QPushButton* m_powerGenBtn = nullptr;
+
+    // BOM & Power tab
+    QLabel* m_bomPowerLabel = nullptr;
+    QListWidget* m_bomList = nullptr;
+    QListWidget* m_bookList = nullptr;
+    std::vector<std::pair<std::string, std::string>> m_bookEntries;
 
     QLineEdit* m_blueprintOutput = nullptr;
     QLabel* m_layoutInfoLabel = nullptr;  // size and entity count of the shown layout
+    QPushButton* m_rerollButton = nullptr;
     QPushButton* m_copyButton = nullptr;
+    int m_synthSeedOffset = 0;
+    double m_synthTimeBudget = 12.0;
+    int m_synthMaxAttempts = 3;
+    bool m_synthKeepBest = false;
+    double m_lastFactoryPowerMW = 0.0;
     QString m_lastLayoutKey;              // target + layout options: refit the view when it changes
     QTimer m_replanTimer;
     QTimer m_layoutTickTimer;
@@ -104,6 +131,7 @@ private:
 
     // Planner state
     ProductionPlan m_plan;
+    std::vector<std::pair<std::string, double>> m_extraTargets; // additional multi-target items (itemId, rate/s)
     std::unordered_map<std::string, std::string> m_recipeChoices;  // item -> recipe
     std::unordered_map<std::string, std::string> m_machineChoices; // recipe -> machine
     std::unordered_set<std::string> m_suppliedItems;

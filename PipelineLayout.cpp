@@ -2459,11 +2459,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else if (col == b.X(1)) left.push_back({col, inserterName, need, normalRate, towardInputs, label});
             else right.push_back({col, inserterName, need, normalRate, towardOutputs, label});
         }
-        if (b.solidOutput && !b.chainNext) {
-            right.push_back({b.outX(), b.outNear ? inserterName : longInserterName,
-                             perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
-                             b.outNear ? normalRate : longRate, b.mirror ? Direction::East : Direction::West,
-                             getItemName(b.stage->itemId) + " (output)"});
+        double selfInPerCraft = 0.0;
+        {
+            const auto& rec = m_recipes.at(b.stage->recipeId);
+            if (rec.contains("in") && rec["in"].is_object() && rec["in"].contains(b.stage->itemId) &&
+                rec["in"][b.stage->itemId].is_number())
+                selfInPerCraft = rec["in"][b.stage->itemId].get<double>();
         }
         std::vector<int> freeL, freeR; // inserter rows not taken by pipes
         for (int y = 0; y < b.h; ++y) {
@@ -2472,6 +2473,19 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 if (p.side != 0 && p.localRow == y) (p.side < 0 ? l : rr) = false;
             if (l) freeL.push_back(y);
             if (rr) freeR.push_back(y);
+        }
+        if (b.solidOutput && !b.chainNext) {
+            const int pickFromOutput = b.mirror ? Direction::West : Direction::East;
+            right.push_back({b.outX(), b.outNear ? inserterName : longInserterName,
+                             perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
+                             b.outNear ? normalRate : longRate, b.mirror ? Direction::East : Direction::West,
+                             getItemName(b.stage->itemId) + " (output)"});
+            if (selfInPerCraft > 0.0 && right.size() + 1 <= freeR.size()) {
+                right.push_back({b.outX(), b.outNear ? inserterName : longInserterName,
+                                 perMachineCrafts * selfInPerCraft,
+                                 b.outNear ? normalRate : longRate, pickFromOutput,
+                                 getItemName(b.stage->itemId) + " (self-loop input)"});
+            }
         }
         auto allocate = [&](std::vector<Feed>& feeds, int slots) {
             std::vector<int> n(feeds.size(), 1);
@@ -3457,6 +3471,68 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         for (const auto& n : bad)
             info.warnings.push_back(n + (settings.surface == Surface::Space ? ": cannot be placed in space"
                                                                          : ": space only, cannot be placed on a planet"));
+    }
+
+    // ---- Power Draw Estimate (MW) --------------------------------------------
+    if (info.estimatedPowerMW <= 0.0) {
+        std::unordered_map<std::string, double> entKW;
+        std::unordered_map<std::string, double> modCons;
+        if (m_data.contains("items") && m_data["items"].is_array()) {
+            for (const auto& it : m_data["items"]) {
+                std::string id = it.value("id", "");
+                if (id.rfind("item-", 0) != 0) continue;
+                std::string nm = id.substr(5);
+                if (it.contains("machine") && it["machine"].value("type", "") == "electric") {
+                    entKW[nm] = it["machine"].value("usage", 0.0) + it["machine"].value("drain", 0.0);
+                }
+                if (it.contains("module") && it["module"].contains("consumption")) {
+                    modCons[nm] = it["module"]["consumption"].get<double>();
+                }
+            }
+        }
+        double totalKW = 0.0;
+        for (const auto& ent : entities) {
+            if (ent.name.find("beacon") != std::string::npos) {
+                totalKW += 480.0;
+            } else if (ent.name.find("inserter") != std::string::npos) {
+                totalKW += 15.0;
+            } else if (entKW.count(ent.name)) {
+                double base = entKW[ent.name];
+                double consBonus = 0.0;
+                for (const auto& [mName, cnt] : ent.items) {
+                    if (modCons.count(mName)) consBonus += modCons[mName] * cnt;
+                }
+                totalKW += base * std::max(0.2, 1.0 + consBonus);
+            }
+        }
+        info.estimatedPowerMW = totalKW / 1000.0;
+    }
+
+    // ---- Blueprint Rotation (0°, 90° CW, 180°, 270° CW) ----------------------
+    const int rotSteps = ((settings.rotation % 4) + 4) % 4;
+    if (rotSteps > 0) {
+        for (int r = 0; r < rotSteps; ++r) {
+            for (auto& ent : entities) {
+                double nx = -ent.y, ny = ent.x;
+                ent.x = nx; ent.y = ny;
+                if (ent.name != "display-panel" && ent.name != "substation" &&
+                    ent.name.find("electric-pole") == std::string::npos &&
+                    ent.name.find("beacon") == std::string::npos) {
+                    ent.direction = (ent.direction + 4) % 16;
+                }
+            }
+            for (auto& rc : rects) {
+                int nx = -rc.y - rc.h, ny = rc.x;
+                std::swap(rc.w, rc.h);
+                rc.x = nx; rc.y = ny;
+            }
+            for (auto& c : info.connections) {
+                c.from = {-c.from.second - 1, c.from.first};
+                for (auto& t : c.to) t = {-t.second - 1, t.first};
+            }
+            for (auto& m : info.merges) m.tile = {-m.tile.second - 1, m.tile.first};
+            for (auto& p : info.ports) { int nx = -p.y - 1, ny = p.x; p.x = nx; p.y = ny; }
+        }
     }
 
     // ---- Blueprint JSON -------------------------------------------------------

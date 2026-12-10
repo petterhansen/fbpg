@@ -8,6 +8,10 @@
 #include <QCompleter>
 #include <QThreadPool>
 #include <QSplitter>
+#include <QSettings>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <map>
 #include <cmath>
 #include <climits>
 #include <QTimer>
@@ -61,6 +65,7 @@ MainWindow::MainWindow(QWidget *parent)
         m_view->setLoadAnalyzer([this](const LayoutInfo& info) { return analyzeLoad(info, m_plan.stages, m_processor); });
         populateSettings();
         populateTargets();
+        loadSettings();
         replan();
     } else {
         std::cerr << "Failed to load data.json" << std::endl;
@@ -69,6 +74,7 @@ MainWindow::MainWindow(QWidget *parent)
 }
 
 MainWindow::~MainWindow() {
+    saveSettings();
     // Cancel any alternatives search and wait for it before members go away.
     m_latestGeneration->store(-1);
     QThreadPool::globalInstance()->waitForDone();
@@ -115,18 +121,94 @@ void MainWindow::setupUi() {
     m_targetRateUnitCombo->setToolTip("Rate unit: items/s, items/min (SPM), multiples of Default Belt speed, or exact target-machine count.");
     connect(m_targetRateUnitCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
 
+    m_addTargetBtn = new QPushButton("+");
+    m_addTargetBtn->setFixedWidth(28);
+    m_addTargetBtn->setToolTip("Add current target & rate to the Multi-Target Factory / Mall queue.");
+
     auto* rateRow = new QWidget();
     auto* rateLayout = new QHBoxLayout(rateRow);
     rateLayout->setContentsMargins(0, 0, 0, 0);
     rateLayout->setSpacing(4);
     rateLayout->addWidget(m_targetRateSpin, 1);
     rateLayout->addWidget(m_targetRateUnitCombo);
+    rateLayout->addWidget(m_addTargetBtn);
     form->addRow("Target rate:", rateRow);
 
     m_effectiveRateLabel = new QLabel();
     m_effectiveRateLabel->setStyleSheet("color: #888; font-size: 11px;");
     m_effectiveRateLabel->hide();
     form->addRow("", m_effectiveRateLabel);
+
+    m_extraTargetsWidget = new QWidget();
+    auto* extraLayout = new QVBoxLayout(m_extraTargetsWidget);
+    extraLayout->setContentsMargins(0, 2, 0, 2);
+    extraLayout->setSpacing(2);
+    auto* extraHeader = new QHBoxLayout();
+    auto* extraLbl = new QLabel("Multi-target queue (double-click to remove):");
+    extraLbl->setStyleSheet("color: #aaa; font-size: 11px;");
+    auto* clearTargetsBtn = new QPushButton("Clear");
+    clearTargetsBtn->setFixedHeight(20);
+    extraHeader->addWidget(extraLbl, 1);
+    extraHeader->addWidget(clearTargetsBtn);
+    extraLayout->addLayout(extraHeader);
+    m_extraTargetsList = new QListWidget();
+    m_extraTargetsList->setMaximumHeight(76);
+    extraLayout->addWidget(m_extraTargetsList);
+    m_extraTargetsWidget->hide();
+    form->addRow(m_extraTargetsWidget);
+
+    auto refreshExtraTargets = [this]() {
+        m_extraTargetsList->clear();
+        for (const auto& kv : m_extraTargets) {
+            m_extraTargetsList->addItem(
+                QString("%1 @ %2 /s").arg(itemLabel(kv.first)).arg(formatRate(kv.second)));
+        }
+        m_extraTargetsWidget->setVisible(!m_extraTargets.empty());
+    };
+    connect(m_addTargetBtn, &QPushButton::clicked, this, [this, refreshExtraTargets]() {
+        std::string target = m_targetCombo->currentData().toString().toStdString();
+        if (target.empty()) return;
+        PlannerOptions opts = currentOptions();
+        double rawVal = m_targetRateSpin->value();
+        int unit = m_targetRateUnitCombo ? m_targetRateUnitCombo->currentData().toInt() : 0;
+        double ratePerSec = rawVal;
+        if (unit == 1) ratePerSec = rawVal / 60.0;
+        else if (unit == 2) {
+            std::string beltId = m_settingsBeltCombo ? m_settingsBeltCombo->currentText().toStdString() : "transport-belt";
+            double beltSpd = m_processor.getBeltSpeed(beltId);
+            ratePerSec = rawVal * (beltSpd > 0.0 ? beltSpd : 15.0);
+        } else if (unit == 3) {
+            ProductionPlan probe = m_processor.planProduction(target, 1.0, opts);
+            if (probe.valid) {
+                for (const auto& st : probe.stages) {
+                    if (st.itemId == target && st.machinesExact > 1e-9) {
+                        ratePerSec = rawVal / st.machinesExact;
+                        break;
+                    }
+                }
+            }
+        }
+        bool merged = false;
+        for (auto& kv : m_extraTargets) {
+            if (kv.first == target) { kv.second += ratePerSec; merged = true; break; }
+        }
+        if (!merged) m_extraTargets.push_back({target, ratePerSec});
+        refreshExtraTargets();
+        requestReplan();
+    });
+    connect(clearTargetsBtn, &QPushButton::clicked, this, [this, refreshExtraTargets]() {
+        m_extraTargets.clear();
+        refreshExtraTargets();
+        requestReplan();
+    });
+    connect(m_extraTargetsList, &QListWidget::itemDoubleClicked, this, [this, refreshExtraTargets](QListWidgetItem* item) {
+        int row = m_extraTargetsList->row(item);
+        if (row >= 0 && row < static_cast<int>(m_extraTargets.size())) {
+            m_extraTargets.erase(m_extraTargets.begin() + row);
+            refreshExtraTargets();
+            requestReplan();
+        }
+    });
 
     m_maxDepthSpin = new QSpinBox();
     m_maxDepthSpin->setRange(1, 30);
@@ -258,6 +340,7 @@ void MainWindow::setupUi() {
     m_settingsMachineModuleModeCombo->addItem("Off (imported plans only)", static_cast<int>(MachineModuleMode::Off));
     m_settingsMachineModuleModeCombo->addItem("Auto - deploy to fix shortfalls / quotas", static_cast<int>(MachineModuleMode::AutoShortfall));
     m_settingsMachineModuleModeCombo->addItem("Always - fill all eligible machines", static_cast<int>(MachineModuleMode::Always));
+    m_settingsMachineModuleModeCombo->addItem("Smart Prod + Speed (Prod in eligible, Speed elsewhere)", static_cast<int>(MachineModuleMode::SmartProdSpeed));
     connect(m_settingsMachineModuleModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsMachineModuleModeCombo);
 
@@ -295,8 +378,107 @@ void MainWindow::setupUi() {
     connect(m_settingsSurfaceCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsSurfaceCombo);
 
+    settingsLayout->addWidget(new QLabel("Blueprint Rotation:"));
+    m_settingsRotationCombo = new NoWheelComboBox();
+    m_settingsRotationCombo->addItem("0° (East)", 0);
+    m_settingsRotationCombo->addItem("90° CW (South)", 1);
+    m_settingsRotationCombo->addItem("180° (West)", 2);
+    m_settingsRotationCombo->addItem("270° CW (North)", 3);
+    connect(m_settingsRotationCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
+    settingsLayout->addWidget(m_settingsRotationCombo);
+
     settingsLayout->addStretch();
     m_tabWidget->addTab(settingsTab, "Settings");
+
+    // ---- Power Plant tab ----
+    QWidget* powerTab = new QWidget();
+    QFormLayout* powerForm = new QFormLayout(powerTab);
+    m_powerTypeCombo = new NoWheelComboBox();
+    m_powerTypeCombo->addItem("Steam (Boiler + 2× Steam Engine)", static_cast<int>(PowerPlantType::SteamBoilers));
+    m_powerTypeCombo->addItem("Nuclear (2×N Reactor Array)", static_cast<int>(PowerPlantType::Nuclear2xN));
+    m_powerTypeCombo->addItem("Solar + Accumulators (24:20)", static_cast<int>(PowerPlantType::SolarAccum));
+    m_powerTypeCombo->addItem("Gas Power Station (K2)", static_cast<int>(PowerPlantType::GasPower));
+    m_powerTypeCombo->addItem("Biomethanol Loop (Water + Air, Net+)", static_cast<int>(PowerPlantType::BiomethanolLoop));
+    powerForm->addRow("Plant type:", m_powerTypeCombo);
+
+    m_powerTargetSpin = new QDoubleSpinBox();
+    m_powerTargetSpin->setRange(0.5, 50000.0);
+    m_powerTargetSpin->setDecimals(1);
+    m_powerTargetSpin->setValue(36.0);
+    m_powerTargetSpin->setSuffix(" MW");
+    powerForm->addRow("Target output:", m_powerTargetSpin);
+
+    m_powerMatchBtn = new QPushButton("Match factory draw (0.0 MW)");
+    connect(m_powerMatchBtn, &QPushButton::clicked, this, [this] {
+        if (m_lastFactoryPowerMW > 0.1) m_powerTargetSpin->setValue(m_lastFactoryPowerMW);
+        onGeneratePowerPlant();
+    });
+    powerForm->addRow(m_powerMatchBtn);
+
+    m_powerGenBtn = new QPushButton("Generate Power Plant Blueprint");
+    connect(m_powerGenBtn, &QPushButton::clicked, this, &MainWindow::onGeneratePowerPlant);
+    powerForm->addRow(m_powerGenBtn);
+    m_tabWidget->addTab(powerTab, "Power Plant");
+
+    // ---- BOM & Power tab ----
+    QWidget* bomTab = new QWidget();
+    QVBoxLayout* bomLayout = new QVBoxLayout(bomTab);
+    m_bomPowerLabel = new QLabel("Estimated power: —");
+    m_bomPowerLabel->setWordWrap(true);
+    bomLayout->addWidget(m_bomPowerLabel);
+    m_bomList = new QListWidget();
+    bomLayout->addWidget(m_bomList, 1);
+
+    auto* bookHeader = new QHBoxLayout();
+    auto* bookLbl = new QLabel("Blueprint Book (double-click to remove):");
+    bookLbl->setStyleSheet("font-weight: bold;");
+    auto* addBookBtn = new QPushButton("+ Add Current");
+    auto* copyBookBtn = new QPushButton("Copy Book");
+    auto* clearBookBtn = new QPushButton("Clear");
+    bookHeader->addWidget(bookLbl, 1);
+    bookHeader->addWidget(addBookBtn);
+    bookHeader->addWidget(copyBookBtn);
+    bookHeader->addWidget(clearBookBtn);
+    bomLayout->addLayout(bookHeader);
+
+    m_bookList = new QListWidget();
+    m_bookList->setMaximumHeight(110);
+    bomLayout->addWidget(m_bookList);
+
+    auto refreshBook = [this]() {
+        m_bookList->clear();
+        for (size_t i = 0; i < m_bookEntries.size(); ++i)
+            m_bookList->addItem(QString("%1. %2").arg(i + 1).arg(QString::fromStdString(m_bookEntries[i].first)));
+    };
+    connect(addBookBtn, &QPushButton::clicked, this, [this, refreshBook]() {
+        std::string bp = m_blueprintOutput ? m_blueprintOutput->text().toStdString() : "";
+        if (bp.empty() || bp[0] != '0') return;
+        std::string label = m_plan.valid ? (m_processor.getItemName(m_plan.targetItem) + " (" + m_layoutInfoLabel->text().toStdString() + ")")
+                                         : "Blueprint";
+        m_bookEntries.push_back({label, bp});
+        refreshBook();
+    });
+    connect(copyBookBtn, &QPushButton::clicked, this, [this, copyBookBtn]() {
+        if (m_bookEntries.empty()) return;
+        std::string book = m_processor.encodeBlueprintBook(m_bookEntries, "FBPG Blueprint Book");
+        if (book.empty()) return;
+        QApplication::clipboard()->setText(QString::fromStdString(book));
+        copyBookBtn->setText("Copied!");
+        QTimer::singleShot(1200, copyBookBtn, [copyBookBtn]() { copyBookBtn->setText("Copy Book"); });
+    });
+    connect(clearBookBtn, &QPushButton::clicked, this, [this, refreshBook]() {
+        m_bookEntries.clear();
+        refreshBook();
+    });
+    connect(m_bookList, &QListWidget::itemDoubleClicked, this, [this, refreshBook](QListWidgetItem* item) {
+        int row = m_bookList->row(item);
+        if (row >= 0 && row < static_cast<int>(m_bookEntries.size())) {
+            m_bookEntries.erase(m_bookEntries.begin() + row);
+            refreshBook();
+        }
+    });
+
+    m_tabWidget->addTab(bomTab, "BOM & Power");
 
     leftDock->setWidget(m_tabWidget);
     leftDock->setMinimumWidth(420);
@@ -315,6 +497,11 @@ void MainWindow::setupUi() {
     m_blueprintOutput->setReadOnly(true);
     m_blueprintOutput->setPlaceholderText("No blueprint");
     bottomLayout->addWidget(m_blueprintOutput, 1);
+    m_rerollButton = new QPushButton("Optimize 2D…");
+    m_rerollButton->setToolTip("Search multiple Simulated Annealing seeds within a time limit and keep the smallest 2D layout.");
+    m_rerollButton->hide();
+    connect(m_rerollButton, &QPushButton::clicked, this, &MainWindow::onOptimize2DClicked);
+    bottomLayout->addWidget(m_rerollButton);
     m_copyButton = new QPushButton("Copy blueprint");
     m_copyButton->setDefault(true);
     m_copyButton->setMinimumWidth(130);
@@ -428,6 +615,9 @@ PlannerOptions MainWindow::currentOptions() const {
 
 void MainWindow::requestReplan() {
     // Deferred: edits often come from widgets that replan() deletes.
+    m_synthKeepBest = false;
+    m_synthTimeBudget = 12.0;
+    m_synthMaxAttempts = 3;
     m_replanTimer.start();
 }
 
@@ -526,7 +716,19 @@ void MainWindow::replan() {
         }
     }
 
-    m_plan = m_processor.planProduction(target, ratePerSec, opts);
+    if (m_extraTargets.empty()) {
+        m_plan = m_processor.planProduction(target, ratePerSec, opts);
+    } else {
+        std::vector<std::pair<std::string, double>> allTargets = {{target, ratePerSec}};
+        for (const auto& kv : m_extraTargets) {
+            bool merged = false;
+            for (auto& dst : allTargets) {
+                if (dst.first == kv.first) { dst.second += kv.second; merged = true; break; }
+            }
+            if (!merged) allTargets.push_back(kv);
+        }
+        m_plan = m_processor.planProductionMulti(allTargets, opts);
+    }
 
     if (!m_plan.valid) {
         m_summaryLabel->setText(QString::fromStdString(m_plan.error));
@@ -718,10 +920,18 @@ void MainWindow::generateLayout() {
     settings.defaultBeaconModule = m_settingsBeaconModuleCombo->currentData().toString().toStdString();
     settings.defaultAssembler = m_settingsAssemblerCombo->currentText().toStdString();
     settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
+    settings.rotation = m_settingsRotationCombo ? m_settingsRotationCombo->currentData().toInt() : 0;
+    settings.synthSeedOffset = m_synthSeedOffset;
+    settings.synthTimeBudget = m_synthTimeBudget;
+    settings.synthMaxAttempts = m_synthMaxAttempts;
+    settings.synthKeepBest = m_synthKeepBest;
+    if (m_rerollButton) m_rerollButton->setVisible(settings.layoutMode == 4);
+    saveSettings();
 
     // Refit the view for a new target or layout options; keep the view on smaller edits.
     QString key = QString::fromStdString(m_plan.targetItem) + "|" + QString::number(settings.layoutMode) + "|" +
-                  QString::number(settings.squareFold) + QString::number(settings.trainStations);
+                  QString::number(settings.squareFold) + QString::number(settings.trainStations) + "|" +
+                  QString::number(settings.rotation);
 
     // Lay out off the UI thread (the square fold can take seconds). One
     // layout runs at a time; edits made meanwhile start a fresh one when it
@@ -769,8 +979,27 @@ void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
             x1 = std::max(x1, f[0] + f[2]);
             y1 = std::max(y1, f[1] + f[3]);
         }
-        m_layoutInfoLabel->setText(QString("<b>%1 × %2</b> tiles · %3 entities").arg(x1 - x0).arg(y1 - y0).arg(info.entities.size()));
+        QString text = QString("<b>%1 × %2</b> tiles · %3 entities").arg(x1 - x0).arg(y1 - y0).arg(info.entities.size());
+        if (info.estimatedPowerMW > 0.0) {
+            text += QString(" · ⚡ %1 MW").arg(info.estimatedPowerMW, 0, 'f', info.estimatedPowerMW >= 10.0 ? 1 : 2);
+            if (!info.layoutBadge.empty() && (info.layoutBadge.rfind("Steam", 0) == 0 || info.layoutBadge.rfind("Nuclear", 0) == 0 ||
+                                              info.layoutBadge.rfind("Solar", 0) == 0 || info.layoutBadge.rfind("Gas", 0) == 0)) {
+                // Power plant output: keep m_lastFactoryPowerMW as last factory demand
+            } else {
+                m_lastFactoryPowerMW = info.estimatedPowerMW;
+                if (m_powerMatchBtn)
+                    m_powerMatchBtn->setText(QString("Match factory draw (%1 MW)").arg(m_lastFactoryPowerMW, 0, 'f', 1));
+            }
+        }
+        if (!info.layoutBadge.empty()) {
+            QString bg = info.layoutFallback ? "#5d4037" : "#1b5e20";
+            QString fg = info.layoutFallback ? "#ffcc80" : "#a5d6a7";
+            text += QString("  <span style='background:%1; color:%2; padding:1px 6px; border-radius:3px; font-weight:bold;'>%3</span>")
+                        .arg(bg, fg, QString::fromStdString(info.layoutBadge).toHtmlEscaped());
+        }
+        m_layoutInfoLabel->setText(text);
     }
+    updateBomTab(info);
 
     // Things the layout could not connect (fluids, >3 ingredients, loops).
     if (info.warnings.empty()) {
@@ -796,4 +1025,144 @@ void MainWindow::onCopyClicked() {
     QApplication::clipboard()->setText(m_blueprintOutput->text());
     m_copyButton->setText("Copied ✓");
     QTimer::singleShot(1500, m_copyButton, [b = m_copyButton] { b->setText("Copy blueprint"); });
+}
+
+void MainWindow::updateBomTab(const LayoutInfo& info) {
+    if (!m_bomList || !m_bomPowerLabel) return;
+    m_bomList->clear();
+    m_bomPowerLabel->setText(QString("<b>Estimated Power:</b> %1 MW  (%2 entities)")
+                                 .arg(info.estimatedPowerMW, 0, 'f', info.estimatedPowerMW >= 10.0 ? 1 : 2)
+                                 .arg(info.entities.size()));
+    std::map<std::string, int> counts;
+    for (const auto& e : info.entities) {
+        counts[e.name]++;
+        for (const auto& [mName, cnt] : e.items) counts[mName] += cnt;
+    }
+    std::vector<std::pair<int, std::string>> sorted;
+    sorted.reserve(counts.size());
+    for (const auto& [nm, cnt] : counts) sorted.push_back({-cnt, nm});
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto& [negCnt, nm] : sorted) {
+        QString label = itemLabel("item-" + nm);
+        if (label == QString::fromStdString("item-" + nm)) label = QString::fromStdString(nm);
+        m_bomList->addItem(QString("%1×  %2").arg(-negCnt).arg(label));
+    }
+}
+
+void MainWindow::onGeneratePowerPlant() {
+    GlobalSettings settings;
+    settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
+    settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
+    settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
+    settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
+    settings.rotation = m_settingsRotationCombo ? m_settingsRotationCombo->currentData().toInt() : 0;
+    auto type = static_cast<PowerPlantType>(m_powerTypeCombo->currentData().toInt());
+    LayoutInfo info = m_processor.generatePowerPlant(type, m_powerTargetSpin->value(), settings);
+    showLayout(info, QString("power|%1|%2|%3").arg(static_cast<int>(type)).arg(m_powerTargetSpin->value()).arg(settings.rotation));
+}
+
+void MainWindow::onOptimize2DClicked() {
+    QDialog dlg(this);
+    dlg.setWindowTitle("Optimize 2D Layout (Mode 4)");
+    QFormLayout* fl = new QFormLayout(&dlg);
+
+    QDoubleSpinBox* timeSpin = new QDoubleSpinBox(&dlg);
+    timeSpin->setRange(1.0, 60.0);
+    timeSpin->setDecimals(1);
+    timeSpin->setValue(std::max(15.0, m_synthTimeBudget));
+    timeSpin->setSuffix(" s");
+    fl->addRow("Max search time:", timeSpin);
+
+    QSpinBox* attSpin = new QSpinBox(&dlg);
+    attSpin->setRange(1, 30);
+    attSpin->setValue(std::max(8, m_synthMaxAttempts));
+    fl->addRow("Max attempts / retries:", attSpin);
+
+    QDialogButtonBox* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    fl->addRow(bb);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+    ++m_synthSeedOffset;
+    m_synthTimeBudget = timeSpin->value();
+    m_synthMaxAttempts = attSpin->value();
+    m_synthKeepBest = true;
+    generateLayout();
+}
+
+void MainWindow::saveSettings() const {
+    QSettings s("FBPG", "FactorioBlueprintGenerator");
+    if (m_targetCombo) s.setValue("targetItem", m_targetCombo->currentData().toString());
+    if (m_targetRateSpin) s.setValue("targetRate", m_targetRateSpin->value());
+    if (m_targetRateUnitCombo) s.setValue("rateUnit", m_targetRateUnitCombo->currentIndex());
+    if (m_maxDepthSpin) s.setValue("maxDepth", m_maxDepthSpin->value());
+    if (m_hiddenRecipesCheck) s.setValue("hiddenRecipes", m_hiddenRecipesCheck->isChecked());
+    if (m_lpSolverCheck) s.setValue("lpSolver", m_lpSolverCheck->isChecked());
+    if (m_settingsBeltCombo) s.setValue("defaultBelt", m_settingsBeltCombo->currentText());
+    if (m_settingsMaxBeltCombo) s.setValue("maxBelt", m_settingsMaxBeltCombo->currentData().toString());
+    if (m_settingsInserterCombo) s.setValue("defaultInserter", m_settingsInserterCombo->currentText());
+    if (m_settingsInserterResearchCombo) s.setValue("inserterResearch", m_settingsInserterResearchCombo->currentIndex());
+    if (m_settingsPoleCombo) s.setValue("defaultPole", m_settingsPoleCombo->currentText());
+    if (m_settingsModeCombo) s.setValue("layoutMode", m_settingsModeCombo->currentData().toInt());
+    if (m_settingsFoldCheck) s.setValue("squareFold", m_settingsFoldCheck->isChecked());
+    if (m_settingsTrainsCheck) s.setValue("trainStations", m_settingsTrainsCheck->isChecked());
+    if (m_settingsMachineModuleModeCombo) s.setValue("machineModuleMode", m_settingsMachineModuleModeCombo->currentIndex());
+    if (m_settingsMachineModuleCombo) s.setValue("defaultMachineModule", m_settingsMachineModuleCombo->currentData().toString());
+    if (m_settingsBeaconsCheck) s.setValue("useBeacons", m_settingsBeaconsCheck->isChecked());
+    if (m_settingsBeaconCombo) s.setValue("defaultBeacon", m_settingsBeaconCombo->currentData().toString());
+    if (m_settingsBeaconModuleCombo) s.setValue("defaultBeaconModule", m_settingsBeaconModuleCombo->currentData().toString());
+    if (m_settingsAssemblerCombo) s.setValue("defaultAssembler", m_settingsAssemblerCombo->currentText());
+    if (m_settingsSurfaceCombo) s.setValue("surface", m_settingsSurfaceCombo->currentIndex());
+    if (m_settingsRotationCombo) s.setValue("rotation", m_settingsRotationCombo->currentIndex());
+}
+
+void MainWindow::loadSettings() {
+    QSettings s("FBPG", "FactorioBlueprintGenerator");
+    if (!s.contains("layoutMode")) return;
+    auto setComboData = [](QComboBox* c, const QVariant& v) {
+        if (!c || !v.isValid()) return;
+        QSignalBlocker b(c);
+        int idx = c->findData(v);
+        if (idx >= 0) c->setCurrentIndex(idx);
+    };
+    auto setComboText = [](QComboBox* c, const QString& v) {
+        if (!c || v.isEmpty()) return;
+        QSignalBlocker b(c);
+        int idx = c->findText(v);
+        if (idx >= 0) c->setCurrentIndex(idx);
+    };
+    auto setComboIdx = [](QComboBox* c, int idx) {
+        if (!c || idx < 0 || idx >= c->count()) return;
+        QSignalBlocker b(c);
+        c->setCurrentIndex(idx);
+    };
+    setComboData(m_targetCombo, s.value("targetItem"));
+    setComboIdx(m_targetRateUnitCombo, s.value("rateUnit", 0).toInt());
+    if (m_targetRateSpin && s.contains("targetRate")) {
+        QSignalBlocker b(m_targetRateSpin);
+        m_targetRateSpin->setValue(s.value("targetRate", 1.0).toDouble());
+    }
+    if (m_maxDepthSpin && s.contains("maxDepth")) {
+        QSignalBlocker b(m_maxDepthSpin);
+        m_maxDepthSpin->setValue(s.value("maxDepth", 8).toInt());
+    }
+    if (m_hiddenRecipesCheck) { QSignalBlocker b(m_hiddenRecipesCheck); m_hiddenRecipesCheck->setChecked(s.value("hiddenRecipes", false).toBool()); }
+    if (m_lpSolverCheck) { QSignalBlocker b(m_lpSolverCheck); m_lpSolverCheck->setChecked(s.value("lpSolver", false).toBool()); }
+    setComboText(m_settingsBeltCombo, s.value("defaultBelt").toString());
+    setComboData(m_settingsMaxBeltCombo, s.value("maxBelt"));
+    setComboText(m_settingsInserterCombo, s.value("defaultInserter").toString());
+    setComboIdx(m_settingsInserterResearchCombo, s.value("inserterResearch", 0).toInt());
+    setComboText(m_settingsPoleCombo, s.value("defaultPole").toString());
+    setComboData(m_settingsModeCombo, s.value("layoutMode"));
+    if (m_settingsFoldCheck) { QSignalBlocker b(m_settingsFoldCheck); m_settingsFoldCheck->setChecked(s.value("squareFold", false).toBool()); }
+    if (m_settingsTrainsCheck) { QSignalBlocker b(m_settingsTrainsCheck); m_settingsTrainsCheck->setChecked(s.value("trainStations", false).toBool()); }
+    setComboIdx(m_settingsMachineModuleModeCombo, s.value("machineModuleMode", 0).toInt());
+    setComboData(m_settingsMachineModuleCombo, s.value("defaultMachineModule"));
+    if (m_settingsBeaconsCheck) { QSignalBlocker b(m_settingsBeaconsCheck); m_settingsBeaconsCheck->setChecked(s.value("useBeacons", false).toBool()); }
+    setComboData(m_settingsBeaconCombo, s.value("defaultBeacon"));
+    setComboData(m_settingsBeaconModuleCombo, s.value("defaultBeaconModule"));
+    setComboText(m_settingsAssemblerCombo, s.value("defaultAssembler").toString());
+    setComboIdx(m_settingsSurfaceCombo, s.value("surface", 0).toInt());
+    setComboIdx(m_settingsRotationCombo, s.value("rotation", 0).toInt());
 }

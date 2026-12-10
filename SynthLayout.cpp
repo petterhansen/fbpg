@@ -114,6 +114,11 @@ struct Net {
     bool hasExt = false;
     int expX = 0, expY = 0;
     bool hasExp = false;
+    // Half-belt dual-lane merge: when itemB is non-empty, (extX, extY) is an East-facing
+    // merge tile fed from North (item) and South (itemB).
+    std::string itemB;
+    double rateA = 0.0, rateB = 0.0;
+    std::vector<int> consPinsA, consPinsB;
 };
 
 struct RoutedTile {
@@ -161,20 +166,56 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                           const GlobalSettings& settings, const StripIO* io, bool finish, int attempt) {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     const auto startTime = std::chrono::steady_clock::now();
-    const double maxSeconds = std::getenv("FBPG_SYNTH_BUDGET") ? std::atof(std::getenv("FBPG_SYNTH_BUDGET")) : 12.0;
+    const double maxSeconds = std::getenv("FBPG_SYNTH_BUDGET") ? std::atof(std::getenv("FBPG_SYNTH_BUDGET")) : settings.synthTimeBudget;
     auto elapsed = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
     };
-    auto fallbackDense = [&](const char* why = "") -> LayoutInfo {
-        if (synthDbg && why && *why) std::cerr << "SYNTH_FALLBACK(att=" << attempt << "): " << why << std::endl;
-        if (attempt < 2 && elapsed() < maxSeconds * 0.75) {
-            return synthLayoutCore(stages, machineSelections, settings, io, finish, attempt + 1);
+    if (attempt < 0) {
+        const int maxAtt = std::max(1, settings.synthMaxAttempts);
+        LayoutInfo bestRes;
+        double bestArea = 1e18;
+        size_t bestEnts = SIZE_MAX;
+        int bestAtt = -1;
+        for (int att = 0; att < maxAtt && elapsed() < maxSeconds * 0.9; ++att) {
+            GlobalSettings sub = settings;
+            sub.synthTimeBudget = std::max(1.0, maxSeconds - elapsed());
+            LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att);
+            if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback) {
+                int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+                for (const auto& f : res.footprints) {
+                    x0 = std::min(x0, f[0]); y0 = std::min(y0, f[1]);
+                    x1 = std::max(x1, f[0] + f[2]); y1 = std::max(y1, f[1] + f[3]);
+                }
+                double area = (!res.footprints.empty()) ? static_cast<double>(x1 - x0) * (y1 - y0) : 1e18;
+                if (area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && res.entities.size() < bestEnts)) {
+                    bestArea = area;
+                    bestEnts = res.entities.size();
+                    bestRes = std::move(res);
+                    bestAtt = att;
+                }
+                if (!settings.synthKeepBest) return bestRes;
+            }
         }
-        if (!finish) return LayoutInfo{}; // caller handles cluster fallback
+        if (bestAtt >= 0) {
+            if (settings.synthKeepBest)
+                bestRes.layoutBadge = "2D Optimized (best of " + std::to_string(maxAtt) + ", #" + std::to_string(bestAtt + 1) + ")";
+            return bestRes;
+        }
+        if (!finish) return LayoutInfo{};
         GlobalSettings fb = settings;
         fb.layoutMode = 2;
-        if (fb.squareFold) return foldLayout(stages, machineSelections, fb);
-        return layoutBest(stages, machineSelections, fb, nullptr, true);
+        LayoutInfo fbInfo = fb.squareFold ? foldLayout(stages, machineSelections, fb)
+                                          : layoutBest(stages, machineSelections, fb, nullptr, true);
+        fbInfo.layoutFallback = true;
+        fbInfo.layoutBadge = "Dense fallback (all " + std::to_string(maxAtt) + " attempts)";
+        return fbInfo;
+    }
+
+    auto fallbackDense = [&](const char* why = "") -> LayoutInfo {
+        if (synthDbg && why && *why) std::cerr << "SYNTH_FALLBACK(att=" << attempt << "): " << why << std::endl;
+        LayoutInfo fail;
+        fail.layoutFallback = true;
+        return fail;
     };
 
     if (stages.empty()) return fallbackDense();
@@ -342,13 +383,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         double yield = netYield(recipe, stage.itemId);
         double prodMult = 1.0 + std::max(0.0, stage.productivityBonus);
         double totalCrafts = yield > 0 ? stage.targetRate / (yield * prodMult) : 0.0;
-        double perOut = stage.targetRate / count;
+        auto numVal = [](const json& v) { return v.is_number() ? v.get<double>() : 0.0; };
+        double grossOutQty = (recipe.contains("out") && recipe["out"].contains(stage.itemId))
+                                 ? numVal(recipe["out"][stage.itemId]) * prodMult : yield * prodMult;
+        double perOut = (totalCrafts > 0 ? totalCrafts * grossOutQty : stage.targetRate) / count;
 
         std::map<std::string, double> perIn;
         if (recipe.contains("in") && recipe["in"].is_object()) {
             for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
                 if (isFluid(el.key())) continue;
-                double consumed = -netYield(recipe, el.key());
+                double consumed = (el.key() == stage.itemId) ? numVal(el.value()) : -netYield(recipe, el.key());
                 if (consumed <= 0) continue;
                 perIn[el.key()] = (totalCrafts * consumed) / count;
             }
@@ -482,8 +526,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (j == idx) continue;
             const Macro& b = macros[j];
             // Direct-insertion pairs may sit 1 tile apart; unrelated machines keep a 2-tile (or 3-tile for >40 machines) routing corridor.
-            int basePad = (attempt >= 2 || N > 40) ? 3 : 2;
-            int pad = (attempt < 2 && pairedSet[idx].count(j)) ? 1 : basePad;
+            int basePad = ((attempt % 4 == 2) || N > 40) ? 3 : 2;
+            int pad = ((attempt % 4 != 2) && pairedSet[idx].count(j)) ? 1 : basePad;
             if (rectsOverlap(nx, ny, a.w, a.h, b.x, b.y, b.w, b.h, pad)) return false;
         }
         return true;
@@ -561,7 +605,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     };
 
     {
-        std::mt19937_64 rng(0xFB042026ULL + static_cast<uint64_t>(attempt) * 0x9E3779B97F4A7C15ULL);
+        std::mt19937_64 rng(0xFB042026ULL + static_cast<uint64_t>(attempt + settings.synthSeedOffset * 3) * 0x9E3779B97F4A7C15ULL);
         double curE = evalEnergy();
         std::vector<std::pair<int, int>> bestPos(N);
         for (int i = 0; i < N; ++i) bestPos[i] = {macros[i].x, macros[i].y};
@@ -797,6 +841,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         std::string insN;
         bestInserterFor(rate, insN);
 
+        int selfProdBx = -1, selfProdBy = -1;
+        if (!isOutput) {
+            for (int pid : nets[netId].prodPins) {
+                if (pins[pid].macroIdx == mi) {
+                    selfProdBx = pins[pid].beltX;
+                    selfProdBy = pins[pid].beltY;
+                    break;
+                }
+            }
+        }
+
         // Candidate perimeter spots: (score, insX, insY, insDir, beltX, beltY, useLong)
         struct Cand { int score, ix, iy, idir, bx, by; bool useLong; };
         std::vector<Cand> cands;
@@ -858,7 +913,14 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (pFree < 2) return;
                 }
             }
-            int score = (reach > 1 ? 60 : 0) + (owner == netId ? -50 : 0) + (openN < 2 ? 400 : 0) - openN * 12 - freeN * 4;
+            int selfBonus = 0;
+            if (selfProdBx >= 0) {
+                int md = std::abs(bx - selfProdBx) + std::abs(by - selfProdBy);
+                if (md == 0) selfBonus = -1000;
+                else if (md == 1) selfBonus = -500;
+                else if (md == 2) selfBonus = -150;
+            }
+            int score = (reach > 1 ? 60 : 0) + (owner == netId ? -50 : 0) + selfBonus + (openN < 2 ? 400 : 0) - openN * 12 - freeN * 4;
             int idir = isOutput ? opposite(outDir) : outDir; // inserter points at pickup
             cands.push_back({score, ix, iy, idir, bx, by, reach > 1});
         };
@@ -911,7 +973,75 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         }
 
         const double cap = tiers.back().speed * 0.95;
+        const double halfCap = defaultBeltSpeed * 0.45;
+        std::set<std::string> pairedHalfItems;
+        // Half-belt dual-lane pairing for low-rate external raw inputs (cuts belt nets & inserters).
+        {
+            struct ExtCand { std::string item; double rate; int avgY; std::set<int> consSet; };
+            std::vector<ExtCand> cands;
+            for (const auto& [item, req] : byItem) {
+                if (producedItems.count(item) || req.cons.empty()) continue;
+                if (io && (io->imports.count(item) || io->exports.count(item))) continue;
+                double tot = 0.0;
+                int sumY = 0;
+                std::set<int> cs;
+                for (const auto& [mi, r] : req.cons) { tot += r; sumY += macros[mi].y; cs.insert(mi); }
+                if (tot <= halfCap + 1e-9) cands.push_back({item, tot, sumY / static_cast<int>(req.cons.size()), std::move(cs)});
+            }
+            std::vector<bool> used(cands.size(), false);
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (used[i]) continue;
+                int bestJ = -1, bestScore = INT_MIN;
+                for (size_t j = i + 1; j < cands.size(); ++j) {
+                    if (used[j]) continue;
+                    if (cands[i].consSet != cands[j].consSet) continue; // only share half-belt when consumers use both items
+                    int sc = -std::abs(cands[i].avgY - cands[j].avgY);
+                    if (sc > bestScore) { bestScore = sc; bestJ = static_cast<int>(j); }
+                }
+                if (bestJ < 0) continue;
+                used[i] = used[bestJ] = true;
+                const std::string& itemA = cands[i].item;
+                const std::string& itemB = cands[bestJ].item;
+                pairedHalfItems.insert(itemA);
+                pairedHalfItems.insert(itemB);
+                int nid = static_cast<int>(nets.size());
+                Net n;
+                n.id = nid; n.item = itemA; n.itemB = itemB; n.external = true;
+                n.rateA = cands[i].rate; n.rateB = cands[bestJ].rate;
+                nets.push_back(std::move(n));
+                std::map<int, double> mapA, mapB;
+                for (const auto& [mi, r] : byItem[itemA].cons) mapA[mi] += r;
+                for (const auto& [mi, r] : byItem[itemB].cons) mapB[mi] += r;
+                std::set<int> allM;
+                for (const auto& [mi, _] : mapA) allM.insert(mi);
+                for (const auto& [mi, _] : mapB) allM.insert(mi);
+                for (int mi : allM) {
+                    double rA = mapA.count(mi) ? mapA[mi] : 0.0;
+                    double rB = mapB.count(mi) ? mapB[mi] : 0.0;
+                    if (rA > 1e-6 && rB > 1e-6 && rA + rB <= baseInsRate + 1e-9) {
+                        size_t before = pins.size();
+                        if (!findPinForMacro(mi, nid, false, rA + rB)) return fallbackDense("find_half_pin");
+                        int pid = static_cast<int>(before);
+                        nets[nid].consPinsA.push_back(pid);
+                        nets[nid].consPinsB.push_back(pid);
+                    } else {
+                        if (rA > 1e-6) {
+                            size_t before = pins.size();
+                            if (!findPinForMacro(mi, nid, false, rA)) return fallbackDense("find_half_pin");
+                            nets[nid].consPinsA.push_back(static_cast<int>(before));
+                        }
+                        if (rB > 1e-6) {
+                            size_t before = pins.size();
+                            if (!findPinForMacro(mi, nid, false, rB)) return fallbackDense("find_half_pin");
+                            nets[nid].consPinsB.push_back(static_cast<int>(before));
+                        }
+                    }
+                }
+            }
+        }
+
         for (auto& [item, req] : byItem) {
+            if (pairedHalfItems.count(item)) continue;
             bool ext = !producedItems.count(item);
             if (req.cons.empty()) {
                 // Target / unconsumed output: split into buckets <= cap.
@@ -977,8 +1107,38 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     int extYCursor = 0;
     int expYCursor = 0;
     for (auto& net : nets) {
-        net.tier = pickTier(net.external ? net.totalRate : net.totalRate * 2.0);
-        if (net.external && !net.consPins.empty()) {
+        net.tier = !net.itemB.empty() ? pickTier(std::max(net.rateA, net.rateB) * 2.0)
+                                      : pickTier(net.external ? net.totalRate : net.totalRate * 2.0);
+        if (net.external && !net.consPins.empty() && !net.itemB.empty()) {
+            // 3-tile vertical T-merge on West margin: (ex,ey-1) South -> (ex,ey) East <- (ex,ey+1) North
+            int avgY = 0;
+            for (int pid : net.consPins) avgY += pins[pid].beltY;
+            avgY /= static_cast<int>(net.consPins.size());
+            int ex = -3;
+            int ey = std::max(by0 + 3, std::min(by1 - 3, avgY));
+            auto slotFree = [&](int y) {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    if (!inB(ex, y + dy) || !inB(ex - 1, y + dy)) return false;
+                    if (staticOcc[idxB(ex, y + dy)] != 0 || pinOwner[idxB(ex, y + dy)] >= 0) return false;
+                    if (staticOcc[idxB(ex - 1, y + dy)] != 0 || pinOwner[idxB(ex - 1, y + dy)] >= 0) return false;
+                }
+                return true;
+            };
+            int guard = 0;
+            while (guard++ < bh && !slotFree(ey)) {
+                ey = (ey + 3 <= by1 - 3) ? ey + 3 : by0 + 3 + (extYCursor++ % std::max(1, bh - 6));
+            }
+            if (!slotFree(ey)) return fallbackDense("half_ext_pin");
+            pinOwner[idxB(ex, ey)] = net.id;
+            staticOcc[idxB(ex, ey - 1)] = 3;
+            staticOcc[idxB(ex, ey + 1)] = 3;
+            staticOcc[idxB(ex - 1, ey - 1)] = 3;
+            staticOcc[idxB(ex - 1, ey)] = 3;
+            staticOcc[idxB(ex - 1, ey + 1)] = 3;
+            net.extX = ex;
+            net.extY = ey;
+            net.hasExt = true;
+        } else if (net.external && !net.consPins.empty()) {
             // Place external source on West margin, aligned near its consumers' average Y.
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
@@ -1023,8 +1183,19 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // Multi-tier belt weaving: an underground hop of tier T may pass over any
     // obstacle or underground belt of a DIFFERENT tier name!
     const int nNets = static_cast<int>(nets.size());
+    struct RoutedSplitter { std::string name; int x, y, x2, y2, dir; };
     std::vector<std::vector<RoutedTile>> netRoutes(nNets);
+    std::vector<std::vector<RoutedSplitter>> netSplitters(nNets);
     std::vector<std::vector<std::pair<int, int>>> netWaypoints(nNets);
+    auto pinFreeDeg = [&](int x, int y, int ni) {
+        int deg = 0;
+        for (int di = 0; di < 4; ++di) {
+            int nx = x + dxOf(kDirs[di]), ny = y + dyOf(kDirs[di]);
+            if (inB(nx, ny) && staticOcc[idxB(nx, ny)] == 0 && (pinOwner[idxB(nx, ny)] < 0 || pinOwner[idxB(nx, ny)] == ni))
+                ++deg;
+        }
+        return deg;
+    };
     for (int ni = 0; ni < nNets; ++ni) {
         const Net& net = nets[ni];
         std::set<std::pair<int, int>> seen;
@@ -1032,26 +1203,75 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (seen.insert({x, y}).second) netWaypoints[ni].push_back({x, y});
         };
         if (net.hasExt) addWp(net.extX, net.extY);
-        // Nearest-neighbor ordering for producer pins, then consumer pins.
-        auto appendNearest = [&](const std::vector<int>& plist) {
+        // Leaf-aware nearest-neighbor ordering: start tight prodPins first, defer tight consPins to the end.
+        auto appendNearest = [&](const std::vector<int>& plist, bool deferTight) {
             std::vector<std::pair<int, int>> rem;
             for (int pid : plist) rem.push_back({pins[pid].beltX, pins[pid].beltY});
             while (!rem.empty()) {
                 int best = 0;
-                if (!netWaypoints[ni].empty()) {
-                    auto [cx, cy] = netWaypoints[ni].back();
-                    int bestD = INT_MAX;
-                    for (size_t k = 0; k < rem.size(); ++k) {
-                        int d = std::abs(rem[k].first - cx) + std::abs(rem[k].second - cy);
-                        if (d < bestD) { bestD = d; best = static_cast<int>(k); }
+                int bestScore = INT_MAX;
+                for (size_t k = 0; k < rem.size(); ++k) {
+                    int deg = pinFreeDeg(rem[k].first, rem[k].second, ni);
+                    int d = 0;
+                    if (!netWaypoints[ni].empty()) {
+                        auto [cx, cy] = netWaypoints[ni].back();
+                        d = std::abs(rem[k].first - cx) + std::abs(rem[k].second - cy);
                     }
+                    int sc = d;
+                    if (deferTight && deg <= 2) sc += 200;       // put tight consumer pins last as leaves
+                    if (!deferTight && netWaypoints[ni].empty()) sc = deg * 50; // start tightest producer pin first
+                    if (sc < bestScore) { bestScore = sc; best = static_cast<int>(k); }
                 }
                 addWp(rem[best].first, rem[best].second);
                 rem.erase(rem.begin() + best);
             }
         };
-        appendNearest(net.prodPins);
-        appendNearest(net.consPins);
+        bool hasSelfLoop = false;
+        {
+            std::set<int> prodMacros;
+            for (int pid : net.prodPins) prodMacros.insert(pins[pid].macroIdx);
+            for (int pid : net.consPins) {
+                if (prodMacros.count(pins[pid].macroIdx)) { hasSelfLoop = true; break; }
+            }
+        }
+        if (hasSelfLoop) {
+            // Self-loop net (e.g. Biomatter / Kovarex): visit each machine's prodPin then its paired consPin
+            // so the belt visits each machine once instead of traversing the factory twice.
+            std::map<int, std::vector<int>> consByMacro;
+            std::set<int> visitedCons;
+            for (int pid : net.consPins) consByMacro[pins[pid].macroIdx].push_back(pid);
+            std::vector<int> remProd = net.prodPins;
+            while (!remProd.empty()) {
+                int best = 0, bestScore = INT_MAX;
+                for (size_t k = 0; k < remProd.size(); ++k) {
+                    int pid = remProd[k];
+                    int deg = pinFreeDeg(pins[pid].beltX, pins[pid].beltY, ni);
+                    int d = 0;
+                    if (!netWaypoints[ni].empty()) {
+                        auto [cx, cy] = netWaypoints[ni].back();
+                        d = std::abs(pins[pid].beltX - cx) + std::abs(pins[pid].beltY - cy);
+                    }
+                    int sc = netWaypoints[ni].empty() ? (deg * 50) : d;
+                    if (sc < bestScore) { bestScore = sc; best = static_cast<int>(k); }
+                }
+                int pid = remProd[best];
+                remProd.erase(remProd.begin() + best);
+                addWp(pins[pid].beltX, pins[pid].beltY);
+                auto it = consByMacro.find(pins[pid].macroIdx);
+                if (it != consByMacro.end()) {
+                    for (int cpid : it->second) {
+                        addWp(pins[cpid].beltX, pins[cpid].beltY);
+                        visitedCons.insert(cpid);
+                    }
+                }
+            }
+            std::vector<int> remCons;
+            for (int pid : net.consPins) if (!visitedCons.count(pid)) remCons.push_back(pid);
+            appendNearest(remCons, !net.hasExp);
+        } else {
+            appendNearest(net.prodPins, false);
+            appendNearest(net.consPins, !net.hasExp);
+        }
         if (net.hasExp) addWp(net.expX, net.expY);
     }
 
@@ -1073,7 +1293,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         for (int ni = 0; ni < nNets; ++ni) {
             if (ni == skipNet) continue;
             for (const auto& rt : netRoutes[ni]) {
-                if (!inB(rt.x, rt.y)) continue;
+                if (!inB(rt.x, rt.y) || rt.ugType == "split_replaced") continue;
                 int id = idxB(rt.x, rt.y);
                 occCount[id]++;
                 tileNet[id] = ni;
@@ -1086,6 +1306,20 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 }
                 if (rt.ugType != "input") {
                     int fx = rt.x + dxOf(rt.dir), fy = rt.y + dyOf(rt.dir);
+                    if (inB(fx, fy)) {
+                        int fid = idxB(fx, fy);
+                        if (fedByNet[fid] == -1 || fedByNet[fid] == ni) fedByNet[fid] = ni;
+                        else fedByNet[fid] = -2;
+                    }
+                }
+            }
+            for (const auto& sp : netSplitters[ni]) {
+                for (auto [sx, sy] : {std::pair<int,int>{sp.x, sp.y}, std::pair<int,int>{sp.x2, sp.y2}}) {
+                    if (!inB(sx, sy)) continue;
+                    int id = idxB(sx, sy);
+                    occCount[id]++;
+                    tileNet[id] = ni;
+                    int fx = sx + dxOf(sp.dir), fy = sy + dyOf(sp.dir);
                     if (inB(fx, fy)) {
                         int fid = idxB(fx, fy);
                         if (fedByNet[fid] == -1 || fedByNet[fid] == ni) fedByNet[fid] = ni;
@@ -1175,6 +1409,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             for (int ndi = 0; ndi < 4; ++ndi) {
                 int nd = kDirs[ndi];
                 if (isH && nd != curD) continue;
+                if (!nets[ni].itemB.empty() && nets[ni].hasExt && x == nets[ni].extX && y == nets[ni].extY && nd != Direction::East) continue;
                 if (nd == opposite(curD) && !(x == sx && y == sy)) continue;
                 int nx = x + dxOf(nd), ny = y + dyOf(nd);
                 bool isGoal = (nx == gx && ny == gy);
@@ -1311,13 +1546,53 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
             rebuildBoardMaps(ni);
             std::vector<RoutedTile> fullRoute;
+            std::vector<RoutedSplitter> curSplitters;
             std::set<std::pair<int, int>> selfUsed;
+            const size_t prodEndIdx = (nets[ni].hasExt ? 1 : 0) + nets[ni].prodPins.size();
             bool ok = true;
             for (size_t wi = 0; wi + 1 < wps.size(); ++wi) {
                 std::vector<RoutedTile> seg;
                 int sDir = 0, eDir = 0;
+                bool branched = false;
                 if (!routeSegment(ni, iter, wps[wi].first, wps[wi].second, wps[wi + 1].first, wps[wi + 1].second,
                                   selfUsed, seg, sDir, eDir)) {
+                    // Steiner splitter fallback: if chaining from wps[wi] is boxed in (consumer segment),
+                    // branch with a 1x2 splitter from a free straight tile earlier in fullRoute!
+                    if (wi + 1 >= prodEndIdx && !fullRoute.empty()) {
+                        for (size_t ri = 1; ri + 1 < fullRoute.size() && !branched; ++ri) {
+                            const RoutedTile& rt = fullRoute[ri];
+                            if (!rt.ugType.empty() || rt.isPin) continue;
+                            if (fullRoute[ri - 1].ugType == "input" || fullRoute[ri - 1].dir != rt.dir) continue;
+                            int perps[2] = {
+                                (rt.dir == Direction::East || rt.dir == Direction::West) ? Direction::South : Direction::East,
+                                (rt.dir == Direction::East || rt.dir == Direction::West) ? Direction::North : Direction::West
+                            };
+                            for (int perpDir : perps) {
+                                int sx2 = rt.x + dxOf(perpDir), sy2 = rt.y + dyOf(perpDir);
+                                int ox = sx2 + dxOf(rt.dir), oy = sy2 + dyOf(rt.dir);
+                                if (!inB(sx2, sy2) || !inB(ox, oy)) continue;
+                                if (staticOcc[idxB(sx2, sy2)] != 0 || pinOwner[idxB(sx2, sy2)] >= 0 || selfUsed.count({sx2, sy2})) continue;
+                                if (staticOcc[idxB(ox, oy)] != 0 || (pinOwner[idxB(ox, oy)] >= 0 && pinOwner[idxB(ox, oy)] != ni) || selfUsed.count({ox, oy})) continue;
+                                std::set<std::pair<int, int>> tmpUsed = selfUsed;
+                                tmpUsed.insert({sx2, sy2});
+                                seg.clear();
+                                if (routeSegment(ni, iter, ox, oy, wps[wi + 1].first, wps[wi + 1].second, tmpUsed, seg, sDir, eDir)) {
+                                    std::string splName = nets[ni].tier.belt;
+                                    size_t p = splName.find("transport-belt");
+                                    if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
+                                    curSplitters.push_back({splName, rt.x, rt.y, sx2, sy2, rt.dir});
+                                    fullRoute[ri].ugType = "split_replaced";
+                                    selfUsed.insert({sx2, sy2});
+                                    if (!fullRoute.empty() && fullRoute.back().ugType.empty()) {
+                                        fullRoute.back().dir = safeTerminalDir(ni, fullRoute.back().x, fullRoute.back().y, fullRoute.back().dir);
+                                    }
+                                    branched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!branched) {
                     if (synthDbg) {
                         std::cerr << "SYNTH_SEG_FAIL iter=" << iter << " net=" << nets[ni].item
                                   << " (" << wps[wi].first << "," << wps[wi].second << ")->("
@@ -1339,8 +1614,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     }
                     ok = false;
                     break;
+                    }
                 }
-                if (wi > 0 && !fullRoute.empty()) {
+                if (wi > 0 && !branched && !fullRoute.empty()) {
                     // Merge junction tile: update previous segment's last tile direction to match next segment's start.
                     fullRoute.back().dir = seg.front().dir;
                     if (!seg.front().ugType.empty()) {
@@ -1364,6 +1640,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                      : safeTerminalDir(ni, fullRoute.back().x, fullRoute.back().y, fullRoute.back().dir);
             }
             netRoutes[ni] = std::move(fullRoute);
+            netSplitters[ni] = std::move(curSplitters);
         }
         if (!allBuilt) break;
 
@@ -1374,6 +1651,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             const auto& route = netRoutes[ni];
             for (size_t ri = 0; ri < route.size(); ++ri) {
                 const auto& rt = route[ri];
+                if (rt.ugType == "split_replaced") continue;
                 int id = idxB(rt.x, rt.y);
                 if (occCount[id] > 1) {
                     histCost[id] += 5;
@@ -1421,13 +1699,23 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // guarantees zero broken underground chains or cross-net leaks.
     {
         std::map<std::pair<int, int>, const RoutedTile*> beltAt;
+        std::map<std::pair<int, int>, const RoutedSplitter*> splAt;
         std::map<std::pair<int, int>, int> ownerAt;
-        for (int ni = 0; ni < nNets; ++ni)
+        for (int ni = 0; ni < nNets; ++ni) {
             for (const auto& rt : netRoutes[ni]) {
-                if (beltAt.count({rt.x, rt.y})) return fallbackDense("belt_overlap");
+                if (rt.ugType == "split_replaced") continue;
+                if (beltAt.count({rt.x, rt.y}) || splAt.count({rt.x, rt.y})) return fallbackDense("belt_overlap");
                 beltAt[{rt.x, rt.y}] = &rt;
                 ownerAt[{rt.x, rt.y}] = ni;
             }
+            for (const auto& sp : netSplitters[ni]) {
+                for (auto pt : {std::pair<int,int>{sp.x, sp.y}, std::pair<int,int>{sp.x2, sp.y2}}) {
+                    if (beltAt.count(pt) || splAt.count(pt)) return fallbackDense("belt_overlap");
+                    splAt[pt] = &sp;
+                    ownerAt[pt] = ni;
+                }
+            }
+        }
         auto ugMaxOf = [&](const std::string& nm) {
             for (const auto& t : tiers) if (t.underground == nm) return t.ugMax;
             return 5;
@@ -1440,6 +1728,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             while (!q.empty()) {
                 auto cur = q.front(); q.pop();
                 if (!vis.insert(cur).second) continue;
+                auto sit = splAt.find(cur);
+                if (sit != splAt.end()) {
+                    if (ownerAt[cur] != ni) return fallbackDense("cross_net_leak");
+                    const RoutedSplitter* sp = sit->second;
+                    int dx = dxOf(sp->dir), dy = dyOf(sp->dir);
+                    for (auto pt : {std::pair<int,int>{sp->x, sp->y}, std::pair<int,int>{sp->x2, sp->y2}}) {
+                        std::pair<int, int> nxt = {pt.first + dx, pt.second + dy};
+                        if (beltAt.count(nxt) || splAt.count(nxt)) q.push(nxt);
+                    }
+                    continue;
+                }
                 auto it = beltAt.find(cur);
                 if (it == beltAt.end()) continue;
                 const RoutedTile* rt = it->second;
@@ -1461,6 +1760,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (nit != beltAt.end()) {
                         const RoutedTile* nt = nit->second;
                         if (nt->ugType.empty() || (nt->ugType == "input" && nt->dir == rt->dir)) q.push(nxt);
+                    } else if (splAt.count(nxt)) {
+                        q.push(nxt);
                     }
                 }
             }
@@ -1476,9 +1777,14 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         const PipeNames pipes = pipesFor(settings.surface);
         // Mark all placed belts as occupied for pipe routing (pipes can hop over them with pipe-to-ground!).
         std::vector<unsigned char> pipeOcc = staticOcc;
-        for (int ni = 0; ni < nNets; ++ni)
+        for (int ni = 0; ni < nNets; ++ni) {
             for (const auto& rt : netRoutes[ni])
-                if (inB(rt.x, rt.y)) pipeOcc[idxB(rt.x, rt.y)] = 5;
+                if (rt.ugType != "split_replaced" && inB(rt.x, rt.y)) pipeOcc[idxB(rt.x, rt.y)] = 5;
+            for (const auto& sp : netSplitters[ni]) {
+                if (inB(sp.x, sp.y)) pipeOcc[idxB(sp.x, sp.y)] = 5;
+                if (inB(sp.x2, sp.y2)) pipeOcc[idxB(sp.x2, sp.y2)] = 5;
+            }
+        }
 
         // Assign external fluid sources on the West edge.
         for (auto& fn : fluidNets) {
@@ -1504,7 +1810,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 int avgY = 0;
                 for (const auto& s : fn.sources) avgY += s.second;
                 avgY /= static_cast<int>(fn.sources.size());
-                int ox = maxX + 2, oy = std::max(by0 + 2, std::min(by1 - 2, avgY));
+                int ox = std::max(maxX + 2, bx1 - 3), oy = std::max(by0 + 2, std::min(by1 - 2, avgY));
                 int guard = 0;
                 while (guard++ < bh && (!inB(ox, oy) || pipeOcc[idxB(ox, oy)] != 0 ||
                                         (inB(ox, oy - 1) && fluidPinOwner[idxB(ox, oy - 1)] >= 0) ||
@@ -1515,7 +1821,14 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 fn.expX = ox; fn.expY = oy; fn.hasExp = true;
                 fn.sinks.push_back({ox, oy});
                 pipeOcc[idxB(ox, oy)] = 4;
-                if (inB(ox + 1, oy)) pipeOcc[idxB(ox + 1, oy)] = 3;
+                if (inB(ox + 1, oy)) {
+                    pipeOcc[idxB(ox + 1, oy)] = 3;
+                    staticOcc[idxB(ox + 1, oy)] = 3;
+                }
+                if (inB(ox + 2, oy)) {
+                    pipeOcc[idxB(ox + 2, oy)] = 3;
+                    staticOcc[idxB(ox + 2, oy)] = 3;
+                }
                 fluidPinOwner[idxB(ox, oy)] = fn.id;
             }
         }
@@ -1748,6 +2061,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     for (int ni = 0; ni < nNets; ++ni) {
         const Net& net = nets[ni];
         for (const auto& rt : netRoutes[ni]) {
+            if (rt.ugType == "split_replaced") continue;
             BlueprintEntity e;
             e.name = rt.name;
             e.x = rt.x + 0.5;
@@ -1756,7 +2070,31 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             e.undergroundType = rt.ugType;
             emit(e, rt.x, rt.y, 1, 1);
         }
-        if (net.hasExt) {
+        for (const auto& sp : netSplitters[ni]) {
+            BlueprintEntity e;
+            e.name = sp.name;
+            e.x = (sp.x + sp.x2) / 2.0 + 0.5;
+            e.y = (sp.y + sp.y2) / 2.0 + 0.5;
+            e.direction = sp.dir;
+            emit(e, std::min(sp.x, sp.x2), std::min(sp.y, sp.y2), sp.x == sp.x2 ? 1 : 2, sp.y == sp.y2 ? 1 : 2);
+        }
+        if (net.hasExt && !net.itemB.empty()) {
+            // Emit T-merge feeder belts (North -> South, South -> North) + labels + LayoutMerge
+            auto emitFeeder = [&](int fx, int fy, int fdir, const std::string& it, double rate) {
+                BlueprintEntity fb;
+                fb.name = net.tier.belt; fb.x = fx + 0.5; fb.y = fy + 0.5; fb.direction = fdir;
+                emit(fb, fx, fy, 1, 1);
+                BlueprintEntity lbl;
+                lbl.name = "display-panel"; lbl.x = (fx - 1) + 0.5; lbl.y = fy + 0.5; lbl.direction = Direction::North;
+                char buf[64];
+                snprintf(buf, sizeof(buf), "%s %.1f/s", getItemName(it).c_str(), rate);
+                lbl.text = buf; lbl.iconName = stripPrefix(it); lbl.iconType = "item";
+                emit(lbl, fx - 1, fy, 1, 1);
+            };
+            emitFeeder(net.extX, net.extY - 1, Direction::South, net.item, net.rateA);
+            emitFeeder(net.extX, net.extY + 1, Direction::North, net.itemB, net.rateB);
+            info.merges.push_back({{net.extX, net.extY}, net.item, net.itemB});
+        } else if (net.hasExt) {
             if (io && io->imports.count(net.item)) {
                 info.ports.push_back({net.item, false, true, net.extX - 1, net.extY, net.tier.belt, net.tier.underground});
             } else {
@@ -1776,7 +2114,14 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         if (net.hasExp) {
             info.ports.push_back({net.item, false, false, net.expX + 1, net.expY, net.tier.belt, net.tier.underground});
         }
-        if (!netWaypoints[ni].empty() && (!net.consPins.empty() || net.hasExt || net.hasExp)) {
+        if (!net.itemB.empty() && net.hasExt) {
+            LayoutConnection cA{net.item, true, {net.extX, net.extY - 1}, {}};
+            for (int pid : net.consPinsA) cA.to.push_back({pins[pid].beltX, pins[pid].beltY});
+            info.connections.push_back(std::move(cA));
+            LayoutConnection cB{net.itemB, true, {net.extX, net.extY + 1}, {}};
+            for (int pid : net.consPinsB) cB.to.push_back({pins[pid].beltX, pins[pid].beltY});
+            info.connections.push_back(std::move(cB));
+        } else if (!netWaypoints[ni].empty() && (!net.consPins.empty() || net.hasExt || net.hasExp)) {
             LayoutConnection conn;
             conn.itemId = net.item;
             conn.external = net.external;
@@ -1832,6 +2177,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         finishLayout(info, finSettings);
         if (info.overlaps > 0) return fallbackDense("finish_overlaps");
     }
+    info.layoutBadge = (attempt == 0) ? "2D Synthesized"
+                                      : ("2D Synthesized (retry " + std::to_string(attempt) + ")");
     return info;
 }
 
@@ -1843,8 +2190,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         if (synthDbg && why && *why) std::cerr << "HIER_FALLBACK: " << why << std::endl;
         GlobalSettings fb = settings;
         fb.layoutMode = 2;
-        if (fb.squareFold) return foldLayout(stages, machineSelections, fb);
-        return layoutBest(stages, machineSelections, fb, nullptr, true);
+        LayoutInfo fbInfo = fb.squareFold ? foldLayout(stages, machineSelections, fb)
+                                          : layoutBest(stages, machineSelections, fb, nullptr, true);
+        fbInfo.layoutFallback = true;
+        fbInfo.layoutBadge = std::string("Dense fallback") + (why && *why ? " (" + std::string(why) + ")" : "");
+        return fbInfo;
     };
     if (stages.empty()) return fallbackDense();
 
@@ -1921,10 +2271,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     double totalArea = 0.0;
     int maxBlockW = 0;
+    int synthClusters2D = 0;
     for (int ci = 0; ci < nClust; ++ci) {
         LayoutInfo li = synthLayoutCore(clusters[ci], machineSelections, settings, &ios[ci], false);
         if (!li.error.empty() || li.entities.empty() || li.overlaps > 0) {
             li = layoutBest(clusters[ci], machineSelections, denseCluster, &ios[ci], false);
+        } else {
+            ++synthClusters2D;
         }
         if (!li.error.empty() || li.entities.empty() || li.overlaps > 0) return fallbackDense("cluster_build_fail");
 
@@ -2102,9 +2455,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             ugMaxMap[el.key()] = el.value().get<int>();
     const PipeNames pipes = pipesFor(settings.surface);
 
-    // Pair each import port with its producing export port.
-    std::map<std::string, GlobalPort> expByItem;
-    for (const auto& gp : exportsList) expByItem[gp.port.item] = gp;
+    // Pair each import port with its producing export port(s) (supports multi-belt exports).
+    std::map<std::string, std::vector<GlobalPort>> expByItem;
+    for (const auto& gp : exportsList) expByItem[gp.port.item].push_back(gp);
 
     // Group imports by item so multi-consumer items can share/chain or route sequentially.
     std::map<std::string, std::vector<GlobalPort>> impsByItem;
@@ -2143,22 +2496,23 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     for (const auto& [item, imps] : impsByItem) {
         auto eit = expByItem.find(item);
-        if (eit == expByItem.end()) {
+        if (eit == expByItem.end() || eit->second.empty()) {
             if (synthDbg) std::cerr << "HIER_MISSING_EXP: " << item << std::endl;
             return fallbackDense("missing_exp");
         }
-        const LayoutPort& ep = eit->second.port;
-        int myFluidId = ep.fluid ? (++curFluidId) : -1;
+        const auto& exps = eit->second;
+        int myFluidId = exps[0].port.fluid ? (++curFluidId) : -1;
 
-        // Route from ep (export port, arrives East) to each import port ip (must enter East).
-        // For multiple consumers, branch with a 1x2 splitter from a free straight tile on the first route.
+        // Route from export port(s) to each import port ip (allowing N/S/W direct entry turning East into ip).
+        // When there are more consumers than export ports, branch with a 1x2 splitter from a free straight tile.
         struct BeltNode { int x, y, dir; size_t entIdx; };
         std::vector<BeltNode> placedStraight;
         for (size_t ii = 0; ii < imps.size(); ++ii) {
+            const LayoutPort& ep = exps[std::min(ii, exps.size() - 1)].port;
             const LayoutPort& ip = imps[ii].port;
             int sx = ep.x, sy = ep.y, startDir = findDirAt(ep.x, ep.y, Direction::East);
             bool startOccupied = (board.f(sx, sy) & fbpg::RouterBoard::Occupied) != 0;
-            if (ii > 0 && !ep.fluid) {
+            if (ii >= exps.size() && !ep.fluid) {
                 bool branched = false;
                 for (size_t bi = 0; bi < placedStraight.size() && !branched; ++bi) {
                     const BeltNode& bn = placedStraight[bi];
@@ -2189,6 +2543,39 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         placedStraight.erase(placedStraight.begin() + bi);
                         branched = true;
                         break;
+                    }
+                }
+                if (!branched) {
+                    // Fallback: try placing a 1x2 splitter directly on an existing straight surface belt
+                    // at/near ep (e.g. when ii==0 went straight into an underground belt with 0 straight tiles).
+                    for (size_t ei = 0; ei < combined.entities.size() && !branched; ++ei) {
+                        const auto& ce = combined.entities[ei];
+                        const auto& cf = combined.footprints[ei];
+                        if (cf[2] != 1 || cf[3] != 1) continue;
+                        if (cf[0] != ep.x || cf[1] != ep.y) continue;
+                        if (!ce.undergroundType.empty() || ce.name.find("transport-belt") == std::string::npos) continue;
+                        if (ce.direction != Direction::East) continue;
+                        for (int perpDir : {Direction::South, Direction::North}) {
+                            int sx2 = ep.x + fbpg::dxOf(perpDir), sy2 = ep.y + fbpg::dyOf(perpDir);
+                            int outX = sx2 + 1, outY = sy2;
+                            if (!board.in(sx2, sy2) || !board.in(outX, outY)) continue;
+                            if (board.f(sx2, sy2) != 0 || board.f(outX, outY) != 0) continue;
+                            if (allPortTiles.count({sx2, sy2}) || allPortTiles.count({outX, outY})) continue;
+                            if (reservedApproach.count({sx2, sy2}) || reservedApproach.count({outX, outY})) continue;
+                            std::string splName = ep.belt.empty() ? "splitter" : ep.belt;
+                            size_t p = splName.find("transport-belt");
+                            if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
+                            BlueprintEntity& se = combined.entities[ei];
+                            se.name = splName;
+                            se.x = (ep.x + sx2) / 2.0 + 0.5;
+                            se.y = (ep.y + sy2) / 2.0 + 0.5;
+                            combined.footprints[ei] = {std::min(ep.x, sx2), std::min(ep.y, sy2), 1, 2};
+                            board.addEntity(se, combined.footprints[ei]);
+                            sx = outX; sy = outY; startDir = Direction::East;
+                            startOccupied = false;
+                            branched = true;
+                            break;
+                        }
                     }
                 }
                 if (!branched) {
@@ -2235,7 +2622,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             if (!board.in(nx, ny)) continue;
                             int nid = board.at(nx, ny);
                             if (hierPipeFluid[nid] >= 0 && hierPipeFluid[nid] != myFluidId) {
-                                if (isEnd && hierPipeFluid[nid] == 999999) continue; // connect to own cluster port pipe
+                                bool neighIsEnd = (nx == sx && ny == sy) || (nx == gx && ny == gy);
+                                if ((isEnd || neighIsEnd) && hierPipeFluid[nid] == 999999) continue; // connect to own cluster port pipe
                                 int ugd = board.ugDir[nid];
                                 if (board.ugName[nid] < 0 || ugd == fbpg::opposite(fbpg::kDirs[di])) return false;
                             }
@@ -2367,14 +2755,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 int s0 = sid(sx, sy, fbpg::dirIndex(startDir), 0);
                 gCost[s0] = 0;
                 pq.push({10 * (std::abs(gx - sx) + std::abs(gy - sy)), s0});
-                int goalS = sid(gx, gy, fbpg::dirIndex(Direction::East), 0);
+                int bestGoalS = -1;
                 bool found = false;
                 int exp = 0;
                 while (!pq.empty() && exp < 400000) {
                     auto [f, s] = pq.top(); pq.pop();
-                    if (s == goalS) { found = true; break; }
                     int isH = s & 1, di = (s >> 1) & 3, cell = s >> 3;
                     int x = board.x0 + (cell % board.w), y = board.y0 + (cell / board.w);
+                    if (x == gx && y == gy && !isH && fbpg::kDirs[di] != Direction::West) {
+                        bestGoalS = s; found = true; break;
+                    }
                     if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gCost[s]) continue;
                     ++exp;
                     int curD = fbpg::kDirs[di];
@@ -2393,7 +2783,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         }
                         if (board.f(nx, ny) & (fbpg::RouterBoard::Occupied | fbpg::RouterBoard::FedInto | fbpg::RouterBoard::Grabbed))
                             continue;
-                        if (nx == gx && ny == gy && nd != Direction::East) continue;
+                        if (nx == gx && ny == gy && nd == Direction::West) continue;
                         {
                             bool onPath = false;
                             int p = s;
@@ -2485,7 +2875,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 }
                 struct Step { int x, y, dir, h; };
                 std::vector<Step> rev;
-                for (int cur = goalS; cur >= 0; cur = parent[cur]) {
+                for (int cur = bestGoalS; cur >= 0; cur = parent[cur]) {
                     int isH = cur & 1, di = (cur >> 1) & 3, cell = cur >> 3;
                     rev.push_back({board.x0 + (cell % board.w), board.y0 + (cell / board.w), fbpg::kDirs[di], isH});
                 }
@@ -2525,5 +2915,6 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     finishLayout(combined, settings);
     if (combined.overlaps > 0) return fallbackDense("combined_overlaps");
+    combined.layoutBadge = "Hierarchical 2D (" + std::to_string(synthClusters2D) + "/" + std::to_string(nClust) + " clusters 2D)";
     return combined;
 }

@@ -451,3 +451,59 @@ std::string DataProcessor::compressAndEncode(const nlohmann::json& blueprintJson
     QByteArray base64Data = compressedData.toBase64();
     return "0" + std::string(base64Data.constData(), base64Data.size());
 }
+
+std::string DataProcessor::encodeBlueprintBook(const std::vector<std::pair<std::string, std::string>>& entries,
+                                               const std::string& bookLabel) const {
+    if (entries.empty()) return "";
+    json blueprintsArr = json::array();
+    uint64_t version = 562949956894720ULL;
+    bool gotVersion = false;
+    int index = 0;
+
+    for (const auto& [label, bpStr] : entries) {
+        if (bpStr.size() < 2 || bpStr[0] != '0') continue;
+        QByteArray b64 = QByteArray::fromRawData(bpStr.data() + 1, static_cast<qsizetype>(bpStr.size() - 1));
+        QByteArray raw = QByteArray::fromBase64(b64);
+        if (raw.isEmpty()) continue;
+
+        z_stream zs;
+        memset(&zs, 0, sizeof(zs));
+        if (inflateInit(&zs) != Z_OK) continue;
+        zs.next_in = reinterpret_cast<Bytef*>(raw.data());
+        zs.avail_in = static_cast<uInt>(raw.size());
+        char outbuf[32768];
+        std::string inflated;
+        int ret;
+        do {
+            zs.next_out = reinterpret_cast<Bytef*>(outbuf);
+            zs.avail_out = sizeof(outbuf);
+            ret = inflate(&zs, 0);
+            if (inflated.size() < zs.total_out)
+                inflated.append(outbuf, zs.total_out - inflated.size());
+        } while (ret == Z_OK);
+        inflateEnd(&zs);
+        if (ret != Z_STREAM_END) continue;
+
+        json parsed = json::parse(inflated, nullptr, false);
+        if (parsed.is_discarded() || !parsed.contains("blueprint") || !parsed["blueprint"].is_object()) continue;
+        if (!gotVersion && parsed["blueprint"].contains("version") && parsed["blueprint"]["version"].is_number_unsigned()) {
+            version = parsed["blueprint"]["version"].get<uint64_t>();
+            gotVersion = true;
+        }
+        if (!label.empty()) parsed["blueprint"]["label"] = label;
+        parsed["index"] = index++;
+        blueprintsArr.push_back(std::move(parsed));
+    }
+    if (blueprintsArr.empty()) return "";
+
+    json book = {
+        {"blueprint_book", {
+            {"item", "blueprint-book"},
+            {"label", bookLabel.empty() ? "FBPG Blueprint Book" : bookLabel},
+            {"blueprints", std::move(blueprintsArr)},
+            {"active_index", 0},
+            {"version", version}
+        }}
+    };
+    return compressAndEncode(book);
+}
