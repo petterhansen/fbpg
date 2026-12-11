@@ -317,9 +317,20 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
         if (finish && l.error.empty()) finishLayout(l, settings);
         return l;
     };
+    // Stacked stages whose bus rows cannot be ordered are laid out again unstacked.
+    auto generate = [&](const GlobalSettings& s0, bool chains, int pitch) {
+        GlobalSettings s = s0;
+        for (int round = 0;; ++round) {
+            LayoutInfo l = generateLayout(stages, machineSelections, s, chains, pitch, false, io);
+            bool again = false;
+            for (const auto& w : l.warnings)
+                if (w.rfind("internal: unstack ", 0) == 0) again |= s.noStack.insert(w.substr(18)).second;
+            if (!again || round >= 8) return l;
+        }
+    };
     auto build = [&](bool chains) {
         if (settings.layoutMode >= 1 && settings.layoutMode != 3 && !std::getenv("FBPG_PITCH2")) {
-            LayoutInfo tight = generateLayout(stages, machineSelections, settings, chains, 1, false, io);
+            LayoutInfo tight = generate(settings, chains, 1);
             bool ok = tight.error.empty() && tight.overlaps == 0;
             for (const auto& w : tight.warnings)
                 if (w.rfind("internal:", 0) == 0) {
@@ -329,7 +340,7 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
             if (tight.overlaps && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 overlaps " << tight.overlaps << std::endl;
             if (ok) return tight;
         }
-        LayoutInfo res = generateLayout(stages, machineSelections, settings, chains, 2, false, io);
+        LayoutInfo res = generate(settings, chains, 2);
         if (settings.layoutMode == 3) {
             bool ok = res.error.empty() && res.overlaps == 0;
             for (const auto& w : res.warnings)
@@ -337,7 +348,7 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
             if (!ok) {
                 GlobalSettings fb = settings;
                 fb.layoutMode = 2;
-                return generateLayout(stages, machineSelections, fb, chains, 2, false, io);
+                return generate(fb, chains, 2);
             }
         }
         return res;
@@ -1525,6 +1536,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         // Track 2: Skyline vertical stacking of short single-input solid stages above the previous short stage.
         if (settings.layoutMode >= 1 && !io && bi > 0 && !b.southSide && !b.chainPrev && !b.chainNext &&
+            !settings.noStack.count(b.stage->itemId) &&
             !b.mirror && !b.pairedWithPrev && b.fluidPorts.empty() && b.mixedCount() == 0 &&
             b.groups.size() == 1 && b.solidOutput) {
             const Block& prev = blocks[bi - 1];
@@ -1532,6 +1544,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                           !prev.mirror && !prev.pairedWithPrev && prev.fluidPorts.empty() && prev.mixedCount() == 0 &&
                           prev.w == b.w && prev.groups.size() == 1 && prev.solidOutput && prev.outNear &&
                           !consumes(b, prev.stage->itemId) &&
+                          // both outputs turn onto bus rows (see the row order below)
+                          itemRow.count(b.stage->itemId) && itemRow.count(prev.stage->itemId) &&
                           prev.spanH() + 2 + b.spanH() <= estNorthMaxH;
             if (prevOk) {
                 int bRow = itemRow.count(b.groups[0][0]) ? itemRow[b.groups[0][0]] : -1;
@@ -2155,6 +2169,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if ((row.drain && !row.drainDown) || row.exportRight) span(r, rightEdge + 1);
         }
         std::vector<std::vector<int>> above(n); // rows that must be on a smaller track
+        struct StackRows { int lower, upper; std::string item; }; // stacked pairs' output rows
+        std::vector<StackRows> stackRows;
         for (int r = 0; r < n; ++r) {
             if (!rows[r].mixed) continue;
             above[r].push_back(itemRow[rows[r].itemX]);
@@ -2169,6 +2185,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (size_t i = 1; i < fed.size(); ++i) above[fed[i]].push_back(fed[i - 1]);
             if (b.stackedOnPrev && !b.groupRow.empty() && !blocks[bi - 1].groupRow.empty()) {
                 above[blocks[bi - 1].groupRow[0]].push_back(b.groupRow[0]);
+                // The lower stage's Out (left) turns east under the stacked stage's
+                // Out (right), which must already have turned onto its row.
+                auto po = itemRow.find(blocks[bi - 1].stage->itemId), so = itemRow.find(b.stage->itemId);
+                if (po != itemRow.end() && so != itemRow.end()) {
+                    above[po->second].push_back(so->second);
+                    stackRows.push_back({po->second, so->second, b.stage->itemId});
+                }
             }
         }
         // Imported rows keep the strip above's export order where they can:
@@ -2193,6 +2216,28 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::sort(rowOrder.begin(), rowOrder.end(), [&](int a, int b) {
             return rowOrderKey[a] != rowOrderKey[b] ? rowOrderKey[a] < rowOrderKey[b] : a < b;
         });
+        // A row's track counts only the rows above it that already have one, so
+        // place rows after those (stable; on a cycle the earliest goes first).
+        {
+            std::vector<int> ordered;
+            std::vector<char> placed(n, 0);
+            ordered.reserve(n);
+            while (static_cast<int>(ordered.size()) < n) {
+                int pick = -1, first = -1;
+                for (int r : rowOrder) {
+                    if (placed[r]) continue;
+                    if (first < 0) first = r;
+                    bool ready = true;
+                    for (int a : above[r])
+                        if (a >= 0 && a != r && !placed[a]) { ready = false; break; }
+                    if (ready) { pick = r; break; }
+                }
+                if (pick < 0) pick = first;
+                placed[pick] = 1;
+                ordered.push_back(pick);
+            }
+            rowOrder = std::move(ordered);
+        }
         for (int pass = 0; pass < 2; ++pass) { // belts first, then pipes below them
             for (int r : rowOrder) {
                 if (rows[r].fluid != (pass == 1)) continue;
@@ -2230,6 +2275,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         }
         for (const auto& [x, r] : mergeRows) info.merges.push_back({{x, rowY(r)}, rows[r].itemX, rows[r].itemY});
+        // A stacked pair whose rows could not be ordered (the other rows' order
+        // forbids it) would cross Out columns: layoutBest lays out again
+        // without stacking that stage.
+        for (const auto& sr : stackRows)
+            if (rows[sr.lower].start != INT_MIN && rows[sr.upper].start != INT_MIN && track[sr.upper] >= track[sr.lower])
+                info.warnings.push_back("internal: unstack " + sr.item);
     }
     int busBottom = busTop; // first tile below the last track
     for (size_t r = 0; r < rows.size(); ++r)
@@ -2513,7 +2564,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 // Still too slow next to Out: one loader (K2) unloads the machine
                 // straight onto the belt, as fast as the belt.
                 if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001 && b.outNear && feeds[i].pickX == b.outX() &&
-                    !outLoader.empty()) {
+                    feeds[i].dir == (b.mirror ? Direction::East : Direction::West) && !outLoader.empty()) { // not a self-loop input
                     feeds[i].name = outLoader;
                     feeds[i].perInserter = outLoaderRate;
                     n[i] = 1;
@@ -3009,6 +3060,15 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (it != itemRow.end() && rows[it->second].fromProducer) continue;
         if (b.southSide) column(pickTier(b.outputRate * 2.0).belt, b.outX(), busBottom + 1, b.top + b.spanH() - 1, Direction::North);
         else column(pickTier(b.outputRate * 2.0).belt, b.outX(), b.top, busTop - 1, Direction::South);
+        // A recipe that takes some of its product back picks it off this column:
+        // declare what the column carries.
+        if (b.recipe && b.recipe->contains("in") && (*b.recipe)["in"].contains(b.stage->itemId)) {
+            LayoutConnection conn;
+            conn.itemId = b.stage->itemId;
+            conn.from = b.southSide ? std::make_pair(b.outX(), b.top + b.spanH() - 1) : std::make_pair(b.outX(), b.top);
+            conn.to.push_back(b.southSide ? std::make_pair(b.outX(), busBottom + 1) : std::make_pair(b.outX(), busTop - 1));
+            info.connections.push_back(conn);
+        }
     }
 
     lap("layout");

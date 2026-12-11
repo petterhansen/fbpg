@@ -5,6 +5,7 @@
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
 #include <functional>
 #include <nlohmann/json.hpp>
 
@@ -302,6 +303,7 @@ struct GlobalSettings {
     std::string defaultBeacon;       // beacon item id (e.g. "item-beacon")
     std::string defaultBeaconModule; // module item id for beacons (e.g. "item-speed-module-3")
     Surface surface = Surface::Planet; // space: space belts and pipes, scaffolding tiles under the layout
+    std::set<std::string> noStack; // internal: stages the layout must not stack (their bus rows conflict)
     int rotation = 0;        // 0=0°, 1=90° CW, 2=180°, 3=270° CW
     int synthSeedOffset = 0; // Mode 4 re-roll seed offset
     double synthTimeBudget = 12.0; // Mode 4 max search time (seconds)

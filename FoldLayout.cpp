@@ -933,7 +933,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 } else if (!c.external && !origin.count(c.itemId)) {
                     origin[c.itemId] = c.from;
                 }
-                if (!c.to.empty()) out.connections.push_back(c);
+                out.connections.push_back(c); // also with no consumer here: says what the belt carries
             }
         return out;
     };
