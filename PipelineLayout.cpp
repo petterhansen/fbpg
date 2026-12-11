@@ -2725,19 +2725,36 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         }
         auto allocate = [&](std::vector<Feed>& feeds, int slots) {
-            std::vector<int> n(feeds.size(), 1);
-            int used = static_cast<int>(feeds.size());
-            while (used < slots) { // give a free slot to the feed that is shortest of capacity
-                int worst = -1;
-                double worstRatio = 1.0;
-                for (size_t i = 0; i < feeds.size(); ++i) {
-                    double ratio = feeds[i].rate / (n[i] * feeds[i].perInserter);
-                    if (ratio > worstRatio) { worstRatio = ratio; worst = static_cast<int>(i); }
+            // Free slots go to the feed shortest of capacity, counting each inserter
+            // at its own speed, so slow inserters are used where they are enough. If
+            // a feed still cannot keep up after the upgrade to faster ones below,
+            // the slots are shared out again counting each feed at the fastest tier
+            // it may be upgraded to: one feed taking slots that faster inserters
+            // would not need can leave another without enough.
+            auto fastest = [&](const Feed& f) {
+                double best = f.perInserter;
+                for (const auto& t : f.name == longInserterName ? fasterLong : fasterNormal) best = std::max(best, t.second);
+                return best;
+            };
+            auto share = [&](bool atFastest) {
+                std::vector<int> n(feeds.size(), 1);
+                int used = static_cast<int>(feeds.size());
+                while (used < slots) {
+                    int worst = -1;
+                    double worstRatio = 1.0;
+                    for (size_t i = 0; i < feeds.size(); ++i) {
+                        double ratio = feeds[i].rate / (n[i] * (atFastest ? fastest(feeds[i]) : feeds[i].perInserter));
+                        if (ratio > worstRatio) { worstRatio = ratio; worst = static_cast<int>(i); }
+                    }
+                    if (worst < 0) break;
+                    ++n[worst];
+                    ++used;
                 }
-                if (worst < 0) break;
-                ++n[worst];
-                ++used;
-            }
+                return n;
+            };
+            std::vector<int> n = share(false);
+            for (size_t i = 0; i < feeds.size(); ++i)
+                if (feeds[i].rate > n[i] * fastest(feeds[i]) * 1.0001) { n = share(true); break; }
             for (size_t i = 0; i < feeds.size(); ++i) {
                 // Too slow: the slowest faster inserter that keeps up, else the fastest.
                 const auto& up = feeds[i].name == longInserterName ? fasterLong : fasterNormal;
