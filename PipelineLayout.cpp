@@ -163,6 +163,7 @@ struct Block {
     // A tall stage is split into `parts` side-by-side sub-columns (see
     // splitColumns). Part 0 owns the mixer zone; all parts share its mixed rows.
     int parts = 1, part = 0, totalCount = 0;
+    int minParts = 1; // sub-columns needed so no input or Out belt carries more than the fastest tier
     int first = -1; // index of part 0 (after expansion)
     bool southSide = false; // mode 3: placed below the bus (belts tap South, Out flows North)
 
@@ -213,9 +214,9 @@ struct Block {
 // H whose estimated bounding box (stage widths x (tallest column + bus)) is
 // smallest. `busHeight` does not depend on H (mixed rows are shared by parts).
 int partsFor(const Block& b, int cap) {
-    if (cap <= 0) return 1;
+    if (cap <= 0) return b.minParts;
     int perColumn = std::max(1, cap / b.h);
-    return std::max(1, (b.count + perColumn - 1) / perColumn);
+    return std::max(b.minParts, (b.count + perColumn - 1) / perColumn);
 }
 int chooseColumnCap(const std::vector<Block>& blocks, int busHeight, int userMax) {
     int minH = 0, maxH = 0;
@@ -272,6 +273,10 @@ struct Row {
     bool sink = false;         // collector row of a split product nobody consumes
     int sinkX = INT_MIN;       // sink rows: x of the last tile
     std::vector<int> joins;    // Out columns of further sub-columns side-loading in
+    std::vector<char> joinSouth; // per join: drops under the row and side-loads from below (South lane)
+    int overflowTo = -1;       // split rows: the next row, which takes what this one's taps leave
+    int overflowX = INT_MIN;   // ... turning into it at this x (right of the last tap)
+    bool overflowUp = false;   // ... which lies above (the rest side-loads onto its South lane), else below
     std::vector<Tap> taps;
     double needSpeed = 0.0;    // belt speed this row needs (both-lane equivalent)
     double rate = 0.0;         // items/s consumed from this row
@@ -882,8 +887,42 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         }
         busRows += static_cast<int>(busItems.size());
+        // A column's belts carry at most the fastest tier: a single-item input belt
+        // both lanes, a mixed one a lane per item, Out one lane (its inserters
+        // drop from one side). Mirrored pairs (dense) share their A/B belts. An item
+        // made here reaches the bus on one lane (each part's Out side-loads onto
+        // it), so a belt tapped from it holds a lane's worth too.
+        const double maxSpeed = tiers.empty() ? 0.0 : tiers.back().speed;
+        std::set<std::string> madeHere;
+        for (const auto& b : blocks)
+            if (b.solidOutput) madeHere.insert(b.stage->itemId);
+        for (auto& b : blocks) {
+            if (maxSpeed <= 0.0) break;
+            // Machines come whole: at most floor(cap / one machine's share) per part.
+            auto need = [&](double rate, double cap) {
+                if (b.count <= 0 || rate <= cap + 1e-9) return 1;
+                const int perPart = std::max(1, static_cast<int>(std::floor(cap / (rate / b.count) + 1e-9)));
+                return (b.count + perPart - 1) / perPart;
+            };
+            int n = 1;
+            if (b.solidOutput) n = std::max(n, need(b.outputRate, maxSpeed / 2.0));
+            for (const auto& g : b.groups)
+                for (const auto& item : g) {
+                    auto it = b.ingredientRate.find(item);
+                    if (it == b.ingredientRate.end()) continue;
+                    const double cap = g.size() == 2 || madeHere.count(item) ? maxSpeed / 2.0 : maxSpeed;
+                    // A pair-shared belt feeds two parts: each gets half of what one belt holds.
+                    const int k = need(it->second, cap);
+                    if (b.pairable && k > 1) {
+                        const int perBelt = std::max(1, static_cast<int>(std::floor(cap / (it->second / b.count) + 1e-9)));
+                        const int perPart = std::max(1, perBelt / 2);
+                        n = std::max(n, (b.count + perPart - 1) / perPart);
+                    } else n = std::max(n, k);
+                }
+            b.minParts = std::clamp(n, 1, std::max(1, b.count));
+        }
         if (settings.layoutMode <= 0) {
-            for (auto& b : blocks) b.parts = 1; // spacious: one column per stage
+            for (auto& b : blocks) b.parts = b.minParts; // spacious: one column per stage unless a belt can't carry it
         } else {
             int cap = chooseColumnCap(blocks, 2 * busRows + 1, settings.maxColumnHeight);
             for (auto& b : blocks) b.parts = partsFor(b, cap);
@@ -1918,6 +1957,31 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     {
         const double maxSpeed = tiers.back().speed;
         const int origCount = static_cast<int>(rows.size());
+        // Columns the stages run belts or pipes down (and an Out's neighbours,
+        // where joins turn): an overflow between split rows must keep off them.
+        std::set<int> stageColumns;
+        for (const auto& b : blocks) {
+            for (int d = -1; d <= 1; ++d) stageColumns.insert(b.outX() + d);
+            for (int c : b.groupColumn) stageColumns.insert(c);
+            for (int t : b.zoneT) if (t >= 0) { stageColumns.insert(t); stageColumns.insert(t - 1); }
+            for (const auto& fp : b.fluidPorts) stageColumns.insert(fp.lineX);
+        }
+        for (const auto& row : rows)
+            for (const auto& t : row.taps) { stageColumns.insert(t.x); stageColumns.insert(t.x - 1); } // column, splitter
+        // Where a row can turn into the next one between columns lo and next (the
+        // next row's next tap, whose splitter sits at next - 1): the first column
+        // clear of the stages' columns, with a surface tile before it. With
+        // ownLast, lo is the row's own last tap, which it continues past on the
+        // surface; otherwise lo is a column it crosses. Rows in between cross the
+        // column underground, so neither neighbour may be a stage column either.
+        auto overflowColumn = [&](int lo, int next, bool ownLast) {
+            for (int x = lo + 1; x + 2 <= next; ++x) {
+                if (stageColumns.count(x) || stageColumns.count(x + 1)) continue;
+                if (!(ownLast && x - 1 == lo) && (x - 1 == lo || stageColumns.count(x - 1))) continue;
+                return x;
+            }
+            return INT_MIN;
+        };
         auto reassignTapBlock = [&](const Tap& t, int newRow) {
             if (t.blockIdx < 0 || t.groupIdx < 0) return;
             blocks[t.blockIdx].groupRow[t.groupIdx] = newRow;
@@ -1976,97 +2040,177 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     }
                 }
             } else if (rows[r].fromProducer && !rows[r].joins.empty()) {
-                // Locally produced split stage: partition producer sub-columns and consumer taps
-                // into balanced parallel rows. A bucket starting with a mirrored sub-column
-                // fills both lanes (up to maxSpeed); otherwise 1 lane (maxSpeed / 2).
-                struct ProdCol { int x; double rate; bool mirror; };
+                // Locally produced item: its producer sub-columns' Outs load the row.
+                // The first one turns onto it (a mirrored one onto the South lane, else
+                // the North lane); the others side-load from above (North lane) or,
+                // dropping under the row first, from below (South lane), and are given
+                // the lane with less on it. If that is still more than a belt, the
+                // producers and taps (both left to right, every producer left of its
+                // row's taps) are split into the fewest contiguous parallel rows. A
+                // row's last tap is a splitter too: what its taps leave goes on into the
+                // next row, which passes there since its taps all lie further right.
+                // So the producers need only cover the demand cumulatively, left to
+                // right. The taps' rates are upper bounds: when the line draws more than
+                // its producers make, every tap gets the same share.
+                // Taps feeding mixed rows split like the others, by x: the mixed row then
+                // hangs off whichever row ends up holding its tap (mixedSource).
+                for (const auto& t : fixedTaps) directTaps.push_back(t);
+                std::stable_sort(directTaps.begin(), directTaps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+                fixedTaps.clear();
+                fixedRate = 0.0;
+                struct ProdCol { int x; double rate; bool mirror; bool south; };
                 std::vector<ProdCol> prods;
-                for (const auto& b : blocks) {
-                    if (b.solidOutput && !b.chainNext && b.stage->itemId == itemName) {
-                        prods.push_back({b.outX(), b.outputRate, b.mirror});
+                for (const auto& b : blocks)
+                    if (b.solidOutput && !b.chainNext && b.stage->itemId == itemName)
+                        prods.push_back({b.outX(), b.outputRate, b.mirror, b.southSide});
+                std::sort(prods.begin(), prods.end(), [](const ProdCol& a, const ProdCol& b) { return a.x < b.x; });
+                bool fixedLanes = false; // stages below the bus: their joins come from below already
+                for (const auto& pc : prods) fixedLanes |= pc.south;
+                // Lanes of a row fed by ps (ps[0] starts it) and `carry` from the
+                // previous split row (side-loading onto the North lane when that row lies
+                // above, the South lane when below): North and South load, and which
+                // joins go on the South lane.
+                struct Lanes { double n = 0.0, s = 0.0; std::vector<char> south; };
+                auto lanes = [&](const std::vector<ProdCol>& ps, double carry, bool carrySouth) {
+                    Lanes l;
+                    (carrySouth ? l.s : l.n) = std::max(0.0, carry);
+                    (ps[0].mirror ? l.s : l.n) += ps[0].rate;
+                    l.south.assign(ps.size() - 1, 0);
+                    std::vector<size_t> order;
+                    for (size_t k = 1; k < ps.size(); ++k) order.push_back(k);
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ps[a].rate > ps[b].rate; });
+                    for (size_t k : order) {
+                        bool s = fixedLanes ? ps[k].south : l.s < l.n;
+                        (s ? l.s : l.n) += ps[k].rate;
+                        l.south[k - 1] = s;
+                    }
+                    return l;
+                };
+                const int T = static_cast<int>(directTaps.size()), M = static_cast<int>(prods.size());
+                double totalSupply = 0.0, totalDemand = fixedRate;
+                for (const auto& pc : prods) totalSupply += pc.rate;
+                for (const auto& t : directTaps) totalDemand += t.rate;
+                const double share = totalDemand > 0.0 ? std::min(1.0, totalSupply / totalDemand) : 1.0;
+                std::vector<double> supPre(M + 1, 0.0), demPre(T + 1, fixedRate);
+                for (int j = 0; j < M; ++j) supPre[j + 1] = supPre[j] + prods[j].rate;
+                for (int i = 0; i < T; ++i) demPre[i + 1] = demPre[i] + directTaps[i].rate;
+                auto carryAfter = [&](int i, int j) { return supPre[j] - share * demPre[i]; };
+                int fixedMinX = INT_MAX, fixedMaxX = INT_MIN;
+                for (const auto& t : fixedTaps) { fixedMinX = std::min(fixedMinX, t.x); fixedMaxX = std::max(fixedMaxX, t.x); }
+                // How a row with producers ps (prods j..) and taps i..i2-1 takes the
+                // previous row's carry: after its first m taps (the previous row runs on
+                // beside it to there), on the lane that keeps both lanes within a belt.
+                // At its start a row carries its producers' output; a splitter tap draws
+                // about half its rate from each lane.
+                struct Fit { bool ok = false; int m = 0; bool carrySouth = false, balanceWithCarry = false; double peak = 0.0; int xe = INT_MIN; };
+                auto fit = [&](int i, int j, int i2, const std::vector<ProdCol>& ps, int prevLast) {
+                    Fit f;
+                    const double lane = maxSpeed / 2.0 + 1e-9;
+                    if (i == 0) {
+                        Lanes l = lanes(ps, 0.0, false);
+                        f.peak = std::max(l.n, l.s);
+                        f.ok = f.peak <= lane;
+                        return f;
+                    }
+                    const double carry = std::max(0.0, carryAfter(i, j));
+                    const double supply = supPre[j + static_cast<int>(ps.size())] - supPre[j];
+                    for (int m = 0; i + m < i2; ++m) {
+                        const double drawn = share * (demPre[i + m] - demPre[i]);
+                        if (supply + 1e-6 < drawn) break; // these taps would wait for the carry
+                        const int lo = m == 0 ? prevLast : std::max(prevLast, directTaps[i + m - 1].x);
+                        const int xe = overflowColumn(lo, directTaps[i + m].x, lo == prevLast);
+                        if (xe == INT_MIN || ps[0].x >= xe) continue;
+                        for (bool cs : {false, true}) {
+                            double peak;
+                            if (m == 0) { // joins balanced around the carry
+                                Lanes l = lanes(ps, carry, cs);
+                                peak = std::max(l.n, l.s);
+                            } else {
+                                Lanes l = lanes(ps, 0.0, false);
+                                double n = l.n, s = l.s;
+                                double dn = std::min(n, drawn / 2.0), ds = std::min(s, drawn / 2.0);
+                                double rest = drawn - dn - ds;
+                                n -= dn; s -= ds;
+                                double more = std::min(n, rest); n -= more; s = std::max(0.0, s - (rest - more));
+                                peak = std::max({l.n, l.s, n + (cs ? 0.0 : carry), s + (cs ? carry : 0.0)});
+                            }
+                            if (peak <= lane && (!f.ok || peak < f.peak - 1e-9)) {
+                                f.ok = true; f.m = m; f.carrySouth = cs; f.balanceWithCarry = m == 0; f.peak = peak; f.xe = xe;
+                            }
+                        }
+                        if (f.ok) break; // join as early as possible
+                    }
+                    return f;
+                };
+                const int INF = INT_MAX / 2;
+                std::vector<std::vector<int>> best(T + 1, std::vector<int>(M + 1, INF));
+                std::vector<std::vector<std::pair<int, int>>> from(T + 1, std::vector<std::pair<int, int>>(M + 1, {-1, -1}));
+                std::vector<std::vector<Fit>> how(T + 1, std::vector<Fit>(M + 1));
+                best[0][0] = 0;
+                for (int i = 0; i < T; ++i)
+                    for (int j = 0; j < M; ++j) {
+                        if (best[i][j] >= INF) continue;
+                        // (the first row also has the fixed taps; best == 1 means (i, j) ends it)
+                        const int prevLast = i == 0 ? INT_MIN : best[i][j] == 1 ? std::max(directTaps[i - 1].x, fixedMaxX) : directTaps[i - 1].x;
+                        int minX = i == 0 ? fixedMinX : INT_MAX;
+                        for (int i2 = i + 1; i2 <= T; ++i2) {
+                            minX = std::min(minX, directTaps[i2 - 1].x);
+                            std::vector<ProdCol> ps;
+                            for (int j2 = j + 1; j2 <= M; ++j2) {
+                                if (prods[j2 - 1].x >= minX) break;
+                                ps.push_back(prods[j2 - 1]);
+                                if (carryAfter(i2, j2) < -1e-6) continue;
+                                if (best[i][j] + 1 >= best[i2][j2]) continue;
+                                Fit f = fit(i, j, i2, ps, prevLast);
+                                if (!f.ok) continue;
+                                best[i2][j2] = best[i][j] + 1; from[i2][j2] = {i, j}; how[i2][j2] = f;
+                            }
+                        }
+                    }
+                struct Bucket { std::vector<Tap> taps; std::vector<ProdCol> prods; double demand = 0.0, carryIn = 0.0; Fit fit; };
+                std::vector<Bucket> buckets;
+                if (best[T][M] < INF) {
+                    for (int i = T, j = M; i > 0;) {
+                        auto [pi, pj] = from[i][j];
+                        Bucket bk;
+                        if (pi == 0) { bk.taps = fixedTaps; bk.demand = fixedRate; }
+                        for (int k = pi; k < i; ++k) { bk.taps.push_back(directTaps[k]); bk.demand += directTaps[k].rate; }
+                        for (int k = pj; k < j; ++k) bk.prods.push_back(prods[k]);
+                        bk.carryIn = pi == 0 ? 0.0 : std::max(0.0, carryAfter(pi, pj));
+                        bk.fit = how[i][j];
+                        buckets.insert(buckets.begin(), std::move(bk));
+                        i = pi; j = pj;
                     }
                 }
-                std::sort(prods.begin(), prods.end(), [](const ProdCol& a, const ProdCol& b) { return a.x < b.x; });
-                if (prods.size() >= 2) {
-                    const double laneCap = maxSpeed / 2.0;
-                    const bool hasMirroredPairs = prods[0].mirror;
-                    const double bucketCap = hasMirroredPairs ? maxSpeed : laneCap;
-                    struct Bucket {
-                        std::vector<Tap> taps;
-                        std::vector<ProdCol> prods;
-                        double demand = 0.0;
-                        double supply = 0.0;
-                    };
-                    std::vector<Bucket> buckets;
-                    buckets.push_back({fixedTaps, {}, fixedRate, 0.0});
-                    for (const auto& t : directTaps) {
-                        if (!buckets.back().taps.empty() && buckets.back().demand + t.rate > bucketCap + 1e-9) {
-                            buckets.push_back({{}, {}, 0.0, 0.0});
-                        }
-                        buckets.back().taps.push_back(t);
-                        buckets.back().demand += t.rate;
-                    }
-                    if (buckets.size() >= 2) {
-                        // Assign producer sub-columns left-to-right so each bucket's supply >= demand.
-                        size_t pi = 0;
-                        bool ok = true;
-                        for (size_t bi = 0; bi < buckets.size(); ++bi) {
-                            int minTapX = INT_MAX;
-                            for (const auto& t : buckets[bi].taps) minTapX = std::min(minTapX, t.x);
-                            while (pi < prods.size() && (buckets[bi].supply + 1e-6 < buckets[bi].demand || buckets[bi].prods.empty())) {
-                                if (prods[pi].x >= minTapX) { ok = false; break; }
-                                buckets[bi].prods.push_back(prods[pi]);
-                                buckets[bi].supply += prods[pi].rate;
-                                ++pi;
-                            }
-                            if (!ok || buckets[bi].prods.empty() || buckets[bi].supply + 1e-6 < buckets[bi].demand) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        // Attach any remaining surplus producer sub-columns to the last bucket.
-                        while (ok && pi < prods.size()) {
-                            int minTapX = INT_MAX;
-                            for (const auto& t : buckets.back().taps) minTapX = std::min(minTapX, t.x);
-                            if (prods[pi].x >= minTapX) { ok = false; break; }
-                            buckets.back().prods.push_back(prods[pi]);
-                            buckets.back().supply += prods[pi].rate;
-                            ++pi;
-                        }
-                        if (ok) {
-                            auto bucketNeed = [](const Bucket& bk) {
-                                if (bk.prods.size() >= 2 && bk.prods[0].mirror) {
-                                    double s = std::min(bk.demand, bk.prods[0].rate);
-                                    double n = std::max(0.0, bk.demand - s);
-                                    return 2.0 * std::max(s, n);
-                                }
-                                return 2.0 * bk.demand;
-                            };
-                            std::sort(buckets[0].taps.begin(), buckets[0].taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
-                            rows[r].start = buckets[0].prods[0].x;
-                            rows[r].joins.clear();
-                            for (size_t j = 1; j < buckets[0].prods.size(); ++j) rows[r].joins.push_back(buckets[0].prods[j].x);
-                            rows[r].taps = buckets[0].taps;
-                            rows[r].rate = buckets[0].demand;
-                            rows[r].needSpeed = bucketNeed(buckets[0]);
-                            rows[r].tier = pickTier(rows[r].needSpeed);
-                            for (size_t bi = 1; bi < buckets.size(); ++bi) {
-                                Row nr;
-                                nr.item = itemName;
-                                nr.fromProducer = true;
-                                nr.start = buckets[bi].prods[0].x;
-                                for (size_t j = 1; j < buckets[bi].prods.size(); ++j) nr.joins.push_back(buckets[bi].prods[j].x);
-                                nr.taps = buckets[bi].taps;
-                                std::sort(nr.taps.begin(), nr.taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
-                                nr.rate = buckets[bi].demand;
-                                nr.needSpeed = bucketNeed(buckets[bi]);
-                                nr.tier = pickTier(nr.needSpeed);
-                                int newIdx = static_cast<int>(rows.size());
-                                for (const auto& t : nr.taps) reassignTapBlock(t, newIdx);
-                                rows.push_back(std::move(nr));
-                                rowOrderKey.push_back(r);
-                            }
-                        }
+                auto fill = [&](Row& row, const Bucket& bk) {
+                    row.start = bk.prods[0].x;
+                    row.joins.clear();
+                    for (size_t k = 1; k < bk.prods.size(); ++k) row.joins.push_back(bk.prods[k].x);
+                    row.joinSouth = fixedLanes ? std::vector<char>()
+                        : lanes(bk.prods, bk.fit.balanceWithCarry ? bk.carryIn : 0.0, bk.fit.carrySouth).south;
+                    row.taps = bk.taps;
+                    std::sort(row.taps.begin(), row.taps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
+                    row.rate = bk.demand;
+                    row.needSpeed = 2.0 * bk.fit.peak;
+                    row.tier = pickTier(row.needSpeed);
+                };
+                if (!buckets.empty()) {
+                    fill(rows[r], buckets[0]);
+                    int prev = r;
+                    for (size_t bi = 1; bi < buckets.size(); ++bi) {
+                        Row nr;
+                        nr.item = itemName;
+                        nr.fromProducer = true;
+                        fill(nr, buckets[bi]);
+                        int newIdx = static_cast<int>(rows.size());
+                        for (const auto& t : nr.taps) reassignTapBlock(t, newIdx);
+                        rows[prev].overflowTo = newIdx;
+                        rows[prev].overflowUp = buckets[bi].fit.carrySouth;
+                        rows[prev].overflowX = buckets[bi].fit.xe;
+                        stageColumns.insert(buckets[bi].fit.xe); // taken: other items' overflows keep off
+                        rows.push_back(std::move(nr));
+                        rowOrderKey.push_back(r);
+                        prev = newIdx;
                     }
                 }
             }
@@ -2122,6 +2266,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (const auto& t : row.taps) { busy(t.x - 1); busy(t.x); }
             for (int jx : row.joins) busy(jx);
             for (const auto& j : row.fluidJoins) busy(j.first);
+            if (row.overflowTo >= 0) busy(row.overflowX);
         }
         for (const auto& b : blocks) {
             busy(b.outX());
@@ -2156,6 +2301,16 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
 
+    // The row a mixed row's item comes from: the one with the tap into it (an item
+    // split over several rows has it on one of them).
+    auto mixedSource = [&](int mixed, const std::string& item) {
+        for (int k = 0; k < static_cast<int>(rows.size()); ++k)
+            if (!rows[k].mixed && !rows[k].fluid && rows[k].item == item)
+                for (const auto& t : rows[k].taps)
+                    if (t.targetRow == mixed) return k;
+        return itemRow[item];
+    };
+
     // ---- Track assignment ---------------------------------------------------------
     // Left-edge channel routing: rows in index order take the lowest track where
     // their span (plus a margin) is free, below every row they must stay under:
@@ -2174,14 +2329,20 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             for (const auto& j : row.fluidJoins) span(r, j.first);
             if (row.sink) span(r, row.sinkX);
             if ((row.drain && !row.drainDown) || row.exportRight) span(r, rightEdge + 1);
+            if (row.overflowTo >= 0 && !row.taps.empty()) span(r, row.overflowX);
         }
         std::vector<std::vector<int>> above(n); // rows that must be on a smaller track
+        std::vector<std::vector<int>> under(n); // rows that must be on a smaller track, any distance
         struct StackRows { int lower, upper; std::string item; }; // stacked pairs' output rows
         std::vector<StackRows> stackRows;
         for (int r = 0; r < n; ++r) {
+            if (rows[r].overflowTo >= 0) { // its rest side-loads from above onto the North lane, or from below onto the South lane
+                if (rows[r].overflowUp) under[r].push_back(rows[r].overflowTo);
+                else under[rows[r].overflowTo].push_back(r);
+            }
             if (!rows[r].mixed) continue;
-            above[r].push_back(itemRow[rows[r].itemX]);
-            above[itemRow[rows[r].itemY]].push_back(r);
+            above[r].push_back(mixedSource(r, rows[r].itemX));
+            above[mixedSource(r, rows[r].itemY)].push_back(r);
         }
         for (size_t bi = 0; bi < blocks.size(); ++bi) {
             const auto& b = blocks[bi];
@@ -2237,6 +2398,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     bool ready = true;
                     for (int a : above[r])
                         if (a >= 0 && a != r && !placed[a]) { ready = false; break; }
+                    for (int a : under[r])
+                        if (!placed[a]) { ready = false; break; }
                     if (ready) { pick = r; break; }
                 }
                 if (pick < 0) pick = first;
@@ -2252,6 +2415,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 // pipe row take any free span (crossings go underground either way).
                 int minTrack = pass == 1 && settings.layoutMode < 1 ? beltTracks : 0;
                 for (int a : above[r]) minTrack = std::max(minTrack, a < 0 ? track[~a] + 1 : track[a] + (pitch == 1 ? 2 : 1));
+                for (int a : under[r]) minTrack = std::max(minTrack, track[a] + 1);
                 int t = minTrack;
                 if (lo[r] <= hi[r]) {
                     for (;; ++t) {
@@ -2289,9 +2453,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (rows[sr.lower].start != INT_MIN && rows[sr.upper].start != INT_MIN && track[sr.upper] >= track[sr.lower])
                 info.warnings.push_back("internal: unstack " + sr.item);
     }
+    auto joinSouth = [](const Row& row, size_t k) { return k < row.joinSouth.size() && row.joinSouth[k]; };
     int busBottom = busTop; // first tile below the last track
-    for (size_t r = 0; r < rows.size(); ++r)
-        if (rows[r].start != INT_MIN) busBottom = std::max(busBottom, rowY(static_cast<int>(r)) + 1);
+    for (size_t r = 0; r < rows.size(); ++r) {
+        if (rows[r].start == INT_MIN) continue;
+        busBottom = std::max(busBottom, rowY(static_cast<int>(r)) + 1);
+        for (size_t k = 0; k < rows[r].joins.size(); ++k) // South-lane joins turn on the two tiles below
+            if (joinSouth(rows[r], k)) busBottom = std::max(busBottom, rowY(static_cast<int>(r)) + 3);
+    }
     if (hasSouthBlocks) {
         for (auto& b : blocks)
             if (b.southSide) b.top = busBottom + 2;
@@ -2373,7 +2542,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else verticals.push_back({row.start, 0, spareY(r)});
         }
         if (row.fromBelow) verticals.push_back({row.start, rowY(r) + 1, busBottom});
-        for (int jx : row.joins) {
+        for (size_t k = 0; k < row.joins.size(); ++k) {
+            const int jx = row.joins[k];
             bool west = false, isSouth = false;
             int jbot = busBottom + 2;
             for (const auto& b : blocks)
@@ -2382,12 +2552,21 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (isSouth) {
                 verticals.push_back({jx, rowY(r) + 1, jbot});
                 verticals.push_back({side, rowY(r) + 1, rowY(r) + 1});
+            } else if (joinSouth(row, k)) { // under the row, then up into it from below
+                verticals.push_back({jx, 0, spareY(r)});
+                verticals.push_back({jx, rowY(r) + 1, rowY(r) + 2});
+                verticals.push_back({side, rowY(r) + 1, rowY(r) + 2});
             } else {
                 verticals.push_back({jx, 0, spareY(r)});
                 verticals.push_back({side, spareY(r), spareY(r)}); // turns onto the row there
             }
         }
-        for (size_t i = 0; i + (row.exportRight ? 0 : 1) < row.taps.size(); ++i) { // splitters' second tile
+        if (row.overflowTo >= 0 && !row.taps.empty()) { // down or up into the next row
+            const int xe = row.overflowX, yt = rowY(row.overflowTo);
+            if (yt > rowY(r) + 1) verticals.push_back({xe, rowY(r) + 1, yt - 1});
+            else if (yt < rowY(r) - 1) verticals.push_back({xe, yt + 1, rowY(r) - 1});
+        }
+        for (size_t i = 0; i + (row.exportRight || row.overflowTo >= 0 ? 0 : 1) < row.taps.size(); ++i) { // splitters' second tile
             const Tap& t = row.taps[i];
             int y = t.up ? spareY(r) : rowY(r) + 1;
             verticals.push_back({t.x - 1, y, y});
@@ -2901,6 +3080,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     }
 
     std::vector<std::vector<int>> rowConns(rows.size());
+    std::map<int, int> overflowIn; // row -> x where the previous split row's rest side-loads in
+    for (const auto& row : rows)
+        if (row.overflowTo >= 0 && !row.taps.empty()) overflowIn[row.overflowTo] = row.overflowX;
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         if (row.fluid) continue;
@@ -2930,7 +3112,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             // Further sub-columns: Out turns East on the spare row, then South
             // one tile later, side-loading onto the same lane as the first.
             // Mirrored parts have Out on their left, so they turn West instead.
-            for (int jx : row.joins) {
+            // South-lane joins: Out dives under the row (underground from the spare
+            // tile to the tile below), turns on the second tile below and comes up
+            // beside, side-loading from the South.
+            for (size_t k = 0; k < row.joins.size(); ++k) {
+                const int jx = row.joins[k];
                 int jtop = 0, jbot = 0;
                 bool west = false, isSouth = false;
                 for (const auto& b : blocks)
@@ -2939,6 +3125,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 if (isSouth) {
                     column(tier.belt, jx, rowY(r) + 2, jbot, Direction::North);
                     add1(tier.belt, jx, rowY(r) + 1, west ? Direction::West : Direction::East);
+                    add1(tier.belt, side, rowY(r) + 1, Direction::North);
+                } else if (joinSouth(row, k)) {
+                    column(tier.belt, jx, jtop, spareY(r) - 1, Direction::South);
+                    add1(tier.underground, jx, spareY(r), Direction::South).undergroundType = "input";
+                    add1(tier.underground, jx, rowY(r) + 1, Direction::South).undergroundType = "output";
+                    add1(tier.belt, jx, rowY(r) + 2, west ? Direction::West : Direction::East);
+                    add1(tier.belt, side, rowY(r) + 2, Direction::North);
                     add1(tier.belt, side, rowY(r) + 1, Direction::North);
                 } else {
                     column(tier.belt, jx, jtop, spareY(r) - 1, Direction::South);
@@ -2968,7 +3161,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         std::set<int> splitterAt;
         for (size_t i = 0; i < row.taps.size(); ++i) {
             const Tap& t = row.taps[i];
-            bool last = (i + 1 == row.taps.size()) && !row.exportRight;
+            bool last = (i + 1 == row.taps.size()) && !row.exportRight && row.overflowTo < 0;
             if (!last) splitterAt.insert(t.x - 1);
             if (t.targetRow < 0) {
                 if (t.up) {
@@ -2996,7 +3189,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         // A hop too long for the row's undergrounds uses the next faster tier's.
         std::string hopUg = tier.underground;
         int runStart = INT_MIN;
-        int endX = row.exportRight ? rightEdge + 1 : row.sink ? row.sinkX + 1 : row.taps.back().x;
+        const bool overflow = row.overflowTo >= 0;
+        if (overflowIn.count(r)) keep.insert(overflowIn[r]);
+        int endX = row.exportRight ? rightEdge + 1 : row.sink ? row.sinkX + 1 : overflow ? row.overflowX : row.taps.back().x;
         for (int x = row.start + 1; x < endX; ++x) {
             bool isSplitter = splitterAt.count(x) > 0;
             if (blocked(x, r)) {
@@ -3035,6 +3230,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             else add1(tier.belt, x, rowY(r), Direction::East);
         }
         if (runStart != INT_MIN) info.warnings.push_back("internal: underground runs into the row end at x=" + std::to_string(endX));
+        if (overflow) { // the rest turns into the next row, side-loading onto it
+            const int yt = rowY(row.overflowTo);
+            const int dir = yt > rowY(r) ? Direction::South : Direction::North;
+            add1(tier.belt, endX, rowY(r), dir);
+            if (yt > rowY(r) + 1) column(tier.belt, endX, rowY(r) + 1, yt - 1, dir);
+            else if (yt < rowY(r) - 1) column(tier.belt, endX, yt + 1, rowY(r) - 1, dir);
+        }
         if (row.exportRight) info.ports.push_back({row.item, false, false, rightEdge + 1, rowY(r), tier.belt, tier.underground});
         else if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
         if (!row.mixed) {
@@ -3057,9 +3259,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (const auto& t : row.taps) {
             if (t.targetRow >= 0) continue;
             for (const std::string& srcItem : {row.itemX, row.itemY}) {
-                auto it = itemRow.find(srcItem);
-                if (it == itemRow.end()) continue;
-                for (int ci : rowConns[it->second]) info.connections[ci].to.push_back({t.x, t.columnTop});
+                if (!itemRow.count(srcItem)) continue;
+                for (int ci : rowConns[mixedSource(r, srcItem)]) info.connections[ci].to.push_back({t.x, t.columnTop});
             }
         }
     }

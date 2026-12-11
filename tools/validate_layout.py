@@ -512,10 +512,13 @@ def validate(line):
 
 
 def throughput(tiles, ents, item_at, rec, step, accepts):
-    """Belts carrying more than their tier can. The flow on a tile is taken as
-    the smaller of two upper bounds: what producers upstream can put on it
-    (outputs pushed downstream in full past splitters) and what consumers
-    downstream can take (demands pulled upstream in full past side-loads)."""
+    """Belts carrying more than their tier can, in the steady state: items flow
+    forward from the producers; a tile carries what flows into it, at most what
+    is still wanted downstream of it; a splitter shares what passes it evenly
+    between its outputs, an output that wants less (it backs up) leaving the rest
+    to the other. What a tile is wanted for is the demand downstream of it less
+    what other belts bring in there: found by alternating the two passes, starting
+    from all the demand downstream."""
     def nid(t):  # a splitter is one node
         e = tiles[t]
         return tuple(e["_occ"][0]) if e["_k"] == "splitter" else t
@@ -597,11 +600,60 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
     for t, its in item_at.items():
         if t in tiles and tiles[t]["_k"] in ("belt", "ug", "splitter"):
             for it in its: by_item.setdefault(it, set()).add(nid(t))
+    def steady(local, take, nodes):
+        # A belt loop is cut where it closes back into the node items enter it at:
+        # items travel forward from where they are put on to where they are taken,
+        # and what nobody takes backs up instead of going round again. Depth-first
+        # from the nodes nothing feeds, then those with supply, then the rest, each
+        # by (x, y); an edge back into a node still being searched closes a loop
+        # (LoadAnalysis.cpp does the same).
+        allm = {n: sorted(m for m in succ.get(n, []) if m in nodes) for n in nodes}
+        fed = {m for ms in allm.values() for m in ms}
+        rank = lambda n: (0 if n not in fed else 1 if local.get(n, 0) > 0 else 2, n)
+        fwd, back, state = {}, {}, {}
+        for r in sorted(nodes, key=rank):
+            if state.get(r): continue
+            state[r] = 1; stack = [[r, 0]]
+            while stack:
+                top = stack[-1]; n, k = top
+                if k == len(allm[n]): state[n] = 2; stack.pop(); continue
+                m = allm[n][k]; top[1] += 1
+                st = state.get(m, 0)
+                if st == 1: continue  # closes a loop: cut
+                fwd.setdefault(n, []).append(m); back.setdefault(m, []).append(n)
+                if st == 0: state[m] = 1; stack.append([m, 0])
+        indeg = {n: 0 for n in nodes}
+        for ms in fwd.values():
+            for m in ms: indeg[m] += 1
+        order, q = [], deque(n for n in nodes if indeg[n] == 0)
+        while q:
+            n = q.popleft(); order.append(n)
+            for m in fwd.get(n, []):
+                indeg[m] -= 1
+                if indeg[m] == 0: q.append(m)
+        want = accumulate(take, nodes, back)  # first guess: all the demand downstream
+        for _ in range(50):
+            inflow = {n: local.get(n, 0) for n in nodes}
+            out, edge = {}, {}
+            for n in order:
+                f = min(inflow[n], want[n]); out[n] = f
+                rest = f - min(f, take.get(n, 0))
+                nxt = sorted(fwd.get(n, []), key=lambda m: want[m])
+                for k, m in enumerate(nxt):  # even shares; one wanting less leaves the rest to the others
+                    give = min(want[m], rest / (len(nxt) - k)); rest -= give
+                    inflow[m] += give; edge[(n, m)] = give
+            new = {}
+            for n in reversed(order):
+                new[n] = take.get(n, 0) + sum(max(0.0, new[m] - (inflow[m] - edge.get((n, m), 0)))
+                                              for m in fwd.get(n, []))
+            done = all(abs(new[n] - want[n]) <= 1e-9 * max(1.0, want[n]) for n in nodes)
+            want = new
+            if done: break
+        return out
     flow = {}
     for it, nodes in by_item.items():
-        up = accumulate(supply.get(it, {}), nodes, succ)    # pushed downstream
-        down = accumulate(demand.get(it, {}), nodes, pred)  # pulled upstream
-        for n in nodes: flow[n] = flow.get(n, 0) + min(up[n], down[n])
+        f = steady(supply.get(it, {}), demand.get(it, {}), nodes)
+        for n in nodes: flow[n] = flow.get(n, 0) + f.get(n, 0)
     slow = []
     rec["_flow"] = {}  # node -> (flow, capacity), compared with the C++ loads
     for n, f in flow.items():

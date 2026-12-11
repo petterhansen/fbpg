@@ -378,13 +378,121 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
     std::unordered_map<Key, double> flow;
     std::unordered_map<Key, std::vector<std::string>> flowItems;
     static const std::unordered_map<Key, double> none;
+    // Steady state: items flow forward from the producers; a node carries what flows
+    // into it, at most what is still wanted downstream of it; a splitter shares what
+    // passes it evenly between its outputs, an output that wants less (it backs up)
+    // leaving the rest to the others. What a node is wanted for is the demand
+    // downstream of it less what other belts bring in there: found by alternating
+    // the two passes, starting from all the demand downstream (validate_layout.py
+    // does the same).
+    auto steady = [&](const std::unordered_map<Key, double>& local, const std::unordered_map<Key, double>& take,
+                      const std::unordered_set<Key>& nodes) {
+        auto get = [](const std::unordered_map<Key, double>& m, Key k) { auto it = m.find(k); return it != m.end() ? it->second : 0.0; };
+        // A belt loop is cut where it closes back into the node items enter it at:
+        // items travel forward from where they are put on to where they are taken,
+        // and what nobody takes backs up instead of going round again. Depth-first
+        // from the nodes nothing feeds, then those with supply, then the rest, each
+        // by (x, y); an edge back into a node still being searched closes a loop.
+        auto byXY = [](Key a, Key b) { return std::make_pair(kx(a), ky(a)) < std::make_pair(kx(b), ky(b)); };
+        std::unordered_map<Key, std::vector<Key>> fwd, back;
+        {
+            std::unordered_map<Key, std::vector<Key>> all;
+            std::unordered_set<Key> fed;
+            for (Key n : nodes) {
+                auto it = succ.find(n);
+                if (it == succ.end()) continue;
+                for (Key m : it->second)
+                    if (nodes.count(m)) { all[n].push_back(m); fed.insert(m); }
+                std::sort(all[n].begin(), all[n].end(), byXY);
+            }
+            std::vector<Key> roots(nodes.begin(), nodes.end());
+            auto rank = [&](Key n) { return fed.count(n) ? (get(local, n) > 0 ? 1 : 2) : 0; };
+            std::sort(roots.begin(), roots.end(), [&](Key a, Key b) {
+                const int ra = rank(a), rb = rank(b);
+                return ra != rb ? ra < rb : byXY(a, b);
+            });
+            std::unordered_map<Key, int> state; // 1 being searched, 2 done
+            for (Key r : roots) {
+                if (state[r]) continue;
+                std::vector<std::pair<Key, size_t>> stack{{r, 0}};
+                state[r] = 1;
+                while (!stack.empty()) {
+                    auto& [n, k] = stack.back();
+                    const auto& ms = all[n];
+                    if (k == ms.size()) { state[n] = 2; stack.pop_back(); continue; }
+                    const Key m = ms[k++];
+                    const int st = state[m];
+                    if (st == 1) continue; // closes a loop: cut
+                    fwd[n].push_back(m);
+                    back[m].push_back(n);
+                    if (st == 0) { state[m] = 1; stack.push_back({m, 0}); }
+                }
+            }
+        }
+        std::unordered_map<Key, int> indeg;
+        for (Key n : nodes) indeg[n] = 0;
+        for (const auto& [n, ms] : fwd)
+            for (Key m : ms) ++indeg[m];
+        std::vector<Key> order;
+        std::deque<Key> q;
+        for (Key n : nodes)
+            if (indeg[n] == 0) q.push_back(n);
+        while (!q.empty()) {
+            Key n = q.front();
+            q.pop_front();
+            order.push_back(n);
+            auto it = fwd.find(n);
+            if (it == fwd.end()) continue;
+            for (Key m : it->second)
+                if (--indeg[m] == 0) q.push_back(m);
+        }
+        auto want = accumulate(take, nodes, back);
+        std::unordered_map<Key, double> out;
+        for (int iter = 0; iter < 50; ++iter) {
+            std::unordered_map<Key, double> inflow;
+            std::map<std::pair<Key, Key>, double> edge;
+            for (Key n : nodes) inflow[n] = get(local, n);
+            for (Key n : order) {
+                const double f = std::min(inflow[n], want[n]);
+                out[n] = f;
+                double rest = f - std::min(f, get(take, n));
+                auto it = fwd.find(n);
+                if (it == fwd.end()) continue;
+                std::vector<Key> nxt = it->second;
+                std::stable_sort(nxt.begin(), nxt.end(), [&](Key a, Key b) { return want[a] < want[b]; });
+                for (size_t k = 0; k < nxt.size(); ++k) {
+                    const double give = std::min(want[nxt[k]], rest / static_cast<double>(nxt.size() - k));
+                    rest -= give;
+                    inflow[nxt[k]] += give;
+                    edge[{n, nxt[k]}] = give;
+                }
+            }
+            std::unordered_map<Key, double> next;
+            for (auto r = order.rbegin(); r != order.rend(); ++r) {
+                const Key n = *r;
+                double w = get(take, n);
+                auto it = fwd.find(n);
+                if (it != fwd.end())
+                    for (Key m : it->second) {
+                        auto e = edge.find({n, m});
+                        w += std::max(0.0, next[m] - (inflow[m] - (e != edge.end() ? e->second : 0.0)));
+                    }
+                next[n] = w;
+            }
+            bool done = true;
+            for (Key n : nodes)
+                if (std::abs(next[n] - want[n]) > 1e-9 * std::max(1.0, want[n])) { done = false; break; }
+            want = std::move(next);
+            if (done) break;
+        }
+        return out;
+    };
     for (const auto& [it, nodes] : byItem) {
         auto s = supply.find(it);
         auto d = demand.find(it);
-        auto up = accumulate(s != supply.end() ? s->second : none, nodes, succ);   // pushed downstream
-        auto down = accumulate(d != demand.end() ? d->second : none, nodes, pred); // pulled upstream
+        auto f = steady(s != supply.end() ? s->second : none, d != demand.end() ? d->second : none, nodes);
         for (Key n : nodes) {
-            flow[n] += std::min(up[n], down[n]);
+            flow[n] += f[n];
             flowItems[n].push_back(it);
         }
     }
