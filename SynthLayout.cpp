@@ -2461,21 +2461,19 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         }
     }
 
-    // Merge consumer cluster `to` targets into the producing cluster's LayoutConnection.
-    for (int ci = 0; ci < nClust; ++ci) {
-        const auto& cb = blocks[ci];
-        int dx = cb.offX, dy = cb.offY;
-        for (const auto& c : cb.info.connections) {
-            if (!c.external || !ios[ci].imports.count(c.itemId)) continue;
-            auto pit = producerCluster.find(c.itemId);
-            if (pit == producerCluster.end()) continue;
-            auto ec = exportConnIdx.find({pit->second, c.itemId});
-            if (ec == exportConnIdx.end()) continue;
-            for (const auto& t : c.to) {
-                combined.connections[ec->second].to.push_back({t.first + dx, t.second + dy});
-            }
+    // A consumer cluster's import connection starts on the tile after its import
+    // port; its targets join the connection of the export that the router feeds
+    // that port from (an item may leave a cluster on several belts), once routed.
+    // An export's connection ends on the tile before its export port.
+    std::map<std::pair<int, int>, int> connOfExport; // export port -> combined.connections index
+    for (const auto& gp : exportsList)
+        for (size_t k = 0; k < combined.connections.size(); ++k) {
+            const auto& c = combined.connections[k];
+            if (c.external || c.itemId != gp.port.item) continue;
+            for (const auto& t : c.to)
+                if (t.first == gp.port.x - 1 && t.second == gp.port.y) connOfExport[{gp.port.x, gp.port.y}] = static_cast<int>(k);
         }
-    }
+    std::map<std::pair<int, int>, std::pair<int, int>> sourceOfImport; // import port -> export port feeding it
 
     // ---- Inter-Cluster PathFinder Routing (Belts & Pipes) --------------------
     const int margin = 10;
@@ -2558,6 +2556,33 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
         }
     }
+    // Same for the clusters' underground belt tunnels: a same-tier underground end
+    // placed inside one would pair with the tunnel's entrance in the game and
+    // take over that belt. Marked with the tier, so other tiers may still cross.
+    {
+        std::map<int, std::string> nameOfId;
+        for (const auto& [n, id] : board.names) nameOfId[id] = n;
+        for (int y = board.y0; y < board.y0 + board.h; ++y) {
+            for (int x = board.x0; x < board.x0 + board.w; ++x) {
+                const int id = board.at(x, y);
+                if (board.ugName[id] < 0 || !board.ugIn[id]) continue; // tunnel entrances
+                const std::string& nm = nameOfId[board.ugName[id]];
+                if (!fbpg::strHas(nm, "underground-belt")) continue;
+                const int d = board.ugDir[id], ux = fbpg::dxOf(d), uy = fbpg::dyOf(d);
+                const int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
+                const int maxLen = ugMaxMap.count(nm) ? ugMaxMap[nm] : 5;
+                for (int k = 1; k <= maxLen; ++k) {
+                    const int tx = x + k * ux, ty = y + k * uy;
+                    if (!board.in(tx, ty)) break;
+                    const int tid = board.at(tx, ty);
+                    if (board.ugName[tid] != board.ugName[id] || board.ugDir[tid] != d) continue;
+                    if (!board.ugIn[tid]) // its exit: the tunnel spans entrance..exit
+                        for (int s = 0; s <= k; ++s) hierTunnelUg[axis][board.at(x + s * ux, y + s * uy)] = board.ugName[id];
+                    break;
+                }
+            }
+        }
+    }
 
     for (const auto& [item, imps] : impsByItem) {
         auto eit = expByItem.find(item);
@@ -2580,11 +2605,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 return da > db;
             });
         }
-        struct BeltNode { int x, y, dir; size_t entIdx; };
+        struct BeltNode { int x, y, dir; size_t entIdx; int src; }; // src: index in exps of the belt's export
         std::vector<BeltNode> placedStraight;
         for (size_t ii = 0; ii < sortedImps.size(); ++ii) {
             const LayoutPort& ep = exps[std::min(ii, exps.size() - 1)].port;
             const LayoutPort& ip = sortedImps[ii].port;
+            int curSrc = static_cast<int>(std::min(ii, exps.size() - 1));
             int sx = ep.x, sy = ep.y, startDir = findDirAt(ep.x, ep.y, Direction::East);
             bool startOccupied = (board.f(sx, sy) & fbpg::RouterBoard::Occupied) != 0;
             if (ii >= exps.size() && !ep.fluid) {
@@ -2615,6 +2641,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         board.addEntity(se, combined.footprints[bn.entIdx]);
                         sx = outX; sy = outY; startDir = bn.dir;
                         startOccupied = false;
+                        curSrc = bn.src;
                         placedStraight.erase(placedStraight.begin() + bi);
                         branched = true;
                         break;
@@ -2667,6 +2694,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 sy = sortedImps[ii - 1].port.y;
             }
             const int gx = ip.x, gy = ip.y;
+            sourceOfImport[{ip.x, ip.y}] = {exps[curSrc].port.x, exps[curSrc].port.y};
 
             if (ep.fluid) {
                 if (std::abs(gx - sx) > 260 || std::abs(gy - sy) > 260 || (bx1 - bx0 > 310))
@@ -2998,10 +3026,41 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     combined.footprints.push_back({rev[k].x, rev[k].y, 1, 1});
                     board.addEntity(be, {rev[k].x, rev[k].y, 1, 1});
                     if (be.undergroundType.empty() && k + 1 < rev.size() && rev[k].dir == d) {
-                        placedStraight.push_back({rev[k].x, rev[k].y, d, idx});
+                        placedStraight.push_back({rev[k].x, rev[k].y, d, idx, curSrc});
                     }
                 }
             }
+        }
+    }
+
+    // An export belt no import is routed from would strand its machines' output:
+    // the cluster split gave the item more belts out than in.
+    {
+        std::set<std::pair<int, int>> used;
+        for (const auto& [ip, ep] : sourceOfImport) used.insert(ep);
+        for (const auto& gp : exportsList)
+            if (!gp.port.fluid && !used.count({gp.port.x, gp.port.y})) return fallbackDense("export_unrouted");
+    }
+    // Consumer clusters' targets join the connection of the export feeding their port.
+    for (int ci = 0; ci < nClust; ++ci) {
+        const auto& cb = blocks[ci];
+        const int dx = cb.offX, dy = cb.offY;
+        for (const auto& c : cb.info.connections) {
+            if (!c.external || !ios[ci].imports.count(c.itemId)) continue;
+            int target = -1;
+            auto src = sourceOfImport.find({c.from.first + dx - 1, c.from.second + dy});
+            if (src != sourceOfImport.end()) {
+                auto k = connOfExport.find(src->second);
+                if (k != connOfExport.end()) target = k->second;
+            }
+            if (target < 0) { // fluids (one network) or no recorded route: the producer's connection
+                auto pit = producerCluster.find(c.itemId);
+                if (pit == producerCluster.end()) continue;
+                auto ec = exportConnIdx.find({pit->second, c.itemId});
+                if (ec == exportConnIdx.end()) continue;
+                target = ec->second;
+            }
+            for (const auto& t : c.to) combined.connections[target].to.push_back({t.first + dx, t.second + dy});
         }
     }
 

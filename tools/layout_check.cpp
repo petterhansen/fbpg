@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
         out["bp"] = info.blueprintString;
         out["overlaps"] = info.overlaps;
         out["warnings"] = info.warnings;
+        if (!info.layoutBadge.empty()) out["badge"] = info.layoutBadge;
         out["plan_warnings"] = plan.warnings;
         out["connections"] = json::array();
         for (auto& c : info.connections) {
