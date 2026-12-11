@@ -1957,7 +1957,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                     if (onPath) continue;
                                 }
                                 int est = idxB(ex, ey) * 5 + (dIdx + 1);
-                                int ng = gCost[st] + 25;
+                                int ng = gCost[st] + 10 * k + 18;
                                 if (ng < gCost[est]) {
                                     gCost[est] = ng;
                                     parent[est] = st;
@@ -2298,7 +2298,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     }
 
     // ---- 2D Skyline Floorplanning of Cluster Blocks --------------------------
-    const int kCorridor = 5;
+    const int kCorridor = (nClust >= 4) ? 8 : 6;
     struct PlacedRect { int x, y, w, h; };
     std::vector<int> topoOrder(nClust), areaOrder(nClust);
     std::iota(topoOrder.begin(), topoOrder.end(), 0);
@@ -2486,11 +2486,39 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     const size_t hierGridSize = static_cast<size_t>(board.w) * board.h;
     std::vector<int> hierPipeFluid(hierGridSize, -1); // fluid id owning surface pipe/ptg
+    std::vector<int> hierPipeTunnel[2] = {std::vector<int>(hierGridSize, -1), std::vector<int>(hierGridSize, -1)}; // 0=H, 1=V
     std::vector<int> hierTunnelUg[2] = {std::vector<int>(hierGridSize, -1), std::vector<int>(hierGridSize, -1)}; // 0=H, 1=V
     int curFluidId = 0;
     for (size_t id = 0; id < hierGridSize; ++id) {
         if (board.flags[id] & fbpg::RouterBoard::Fluidish) {
             hierPipeFluid[id] = 999999; // cluster internal pipe or machine fluidbox (do not touch orthogonally)
+        }
+    }
+    // Pre-mark existing cluster pipe-to-ground tunnels so inter-cluster pipes never intercept them.
+    {
+        const int ptgId = board.nameId(pipes.toGround);
+        for (int y = board.y0; y < board.y0 + board.h; ++y) {
+            for (int x = board.x0; x < board.x0 + board.w; ++x) {
+                int id = board.at(x, y);
+                if (board.ugName[id] != ptgId) continue;
+                int d = board.ugDir[id];
+                int opp = fbpg::opposite(d);
+                int ux = fbpg::dxOf(opp), uy = fbpg::dyOf(opp);
+                int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
+                if (ux < 0 || uy < 0) continue; // scan once from each pair's East/South-facing partner
+                for (int k = 1; k <= pipes.toGroundMax; ++k) {
+                    int tx = x + k * ux, ty = y + k * uy;
+                    if (!board.in(tx, ty)) break;
+                    int tid = board.at(tx, ty);
+                    if (board.ugName[tid] == ptgId) {
+                        if (board.ugDir[tid] == opp) {
+                            for (int s = 0; s <= k; ++s)
+                                hierPipeTunnel[axis][board.at(x + s * ux, y + s * uy)] = 999999;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -2504,12 +2532,22 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         int myFluidId = exps[0].port.fluid ? (++curFluidId) : -1;
 
         // Route from export port(s) to each import port ip (allowing N/S/W direct entry turning East into ip).
-        // When there are more consumers than export ports, branch with a 1x2 splitter from a free straight tile.
+        // When there are more consumers than export ports, route the farthest consumer first so the trunk
+        // has plenty of straight tiles for 1x2 splitter branches.
+        std::vector<GlobalPort> sortedImps = imps;
+        if (!exps[0].port.fluid && sortedImps.size() > exps.size()) {
+            const LayoutPort& ep0 = exps[0].port;
+            std::stable_sort(sortedImps.begin(), sortedImps.end(), [&](const GlobalPort& a, const GlobalPort& b) {
+                int da = std::abs(a.port.x - ep0.x) + std::abs(a.port.y - ep0.y);
+                int db = std::abs(b.port.x - ep0.x) + std::abs(b.port.y - ep0.y);
+                return da > db;
+            });
+        }
         struct BeltNode { int x, y, dir; size_t entIdx; };
         std::vector<BeltNode> placedStraight;
-        for (size_t ii = 0; ii < imps.size(); ++ii) {
+        for (size_t ii = 0; ii < sortedImps.size(); ++ii) {
             const LayoutPort& ep = exps[std::min(ii, exps.size() - 1)].port;
-            const LayoutPort& ip = imps[ii].port;
+            const LayoutPort& ip = sortedImps[ii].port;
             int sx = ep.x, sy = ep.y, startDir = findDirAt(ep.x, ep.y, Direction::East);
             bool startOccupied = (board.f(sx, sy) & fbpg::RouterBoard::Occupied) != 0;
             if (ii >= exps.size() && !ep.fluid) {
@@ -2579,12 +2617,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     }
                 }
                 if (!branched) {
-                    if (synthDbg) std::cerr << "HIER_NO_SPLITTER: " << item << "\n";
+                    if (synthDbg) {
+                        std::cerr << "HIER_NO_SPLITTER: " << item
+                                  << " exps=" << exps.size() << " imps=" << imps.size()
+                                  << " straight=" << placedStraight.size()
+                                  << " ep=(" << ep.x << "," << ep.y << ") ip=(" << ip.x << "," << ip.y << ")\n";
+                    }
                     return fallbackDense("no_splitter_branch");
                 }
             } else if (ii > 0 && ep.fluid) {
-                sx = imps[ii - 1].port.x;
-                sy = imps[ii - 1].port.y;
+                sx = sortedImps[ii - 1].port.x;
+                sy = sortedImps[ii - 1].port.y;
             }
             const int gx = ip.x, gy = ip.y;
 
@@ -2657,15 +2700,19 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         int d = (x - px == 1) ? Direction::East : (x - px == -1) ? Direction::West
                               : (y - py == 1) ? Direction::South : Direction::North;
                         int dIdx = fbpg::dirIndex(d);
+                        int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
+                        if (hierPipeTunnel[axis][board.at(x, y)] < 0)
                         for (int k = 2; k <= pipes.toGroundMax; ++k) {
                             int ex = x + k * fbpg::dxOf(d), ey = y + k * fbpg::dyOf(d);
                             if (!board.in(ex, ey)) break;
                             int mx = x + (k - 1) * fbpg::dxOf(d), my = y + (k - 1) * fbpg::dyOf(d);
                             int mid = board.at(mx, my);
-                            if (board.ugName[mid] == board.nameId(pipes.toGround) &&
-                                (board.ugDir[mid] == d || board.ugDir[mid] == fbpg::opposite(d))) break;
+                            if (hierPipeTunnel[axis][mid] >= 0 ||
+                                (board.ugName[mid] == board.nameId(pipes.toGround) &&
+                                 (board.ugDir[mid] == d || board.ugDir[mid] == fbpg::opposite(d)))) break;
                             if (ex == gx && ey == gy) continue;
                             if (!okPipe(ex, ey)) continue;
+                            if (hierPipeTunnel[axis][board.at(ex, ey)] >= 0) continue;
                             {
                                 bool onPath = false;
                                 int p = st;
@@ -2676,7 +2723,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 if (onPath) continue;
                             }
                             int est = board.at(ex, ey) * 5 + (dIdx + 1);
-                            int ng = gCost[st] + 25;
+                            int ng = gCost[st] + 10 * k + 18;
                             if (ng < gCost[est]) {
                                 gCost[est] = ng; parent[est] = st;
                                 pq.push({ng + 10 * (std::abs(gx - ex) + std::abs(gy - ey)), est});
@@ -2730,10 +2777,18 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         // Also convert previous tile to ptg
                         if (!combined.entities.empty() && k > 0) {
                             int pid = path[k - 1] / 5;
+                            int px = board.x0 + (pid % board.w), py = board.y0 + (pid / board.w);
                             combined.entities.back().name = pipes.toGround;
                             combined.entities.back().direction = fbpg::opposite(d);
                             board.ugName[pid] = board.nameId(pipes.toGround);
                             board.ugDir[pid] = fbpg::opposite(d);
+                            int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
+                            int sdx = (x > px) ? 1 : (x < px ? -1 : 0);
+                            int sdy = (y > py) ? 1 : (y < py ? -1 : 0);
+                            for (int tx = px, ty = py; ; tx += sdx, ty += sdy) {
+                                hierPipeTunnel[axis][board.at(tx, ty)] = myFluidId;
+                                if (tx == x && ty == y) break;
+                            }
                         }
                     }
                     combined.entities.push_back(pe);
@@ -2831,7 +2886,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 }
                                 if (onPath) continue;
                             }
-                            int ng = gCost[s] + 24;
+                            int ng = gCost[s] + 10 * k + 18;
                             int ns = sid(ex, ey, di, 1);
                             if (ng < gCost[ns]) {
                                 gCost[ns] = ng; parent[ns] = s;

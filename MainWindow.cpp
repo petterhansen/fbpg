@@ -5,6 +5,7 @@
 #include <QHBoxLayout>
 #include <QApplication>
 #include <QClipboard>
+#include <QTextDocumentFragment>
 #include <QCompleter>
 #include <QThreadPool>
 #include <QSplitter>
@@ -453,8 +454,11 @@ void MainWindow::setupUi() {
     connect(addBookBtn, &QPushButton::clicked, this, [this, refreshBook]() {
         std::string bp = m_blueprintOutput ? m_blueprintOutput->text().toStdString() : "";
         if (bp.empty() || bp[0] != '0') return;
-        std::string label = m_plan.valid ? (m_processor.getItemName(m_plan.targetItem) + " (" + m_layoutInfoLabel->text().toStdString() + ")")
-                                         : "Blueprint";
+        std::string plainInfo = m_layoutInfoLabel
+            ? QTextDocumentFragment::fromHtml(m_layoutInfoLabel->text()).toPlainText().simplified().toStdString()
+            : "";
+        std::string label = m_plan.valid ? (m_processor.getItemName(m_plan.targetItem) + " (" + plainInfo + ")")
+                                         : (plainInfo.empty() ? "Blueprint" : plainInfo);
         m_bookEntries.push_back({label, bp});
         refreshBook();
     });
