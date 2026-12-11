@@ -1,0 +1,81 @@
+# FBPG — Factorio Blueprint Generator
+
+A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 production chains (vanilla + Space Exploration / Krastorio 2 data) and synthesizing import-ready `0eN...` blueprint strings and Blueprint Books.
+
+---
+
+## Key Features
+
+### Production Planning
+- **Tree & LP Balancing ([ProductionPlanner.cpp](ProductionPlanner.cpp), [LpSolver.cpp](LpSolver.cpp))**:
+  - Tree cost-based recipe selection with configurable **Max depth** and **Alternative lines** explorer.
+  - Optional **Two-Phase Simplex LP solver** to balance multi-output by-products (e.g., oil cracking) and profitable recipe loops (e.g., Biomatter, Kovarex).
+- **Multi-Target Factory / Mall Planner**: Queue multiple target items and rates together so upstream intermediates are shared across one unified blueprint.
+- **Flexible Rate Units**: Specify target throughput in `items / s`, `items / min`, `belts` (multiples of Default Belt speed), or `machines`.
+- **Plan Import ([PlannerImport.cpp](PlannerImport.cpp))**: Import production plans from Factory Planner, Helmod, or YAFC (including per-recipe machine and module assignments).
+
+### Layout Engines
+- **Mode 0–3 Bus & Pipeline Layouts ([PipelineLayout.cpp](PipelineLayout.cpp), [FoldLayout.cpp](FoldLayout.cpp))**:
+  - Column-based machine blocks, half-belt lane sharing, automatic inserter tiering & doubling, square folding, and optional train unloading/loading stations ([TrainStation.cpp](TrainStation.cpp)).
+  - **Dual-Sided Bus** placement (North & South of a central bus) and electric pole coverage.
+- **Mode 4: 2D Synthesizer ([SynthLayout.cpp](SynthLayout.cpp), [GridRouter.h](GridRouter.h))**:
+  - Simulated Annealing 2D macro placement with direct-insertion detection.
+  - Negotiated-congestion A* Steiner belt routing with multi-tier underground belt weaving (capped at **Max Researched Belt**), 1x2 splitter branching, and self-loop belt sharing.
+  - 4-neighbor A* fluid routing with pipe-to-ground hops and tunnel collision prevention.
+  - **Hierarchical 2D** clustering for large multi-stage chains, plus an interactive **Optimize 2D…** time-budgeted seed search.
+
+### Modules, Beacons, Power & Export
+- **Machine Modules & Beacons**:
+  - Modes: `Off`, `Auto` (fixes throughput shortfalls), `Always`, and `Smart Prod + Speed` (Productivity modules in eligible stages, Speed modules elsewhere).
+  - Configurable Beacon type, Beacon modules, and Beaconed column/2D placement.
+- **Power Plant Generator ([PowerPlant.cpp](PowerPlant.cpp))**:
+  - Standalone blueprints for **Steam** (Boiler + 2x Steam Engine), **Nuclear** (2xN Reactor arrays), **Solar + Accumulators**, **Gas Power Station (K2)**, and **Biomethanol Loop** (self-sustaining Water + Air -> Biomethanol), with one-click **Match factory draw**.
+- **BOM & Power Tab + Blueprint Book Export**:
+  - Live Bill of Materials, estimated power draw (MW), load/bottleneck overlay ([LoadAnalysis.cpp](LoadAnalysis.cpp)), and 0°/90°/180°/270° blueprint rotation.
+  - Bundle multiple production lines, power plants, and variants into a Factorio 2.0 **Blueprint Book** string.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- C++17 compiler (MSVC / GCC / Clang)
+- CMake >= 3.16
+- Qt6 (`Core`, `Gui`, `Widgets`)
+- `nlohmann/json` (`v3.11.3`) and `zlib` (`v1.3.1`) are fetched automatically via CMake `FetchContent`.
+
+### Configure & Build (Windows / Release)
+```powershell
+cmake -B build
+cmake --build build --config Release --target FactorioBlueprintGenerator layout_check
+```
+
+The GUI executable is written to `build/Release/FactorioBlueprintGenerator.exe` and the headless validator CLI to `build/Release/layout_check.exe`.
+
+---
+
+## Headless Validation & Testing
+
+Run the layout validator against `game-json/data.json`:
+
+```powershell
+# Quick validation suite across Mode 4
+python tools/run_checks.py --quick --modes 4
+
+# With beacons enabled
+$env:FBPG_BEACONS="1"; python tools/run_checks.py --quick --modes 4
+
+# Single target inspection (e.g., Electric Furnace or LP-balanced Biomatter)
+$env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-electric-furnace | python tools/validate_layout.py game-json/data.json --stats
+$env:FBPG_LP="1"; $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-kr-biomass | python tools/validate_layout.py game-json/data.json --stats
+```
+
+---
+
+## Project Structure
+- `main.cpp`, `MainWindow.*`, `BlueprintView.*`, `MachineGraphicsItem.*` — Qt6 GUI, interactive blueprint canvas, load overlay, Settings, Power Plant, and BOM/Blueprint Book tabs.
+- `DataProcessor.*`, `ProductionPlanner.cpp`, `LpSolver.*` — Recipe/entity index (`game-json/data.json`, `game-json/fluid-ports.json`), tree planner, Two-Phase Simplex LP solver, and Blueprint/Book compression.
+- `PipelineLayout.cpp`, `FoldLayout.cpp`, `TrainStation.cpp` — Bus/pipeline/folded layout generators and train station builders.
+- `SynthLayout.cpp`, `GridRouter.h` — Mode 4 2D Simulated Annealing + negotiated-congestion A* belt/pipe synthesizer and hierarchical cluster router.
+- `PowerPlant.cpp` — Steam, Nuclear, Solar, Gas, and Biomethanol power plant generators.
+- `tools/` — Headless `layout_check`, `validate_layout.py`, `run_checks.py`, and in-game probe scripts.
