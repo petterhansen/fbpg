@@ -1,0 +1,93 @@
+-- Inserter throughput per set-up, at one inserter capacity research level.
+-- tools/ingame_inserter_probe.py fills in __LEVEL__ and runs it headless.
+local LEVEL = __LEVEL__
+local NORMAL = { 0, 0, 1, 1, 1, 1, 1, 2 } -- Factorio 2.0 capacity bonus per research level
+local BULK = { 0, 1, 2, 3, 4, 6, 8, 10 }
+local KINDS = { "inserter", "long-handed-inserter", "fast-inserter", "bulk-inserter", "kr-superior-inserter", "kr-superior-long-inserter" }
+local T0, T1 = 900, 4500 -- measured from 15 s to 75 s
+local SAMPLE = 600
+local rigs = {}
+
+local function ent(s, name, x, y, dir, extra)
+  local p = { name = name, position = { x + 0.5, y + 0.5 }, force = "player", direction = dir and defines.direction[dir] or nil }
+  if extra then for k, v in pairs(extra) do p[k] = v end end
+  return s.create_entity(p)
+end
+local function src(s, x, y)
+  local c = ent(s, "infinity-chest", x, y)
+  c.set_infinity_container_filter(1, { name = "iron-plate", count = 100, index = 1 })
+  return c
+end
+-- Turn an inserter until it picks up at (px, py).
+local function aim(i, px, py)
+  for _ = 1, 4 do
+    local p = i.pickup_position
+    if math.floor(p.x) == px and math.floor(p.y) == py then return true end
+    i.rotate()
+  end
+  return false
+end
+
+local function setup()
+  local s = game.surfaces[1]
+  local tiles = {}
+  for x = -5, 300 do for y = -60, 30 do tiles[#tiles + 1] = { name = "lab-dark-1", position = { x, y } } end end
+  s.set_tiles(tiles)
+  for _, e in pairs(s.find_entities()) do if e.type ~= "character" then e.destroy() end end
+  local f = game.forces.player
+  f.inserter_stack_size_bonus = NORMAL[LEVEL + 1]
+  f.bulk_inserter_capacity_bonus = BULK[LEVEL + 1]
+  local eei = ent(s, "electric-energy-interface", -3, 20)
+  eei.power_production = 1e10; eei.electric_buffer_size = 1e11
+  for x = -3, 300, 16 do for y = -50, 20, 16 do ent(s, "substation", x, y) end end
+  local x = 0
+  for _, kind in ipairs(KINDS) do
+    if prototypes.entity[kind] then
+      local reach = kind:find("long") and 2 or 1
+      -- chest -> chest
+      src(s, x, 0); local i = ent(s, kind, x + reach, 0); local c = ent(s, "steel-chest", x + 2 * reach, 0)
+      rigs[#rigs + 1] = { kind = kind, case = "chest>chest", sink = c, ok = aim(i, x, 0) }
+      -- full belt (both lanes, backed up) -> chest
+      src(s, x, 12); ent(s, "kr-loader", x, 11, "north", { type = "output" })
+      for y = 10, -30, -1 do ent(s, "transport-belt", x, y, "north") end
+      i = ent(s, kind, x + reach, -5); c = ent(s, "steel-chest", x + 2 * reach, -5)
+      rigs[#rigs + 1] = { kind = kind, case = "belt2>chest", sink = c, ok = aim(i, x, -5) }
+      -- one-lane belt (sideloaded, backed up) -> chest
+      local bx = x + 6
+      src(s, bx - 3, 8); ent(s, "kr-loader", bx - 2, 8, "east", { type = "output" }); ent(s, "transport-belt", bx - 1, 8, "east")
+      for y = 9, -30, -1 do ent(s, "transport-belt", bx, y, "north") end
+      i = ent(s, kind, bx + reach, -5); c = ent(s, "steel-chest", bx + 2 * reach, -5)
+      rigs[#rigs + 1] = { kind = kind, case = "belt1>chest", sink = c, ok = aim(i, bx, -5) }
+      -- chest -> moving belt that empties into a loader and chest
+      local dx = x + 12
+      src(s, dx + 2 * reach, -40); i = ent(s, kind, dx + reach, -40)
+      for y = -40, -48, -1 do ent(s, "transport-belt", dx, y, "north") end
+      ent(s, "kr-loader", dx, -49, "north", { type = "input" }); c = ent(s, "steel-chest", dx, -50)
+      rigs[#rigs + 1] = { kind = kind, case = "chest>belt", sink = c, ok = aim(i, dx + 2 * reach, -40) }
+      x = x + 22
+    end
+  end
+  -- SE meteor showers hit Nauvis: a hit pole stops everything (as in ingame_test).
+  s.peaceful_mode = true
+  pcall(function() settings.global["se-meteor-interval"] = { value = 2880 } end)
+  for _, e in pairs(s.find_entities()) do if e.type ~= "character" then e.destructible = false end end
+end
+
+local before, unpowered = {}, 0
+script.on_event(defines.events.on_tick, function(ev)
+  if ev.tick == 1 then setup() end
+  if ev.tick > T0 and ev.tick <= T1 and ev.tick % SAMPLE == 0 then
+    for _, e in pairs(game.surfaces[1].find_entities_filtered({ type = "inserter" })) do
+      if e.status == defines.entity_status.no_power or e.status == defines.entity_status.low_power then unpowered = unpowered + 1 end
+    end
+  end
+  if ev.tick == T0 then for k, r in ipairs(rigs) do before[k] = r.sink.get_item_count("iron-plate") end end
+  if ev.tick == T1 then
+    local out = { level = LEVEL, unpowered_samples = unpowered, rigs = {} }
+    for k, r in ipairs(rigs) do
+      out.rigs[#out.rigs + 1] = { kind = r.kind, case = r.case, aimed = r.ok,
+        rate = (r.sink.get_item_count("iron-plate") - before[k]) / ((T1 - T0) / 60) }
+    end
+    helpers.write_file("fbpg-inserter-" .. LEVEL .. ".json", helpers.table_to_json(out))
+  end
+end)

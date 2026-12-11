@@ -10,6 +10,7 @@
 // or when a layout cannot be routed cleanly within the time budget.
 #include "DataProcessor.h"
 #include "GridRouter.h"
+#include "LoadAnalysis.h"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -180,7 +181,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             GlobalSettings sub = settings;
             sub.synthTimeBudget = std::max(1.0, maxSeconds - elapsed());
             LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att);
-            if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback) {
+            // Every belt route must arrive, as the game pairs underground belts.
+            if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback &&
+                analyzeLoad(res, stages, *this).unreached.empty()) {
                 int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
                 for (const auto& f : res.footprints) {
                     x0 = std::min(x0, f[0]); y0 = std::min(y0, f[1]);
@@ -791,6 +794,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     std::vector<std::array<int, 4>> placedInsFp;
 
     // Direct insertion pass: couple 1-tile-adjacent (P, C) pairs directly.
+    // A linked producer serves only its direct consumers (never also a belt,
+    // whose inserter would race them for the producer's output), and a linked
+    // consumer gets the item from that producer only. A linked producer's spare
+    // output is written off, so a link is made only while the other producers
+    // can still cover everything else.
+    std::map<std::string, double> sumOut, sumIn;
+    for (int i = 0; i < N; ++i) {
+        sumOut[macros[i].stage->itemId] += macros[i].remOut;
+        for (const auto& [it, r] : macros[i].remIn) sumIn[it] += r;
+    }
+    std::vector<char> dedicated(N, 0);
     for (int p = 0; p < N; ++p) {
         if (macros[p].remOut <= 1e-6) continue;
         const std::string& item = macros[p].stage->itemId;
@@ -802,10 +816,29 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int d = adjacentDir(macros[p], macros[c], 1, ov0, ov1);
             if (d < 0) continue;
 
-            double need = std::min(macros[p].remOut, it->second);
+            // In-game a consumer takes from whichever source is quickest and a
+            // producer whose only outlets are direct links blocks when they are
+            // full, so a planned split between sources does not hold (furnaces sat
+            // blocked while gear machines starved). Link only as the consumer's
+            // single source of the item, covering all its demand.
+            const double need = it->second;
+            if (macros[p].remOut + 1e-6 < need) continue;
+            if (sumOut[item] - macros[p].remOut + 1e-6 < sumIn[item] - need) continue;
             std::string insN;
             double perIns = bestInserterFor(need, insN);
             int wantIns = std::max(1, static_cast<int>(std::ceil(need / perIns - 1e-9)));
+            {
+                int freeSlots = 0;
+                for (int pos = ov0; pos < ov1; ++pos) {
+                    int ix = 0, iy = 0;
+                    if (d == Direction::East) { ix = macros[p].x + macros[p].w; iy = pos; }
+                    else if (d == Direction::West) { ix = macros[p].x - 1; iy = pos; }
+                    else if (d == Direction::South) { ix = pos; iy = macros[p].y + macros[p].h; }
+                    else { ix = pos; iy = macros[p].y - 1; }
+                    if (inB(ix, iy) && staticOcc[idxB(ix, iy)] == 0) ++freeSlots;
+                }
+                if (freeSlots < wantIns) continue;
+            }
             int placed = 0;
             for (int pos = ov0; pos < ov1 && placed < wantIns; ++pos) {
                 int ix = 0, iy = 0;
@@ -824,13 +857,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 placedInsFp.push_back({ix, iy, 1, 1});
                 ++placed;
             }
-            if (placed > 0) {
-                double moved = std::min(need, placed * perIns);
-                macros[p].remOut -= moved;
-                it->second -= moved;
+            if (placed > 0) { // placed == wantIns: the free slots were counted above
+                macros[p].remOut -= need;
+                it->second = 0.0;
+                sumOut[item] -= need;
+                sumIn[item] -= need;
+                dedicated[p] = 1;
             }
         }
     }
+    for (int p = 0; p < N; ++p)
+        if (dedicated[p]) macros[p].remOut = 0.0; // no belt outlet: its spare output is written off
 
     // Build remaining belt nets, splitting any item exceeding 1 belt's capacity
     // into parallel 2D sub-nets so high-throughput builds work at any belt tier.
@@ -2970,6 +3007,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     finishLayout(combined, settings);
     if (combined.overlaps > 0) return fallbackDense("combined_overlaps");
+    // The router can join a route onto a belt it cannot actually feed: check every
+    // route arrives, as the game pairs underground belts.
+    if (!analyzeLoad(combined, stages, *this).unreached.empty()) return fallbackDense("inter_cluster_unconnected");
     combined.layoutBadge = "Hierarchical 2D (" + std::to_string(synthClusters2D) + "/" + std::to_string(nClust) + " clusters 2D)";
     return combined;
 }

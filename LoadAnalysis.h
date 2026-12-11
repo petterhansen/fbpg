@@ -28,6 +28,9 @@ struct MachineLoad {
 
 struct LoadReport {
     std::vector<LoadEntry> belts, pipes;
+    // Belt routes that do not arrive, as the game pairs underground belts:
+    // "<item> from (x, y) never reaches (x, y)".
+    std::vector<std::string> unreached;
     std::vector<MachineLoad> machines;
     int pipeSegments = 0; // pipe networks before pumps join them
     // Worst spots at or above minRatio, at most one per stretch of belt or pipe.

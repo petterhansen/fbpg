@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 // Layout test driver: plans each target item at 1/s, generates its blueprint
 // and prints one JSON line per item for tools/validate_layout.py.
@@ -70,6 +71,8 @@ int main(int argc, char** argv) {
     GlobalSettings g;
     g.defaultBelt = "transport-belt";
     g.defaultInserter = "inserter";
+    if (const char* ins = std::getenv("FBPG_INSERTER")) g.defaultInserter = ins; // test only
+    if (const char* r = std::getenv("FBPG_RATE")) rate = std::atof(r); // test only: target items/s
     g.defaultAssembler = "assembling-machine-3";
     if (const char* mb = std::getenv("FBPG_MAX_BELT")) {
         g.maxBelt = mb;
@@ -99,6 +102,23 @@ int main(int argc, char** argv) {
         if (!plan.valid) { out["skip"] = plan.error; std::cout << out.dump() << "\n"; continue; }
         std::unordered_map<std::string, std::string> sel;
         for (auto& s : plan.stages) sel[s.recipeId] = s.machineId;
+        if (const char* pref = std::getenv("FBPG_PREFER")) { // test only: comma list of machines to use where they can
+            std::string list = pref;
+            for (auto& s : plan.stages) {
+                for (size_t i = 0; i <= list.size();) {
+                    size_t j = list.find(',', i); if (j == std::string::npos) j = list.size();
+                    const std::string m = list.substr(i, j - i); i = j + 1;
+                    std::string id;
+                    for (const auto& a : s.availableMachines) if (a == m || a == "item-" + m) id = a;
+                    if (id.empty()) continue;
+                    sel[s.recipeId] = id;
+                    MachineInfo was, now; // planned load follows the machine used
+                    if (id != s.machineId && p.getMachineInfo(s.machineId, was) && p.getMachineInfo(id, now) && now.speed > 0)
+                        s.machinesExact *= was.speed / now.speed;
+                    break;
+                }
+            }
+        }
         auto info = p.generateBlueprint(plan.stages, sel, g);
         if (!info.error.empty()) { out["skip"] = info.error; std::cout << out.dump() << "\n"; continue; }
         out["bp"] = info.blueprintString;

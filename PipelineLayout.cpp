@@ -67,6 +67,7 @@
 // routed (A*, with undergrounds and pipe-to-grounds); if they cannot be, the
 // one-line layout is kept.
 #include "DataProcessor.h"
+#include "LoadAnalysis.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -305,9 +306,15 @@ std::string fmt(double v) {
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages,
                                             const std::unordered_map<std::string, std::string>& machineSelections,
                                             const GlobalSettings& settings) {
-    if (settings.layoutMode == 4) return synthLayout(stages, machineSelections, settings);
-    if (settings.squareFold) return foldLayout(stages, machineSelections, settings);
-    return layoutBest(stages, machineSelections, settings, nullptr, true);
+    LayoutInfo l = settings.layoutMode == 4 ? synthLayout(stages, machineSelections, settings)
+                 : settings.squareFold      ? foldLayout(stages, machineSelections, settings)
+                                            : layoutBest(stages, machineSelections, settings, nullptr, true);
+    if (l.error.empty()) {
+        const auto lost = analyzeLoad(l, stages, *this).unreached;
+        for (size_t i = 0; i < lost.size() && i < 5; ++i) l.warnings.push_back("Belt not connected: " + lost[i]);
+        if (lost.size() > 5) l.warnings.push_back(std::to_string(lost.size() - 5) + " more belts not connected");
+    }
+    return l;
 }
 
 LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
@@ -2633,10 +2640,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     for (int k = b.chestRow0; k <= b.chestRow1; ++k)
                         add1(inserterName, b.X(2), top + k, Direction::West);
                 } else {
-                    // chest, the inserter filling it (producer's side) and the one emptying it
+                    // chest, the inserter filling it (producer's side) and the one emptying it.
+                    // One open slot: a full chest stops its producer at once, so a
+                    // producer that gets more input than its consumer uses leaves the
+                    // rest to the other producers on that input, instead of filling a
+                    // whole chest first (hours, while the others' consumers starve).
                     for (int k = b.chestRow0; k <= b.chestRow1; ++k) {
                         add1(inserterName, b.X(0), top + k, Direction::West);
-                        add1(chestName, b.X(1), top + k, Direction::North);
+                        add1(chestName, b.X(1), top + k, Direction::North).bar = 1;
                         add1(inserterName, b.X(2), top + k, Direction::West);
                     }
                 }
@@ -3610,6 +3621,7 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         if (ent.direction != 0) e["direction"] = ent.direction;
         if (!ent.recipe.empty()) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
+        if (ent.bar >= 0) e["bar"] = ent.bar;
         if (!ent.station.empty()) e["station"] = ent.station;
         if (!ent.items.empty()) {
             // Factorio 2.0 BlueprintInsertPlan array (defines.inventory.*_modules):

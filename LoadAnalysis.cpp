@@ -236,7 +236,13 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
     std::unordered_map<Key, std::set<std::string>> itemAt;
     for (const auto& c : layout.connections) {
         if (c.itemId.rfind("fluid-", 0) == 0) continue;
-        for (Key t : trace(key(c.from.first, c.from.second))) itemAt[t].insert(c.itemId);
+        const auto seen = trace(key(c.from.first, c.from.second));
+        for (Key t : seen) itemAt[t].insert(c.itemId);
+        for (const auto& to : c.to)
+            if (!seen.count(key(to.first, to.second)))
+                rep.unreached.push_back(data.getItemName(c.itemId) + " from (" + std::to_string(c.from.first) + ", " +
+                                        std::to_string(c.from.second) + ") never reaches (" + std::to_string(to.first) +
+                                        ", " + std::to_string(to.second) + ")");
     }
 
     // ---- belt throughput (validate_layout.py throughput())

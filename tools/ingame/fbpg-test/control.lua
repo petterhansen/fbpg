@@ -186,7 +186,9 @@ local function setup()
   local produced, consumed = {}, {}
   for _, m in pairs(surface.find_entities_filtered({ area = area, type = { "assembling-machine", "furnace" } })) do
     local rec = m.get_recipe()
+    local bb = m.bounding_box
     local info = { e = m, name = m.name, pos = to_layout(m.position), recipe = rec and rec.name or nil,
+      box = { to_layout(bb.left_top), to_layout(bb.right_bottom) },
       counts = {}, samples = 0 }
     if rec then
       info.energy = rec.energy
@@ -205,6 +207,13 @@ local function setup()
     storage.machines[#storage.machines + 1] = info
   end
   r.machines = #storage.machines
+
+  -- Inserters: status while measuring, and which machine they feed or empty.
+  storage.inserters = {}
+  for _, i in pairs(surface.find_entities_filtered({ area = area, type = "inserter" })) do
+    storage.inserters[#storage.inserters + 1] = { e = i, name = i.name, pos = to_layout(i.position),
+      pickup = to_layout(i.pickup_position), drop = to_layout(i.drop_position), counts = {}, samples = 0 }
+  end
 
   storage.pumps = {}
   for _, p in pairs(surface.find_entities_filtered({ area = area, type = "pump" })) do
@@ -298,7 +307,7 @@ local function drain(counting)
 end
 
 local function sample()
-  for _, list in pairs({ storage.machines, storage.pumps }) do
+  for _, list in pairs({ storage.machines, storage.pumps, storage.inserters or {} }) do
     for _, m in pairs(list) do
       if m.e.valid then
         local st = status_name[m.e.status] or tostring(m.e.status)
@@ -357,7 +366,7 @@ local function finish()
   r.machine_report = {}
   for _, m in pairs(storage.machines) do
     local e = m.e
-    local entry = { name = m.name, pos = m.pos, recipe = m.recipe, status = m.counts, samples = m.samples }
+    local entry = { name = m.name, pos = m.pos, recipe = m.recipe, status = m.counts, samples = m.samples, box = m.box }
     if e.valid and m.energy then
       local crafts = e.products_finished - (m.start_finished or 0)
       entry.crafts = crafts
@@ -398,6 +407,22 @@ local function finish()
     r.machine_report[#r.machine_report + 1] = entry
   end
   r.made_per_s = made / secs
+  -- Belt contents at the end, per tile and lane (for diagnosing jams).
+  r.belt_report = {}
+  for _, b in pairs(game.surfaces[1].find_entities_filtered({ type = { "transport-belt", "underground-belt", "splitter" } })) do
+    local lanes = {}
+    for li = 1, b.get_max_transport_line_index() do
+      local c = {}
+      for _, it in pairs(b.get_transport_line(li).get_contents()) do c[it.name] = it.count end
+      if next(c) then lanes[tostring(li)] = c end
+    end
+    if next(lanes) then r.belt_report[#r.belt_report + 1] = { pos = to_layout(b.position), name = b.name, lanes = lanes } end
+  end
+  r.inserter_report = {}
+  for _, i in pairs(storage.inserters or {}) do
+    r.inserter_report[#r.inserter_report + 1] = { name = i.name, pos = i.pos, pickup = i.pickup, drop = i.drop,
+      status = i.counts, samples = i.samples }
+  end
   r.pump_report = {}
   for _, p in pairs(storage.pumps) do
     r.pump_report[#r.pump_report + 1] = { pos = p.pos, status = p.counts, samples = p.samples }

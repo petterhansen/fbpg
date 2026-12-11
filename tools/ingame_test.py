@@ -28,7 +28,7 @@ MODS = os.path.join(RUN, "mods")
 TEST_MOD = os.path.join(HERE, "fbpg-test")
 ROOT_MODS = ["space-exploration", "Krastorio2"]
 BUILTIN = {"base", "core", "elevated-rails", "quality", "space-age"}
-PLANNED_RATE = 1.0  # layout_check plans every target at 1/s
+PLANNED_RATE = float(os.environ.get("FBPG_RATE", "1.0"))  # layout_check reads the same variable
 PIPE_EXTENT = 320   # Factorio default pipeline extent (utility-constants)
 
 
@@ -265,6 +265,19 @@ def report(target, mode, fold, rec, job, r):
         for x in ms:
             bad = {k: v for k, v in x["status"].items() if k in BAD}
             if bad: problems.append(f"{x['name']} at ({x['pos']['x']}, {x['pos']['y']}): {bad}")
+    # Machines well below plan: what their inserters spend the time doing.
+    inside = lambda p, bx: bx and bx[0]["x"] <= p["x"] <= bx[1]["x"] and bx[0]["y"] <= p["y"] <= bx[1]["y"]
+    slow = sorted((mr for mr in r["machine_report"] if mr.get("box") and mr.get("utilization", 1) < 0.9 * min(
+        (load.get(mr.get("recipe") or "", 0) / max(1, len(by.get(mr.get("recipe") or "", [1])))) or 0, 1.0)),
+        key=lambda mr: mr.get("utilization", 0))[:4]
+    for mr in slow:
+        lines.append(f"  inserters of {mr['recipe']} at ({mr['pos']['x']}, {mr['pos']['y']}), working {100 * mr.get('utilization', 0):.0f}%:")
+        for ir in r.get("inserter_report", []):
+            role = "in " if inside(ir["drop"], mr["box"]) else "out" if inside(ir["pickup"], mr["box"]) else None
+            if not role: continue
+            tot = sum(ir["status"].values()) or 1
+            st = ", ".join(f"{k} {100 * v / tot:.0f}%" for k, v in sorted(ir["status"].items(), key=lambda kv: -kv[1]) if v / tot >= 0.02)
+            lines.append(f"    {role} {ir['name']:28s} at ({ir['pos']['x']}, {ir['pos']['y']}): {st}")
     stuck = {}  # recipe -> [count, first machine, what it lacks]
     for mr in r["machine_report"]:
         s = mr["status"]; tot = sum(s.values()) or 1

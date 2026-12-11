@@ -70,6 +70,19 @@ $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-electric-furnace | pyt
 $env:FBPG_LP="1"; $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-kr-biomass | python tools/validate_layout.py game-json/data.json --stats
 ```
 
+### In-game tests
+
+`tools/ingame_test.py TARGET --mode M` builds a layout in a headless Factorio (its own
+setup in `tools/ingame/run`) and measures delivered output, every machine's state, the
+inserters of machines below plan, and belt contents (`--json` keeps them). Mode 4 lines
+fill long belts first: judge a shortfall with a long `--warmup` (e.g. 10800) before
+calling it a layout fault. `tools/ingame_inserter_probe.py` measures real inserter speeds.
+
+Test-only switches read by `layout_check` (and so by `ingame_test.py`):
+`FBPG_RATE` (target items/s, default 1), `FBPG_INSERTER` (default inserter),
+`FBPG_PREFER` (comma list of machines to use wherever they can make the recipe, e.g.
+`electric-furnace,assembling-machine-3`), `FBPG_INSERTER_RESEARCH` (0-7).
+
 ---
 
 ## Project Structure

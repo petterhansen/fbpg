@@ -1,0 +1,9 @@
+{
+  "name": "fbpg-test",
+  "version": "0.1.0",
+  "title": "FBPG inserter probe",
+  "author": "FBPG",
+  "factorio_version": "2.1",
+  "description": "Measures inserter throughput per set-up. Used by tools/ingame_inserter_probe.py.",
+  "dependencies": ["base"]
+}

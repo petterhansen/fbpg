@@ -36,6 +36,7 @@ struct BlueprintEntity {
     int direction = 0; // A Direction:: value (Factorio 2.0 16-way scheme)
     std::string recipe; // For assemblers
     std::string undergroundType; // "input" / "output" for underground belts
+    int bar = -1; // containers: index of the first locked slot (-1 = no limit)
 
     // Display panels (input labels): shown text and icon signal
     std::string text;
