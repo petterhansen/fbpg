@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <algorithm>
 #include <cstdlib>
 // Layout test driver: plans each target item at 1/s, generates its blueprint
@@ -5,6 +6,8 @@
 //   layout_check.exe all | python tools/validate_layout.py game-json/data.json
 //   layout_check.exe item-electronic-circuit | python tools/validate_layout.py game-json/data.json --verbose
 //   layout_check.exe --list   (all target ids; tools/run_checks.py runs them in parallel)
+//   layout_check.exe item-roboport@0.05   (a target at its own rate; FBPG_RATE sets the default, 1/s)
+//   FBPG_PLAN_ONLY=1: print each plan's machine and stage counts, no layout
 //   FBPG_SURFACE=space: plan and lay out for space (SE rules, scaffolding tiles)
 //   FBPG_LOADS=1 adds the C++ belt loads (LoadAnalysis); validate_layout.py compares them with its own
 
@@ -57,7 +60,8 @@ static int importCheck(const DataProcessor& p, const char* file, const std::stri
 }
 int main(int argc, char** argv) {
     DataProcessor p;
-    if (!p.loadData("E:/Projects/FBPG/game-json/data.json")) return 1;
+    const std::string dataDir = DataProcessor::findDataDir(std::filesystem::absolute(argv[0]).parent_path().string());
+    if (dataDir.empty() || !p.loadData(dataDir + "data.json")) { std::cerr << "no game-json/data.json found\n"; return 1; }
     PlannerOptions o; o.preferredMachine = "assembling-machine-3";
     double rate = 1.0;
     std::vector<std::string> targets;
@@ -94,10 +98,21 @@ int main(int argc, char** argv) {
     }
     const char* surface = std::getenv("FBPG_SURFACE"); // "space" or planet (default)
     if (surface && std::string(surface) == "space") o.surface = g.surface = Surface::Space;
-    for (auto& t : targets) {
+    for (auto& arg : targets) {
+        // TARGET@RATE overrides FBPG_RATE for that target (tools/realistic_targets.py)
+        const size_t at = arg.find('@');
+        const std::string t = arg.substr(0, at);
+        const double tRate = at == std::string::npos ? rate : std::atof(arg.c_str() + at + 1);
         if (std::getenv("FBPG_STACK_DUMP")) std::cerr << "TARGET " << t << std::endl;
-        auto plan = p.planProduction(t, rate, o);
+        auto plan = p.planProduction(t, tRate, o);
         json out; out["target"] = t;
+        out["rate"] = tRate;
+        if (std::getenv("FBPG_PLAN_ONLY")) { // test only: the plan's size, no layout
+            if (!plan.valid) out["skip"] = plan.error;
+            else { out["machines"] = plan.totalMachines; out["stages"] = plan.stages.size(); }
+            std::cout << out.dump() << "\n";
+            continue;
+        }
         out["surface"] = g.surface == Surface::Space ? "space" : "planet";
         if (!plan.valid) { out["skip"] = plan.error; std::cout << out.dump() << "\n"; continue; }
         std::unordered_map<std::string, std::string> sel;

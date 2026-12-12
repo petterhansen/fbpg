@@ -340,28 +340,33 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
             if (!again || round >= 8) return l;
         }
     };
-    auto build = [&](bool chains) {
-        if (settings.layoutMode >= 1 && settings.layoutMode != 3 && !std::getenv("FBPG_PITCH2")) {
-            LayoutInfo tight = generate(settings, chains, 1);
-            bool ok = tight.error.empty() && tight.overlaps == 0;
-            for (const auto& w : tight.warnings)
-                if (w.rfind("internal:", 0) == 0) {
-                    if (ok && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 " << w << std::endl;
-                    ok = false;
-                }
-            if (tight.overlaps && std::getenv("FBPG_PITCH_DEBUG")) std::cerr << "PITCH1 overlaps " << tight.overlaps << std::endl;
-            if (ok) return tight;
-        }
-        LayoutInfo res = generate(settings, chains, 2);
-        if (settings.layoutMode == 3) {
-            bool ok = res.error.empty() && res.overlaps == 0;
-            for (const auto& w : res.warnings)
-                if (w.rfind("internal:", 0) == 0) ok = false;
-            if (!ok) {
-                GlobalSettings fb = settings;
-                fb.layoutMode = 2;
-                return generate(fb, chains, 2);
+    auto clean = [](const LayoutInfo& l) {
+        if (!l.error.empty() || l.overlaps) return false;
+        for (const auto& w : l.warnings)
+            if (w.rfind("internal:", 0) == 0) return false;
+        return true;
+    };
+    // Compact and dense try the one-tile bus pitch first; mode 3 (stacked) that
+    // leaves inconsistencies is laid out as dense instead.
+    auto buildFor = [&](const GlobalSettings& s, bool chains) {
+        if (s.layoutMode >= 1 && s.layoutMode != 3 && !std::getenv("FBPG_PITCH2")) {
+            LayoutInfo tight = generate(s, chains, 1);
+            if (std::getenv("FBPG_PITCH_DEBUG")) {
+                if (tight.overlaps) std::cerr << "PITCH1 overlaps " << tight.overlaps << std::endl;
+                else if (tight.error.empty())
+                    for (const auto& w : tight.warnings)
+                        if (w.rfind("internal:", 0) == 0) { std::cerr << "PITCH1 " << w << std::endl; break; }
             }
+            if (clean(tight)) return tight;
+        }
+        return generate(s, chains, 2);
+    };
+    auto build = [&](bool chains) {
+        LayoutInfo res = buildFor(settings, chains);
+        if (settings.layoutMode == 3 && !clean(res)) {
+            GlobalSettings fb = settings;
+            fb.layoutMode = 2;
+            return buildFor(fb, chains);
         }
         return res;
     };
@@ -2217,7 +2222,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
     for (const auto& row : rows) {
-        if (row.fluid || row.mixed) continue;
+        if (row.fluid) continue;
+        if (row.mixed) { // a lane per item, shared by every part of the stage
+            if (row.tier.speed + 1e-9 < row.needSpeed)
+                warnOnce(getItemName(row.itemX) + " + " + getItemName(row.itemY) + ": need " + fmt(row.needSpeed / 2.0) +
+                         "/s per lane, more than the fastest belt carries on one lane");
+            continue;
+        }
         if (row.tier.speed + 1e-9 < row.needSpeed) {
             warnOnce(getItemName(row.item) + ": needs " + fmt(row.needSpeed / (row.fromProducer ? 2.0 : 1.0)) +
                      "/s, more than the fastest belt carries" + (row.fromProducer ? " on one lane" : ""));
@@ -2319,7 +2330,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     {
         const int n = static_cast<int>(rows.size());
         std::vector<int> lo(n, INT_MAX), hi(n, INT_MIN);
-        auto span = [&](int r, int x) { lo[r] = std::min(lo[r], x); hi[r] = std::max(hi[r], x); };
+        std::vector<std::vector<int>> pts(n); // columns where the row has a surface tile it cannot hop: start, taps, joins, ends
+        auto span = [&](int r, int x) { lo[r] = std::min(lo[r], x); hi[r] = std::max(hi[r], x); pts[r].push_back(x); };
         for (int r = 0; r < n; ++r) {
             const Row& row = rows[r];
             if (row.start == INT_MIN) continue;
@@ -2331,6 +2343,16 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if ((row.drain && !row.drainDown) || row.exportRight) span(r, rightEdge + 1);
             if (row.overflowTo >= 0 && !row.taps.empty()) span(r, row.overflowX);
         }
+        // A South-lane join drops under its row and turns up into it from below,
+        // on the two tiles under the row. A row whose track lies there hops those
+        // columns underground, so it needs an ordinary tile on either side: none of
+        // its own fixed tiles (start, taps and their splitters, joins, end) may lie
+        // within a tile of them.
+        std::vector<std::vector<std::pair<int, int>>> southFoot(n);
+        for (int r = 0; r < n; ++r)
+            for (size_t k = 0; k < rows[r].joins.size(); ++k)
+                if (rows[r].start != INT_MIN && k < rows[r].joinSouth.size() && rows[r].joinSouth[k])
+                    southFoot[r].push_back({rows[r].joins[k] - 1, rows[r].joins[k] + 1});
         std::vector<std::vector<int>> above(n); // rows that must be on a smaller track
         std::vector<std::vector<int>> under(n); // rows that must be on a smaller track, any distance
         struct StackRows { int lower, upper; std::string item; }; // stacked pairs' output rows
@@ -2378,6 +2400,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         const bool share = settings.layoutMode >= 1;
         std::vector<std::vector<std::pair<int, int>>> used; // per track: occupied spans
         std::vector<std::vector<char>> usedFluid;            // per track: span is a pipe row
+        std::vector<std::vector<std::pair<int, int>>> footAt; // per track: South-join turns of rows above
+        std::vector<std::vector<int>> ptsAt;                  // per track: fixed tiles of its rows
+        auto hops = [](const std::vector<int>& xs, const std::vector<std::pair<int, int>>& feet) {
+            for (const auto& [a, c] : feet)
+                for (int x : xs)
+                    if (x >= a - 1 && x <= c + 1) return false;
+            return true;
+        };
         int beltTracks = 0;
         std::vector<int> rowOrder(n);
         for (int i = 0; i < n; ++i) rowOrder[i] = i;
@@ -2420,9 +2450,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 if (lo[r] <= hi[r]) {
                     for (;; ++t) {
                         if (t >= static_cast<int>(used.size())) { used.resize(t + 1); usedFluid.resize(t + 1); }
+                        if (t + 2 >= static_cast<int>(footAt.size())) { footAt.resize(t + 3); ptsAt.resize(t + 3); }
                         bool free = share || used[t].empty();
                         for (const auto& [a, c] : used[t])
                             if (!(hi[r] + 2 < a || c + 2 < lo[r])) { free = false; break; }
+                        free = free && hops(pts[r], footAt[t]);
+                        for (int k = 1; free && pitch * k <= 2; ++k) free = hops(ptsAt[t + k], southFoot[r]);
                         // Pitch 1: pipes on neighbouring tracks would join.
                         if (free && pitch == 1 && rows[r].fluid)
                             for (int nt : {t - 1, t + 1})
@@ -2432,6 +2465,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                         if (free) break;
                     }
                     used[t].push_back({lo[r], hi[r]});
+                    for (int k = 1; pitch * k <= 2; ++k)
+                        for (const auto& f : southFoot[r]) footAt[t + k].push_back(f);
+                    ptsAt[t].insert(ptsAt[t].end(), pts[r].begin(), pts[r].end());
                     usedFluid.resize(used.size());
                     usedFluid[t].push_back(rows[r].fluid);
                 } else if (!share) {
@@ -3213,6 +3249,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             bool isSplitter = splitterAt.count(x) > 0;
             if (blocked(x, r)) {
                 if (isSplitter) info.warnings.push_back("internal: splitter position blocked at x=" + std::to_string(x));
+                if (x == row.start + 1) // the source turns onto the row: no tile for an underground entrance
+                    info.warnings.push_back("internal: crossing right after the row start at x=" + std::to_string(x));
                 if (runStart == INT_MIN) runStart = x;
                 continue;
             }
@@ -3837,6 +3875,7 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         e["position"]["x"] = ent.x;
         e["position"]["y"] = ent.y;
         if (ent.direction != 0) e["direction"] = ent.direction;
+        if (ent.mirror) e["mirror"] = true;
         if (!ent.recipe.empty()) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
         if (ent.bar >= 0) e["bar"] = ent.bar;

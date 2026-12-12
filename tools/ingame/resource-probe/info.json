@@ -1,0 +1,9 @@
+{
+  "name": "fbpg-test",
+  "version": "0.1.0",
+  "title": "FBPG resource probe",
+  "author": "FBPG",
+  "factorio_version": "2.1",
+  "description": "Records which resources generate on Nauvis. Used by tools/ingame_resource_probe.py.",
+  "dependencies": ["base"]
+}

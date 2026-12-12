@@ -59,10 +59,14 @@ def make_job(rec, warmup, measure):
     pick = big[:: max(1, len(big) // 40)][:40] or ents[:40]
     anchors = [{"name": e["name"], "x": e["position"]["x"], "y": e["position"]["y"]} for e in pick]
     sources = [{"name": strip(c["item"]), "type": "fluid" if c["item"].startswith("fluid-") else "item",
-                "x": c["from"][0], "y": c["from"][1]} for c in rec["connections"] if c["external"]]
+                "x": c["from"][0], "y": c["from"][1]} for c in rec["connections"]
+               if c["external"] and (c["to"] or not c["item"].startswith("fluid-"))]
+    # A fluid connection that feeds nothing is a drain (the target, a by-product).
+    drains = [{"name": strip(c["item"]), "x": c["from"][0], "y": c["from"][1]}
+              for c in rec["connections"] if c["item"].startswith("fluid-") and not c["to"]]
     return {"bp": rec["bp"], "target": strip(rec["target"]), "planned": PLANNED_RATE,
             "bbox": [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))],
-            "anchors": anchors, "sources": sources, "warmup": int(warmup * 60), "measure": int(measure * 60),
+            "anchors": anchors, "sources": sources, "drains": drains, "warmup": int(warmup * 60), "measure": int(measure * 60),
             "entity_count": len(ents), "names": {e["name"]: True for e in ents}}
 
 
@@ -192,7 +196,7 @@ def run_game(job, extra):
         return {"error": "no result file (see tools/ingame/run/benchmark.log)", "log": tail(p)}
     r = json.load(open(result, encoding="utf-8"))
     # Lua empty tables come out as {}; these are lists.
-    for k in ("build_failed", "sources", "machine_report", "pump_report", "deaths", "fluid_segments", "unknown_entities"):
+    for k in ("build_failed", "sources", "drains", "machine_report", "pump_report", "deaths", "fluid_segments", "unknown_entities"):
         if r.get(k) == {}: r[k] = []
     if r.get("power", {}).get("interfaces") == {}: r["power"]["interfaces"] = []
     r["timing"] = {"create_s": round(t_create), "run_s": round(t_run)}
@@ -223,6 +227,8 @@ def report(target, mode, fold, rec, job, r):
                  f"game time {r['measure_seconds']:.0f}s measured after {job['warmup'] / 60:.0f}s warmup"
                  f" (wall: create {r['timing']['create_s']}s, run {r['timing']['run_s']}s)")
     d, m = r["delivered_per_s"], r["made_per_s"]
+    # A fluid target leaves through a drain at the end of its pipe: what is made gets out.
+    if any(x["fluid"] == job["target"] and x["how"] == "infinity-pipe" for x in r.get("drains", [])): d = m
     lines.append(f"  target {job['target']}: delivered {d:.3f}/s, made {m:.3f}/s, planned {planned:.3f}/s"
                  f"  ({100 * d / planned:.0f}%)")
     if d < 0.95 * planned: problems.append(f"output {d:.3f}/s is below 95% of planned {planned}/s")
@@ -240,6 +246,8 @@ def report(target, mode, fold, rec, job, r):
     if pw["poles"] == 0: problems.append("no electric poles")
     for s in r["sources"]:
         lines.append(f"  source {s['item']} at ({s['pos']['x']}, {s['pos']['y']}): {s['how']}")
+    for d in r.get("drains", []):
+        lines.append(f"  drain {d['fluid']} at ({d['pos']['x']}, {d['pos']['y']}): {d['how']}")
         if s["how"].startswith("MISSING"): problems.append(f"source {s['item']}: {s['how']}")
     if r.get("sink_totals"):
         lines.append("  drained at belt ends: " + ", ".join(f"{k} {v}" for k, v in r["sink_totals"].items()))

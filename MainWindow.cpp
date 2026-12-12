@@ -50,8 +50,9 @@ MainWindow::MainWindow(QWidget *parent)
 
     setupUi();
 
-    if (m_processor.loadData("e:/Projects/FBPG/game-json/data.json")) {
-        m_view->loadSpritesheet("e:/Projects/FBPG/game-json/icons.png");
+    const std::string dataDir = DataProcessor::findDataDir(QCoreApplication::applicationDirPath().toStdString());
+    if (!dataDir.empty() && m_processor.loadData(dataDir + "data.json")) {
+        m_view->loadSpritesheet(QString::fromStdString(dataDir + "icons.png"));
         // Machines show what their recipe makes (the plan's step for that recipe).
         m_view->setIconLookup([this](const std::string& recipe, IconCoords& c) {
             for (const auto& s : m_plan.stages)
@@ -70,7 +71,8 @@ MainWindow::MainWindow(QWidget *parent)
         replan();
     } else {
         std::cerr << "Failed to load data.json" << std::endl;
-        m_summaryLabel->setText("Error loading data.json");
+        m_summaryLabel->setText(dataDir.empty() ? "No game data found: put a game-json folder with data.json next to the program"
+                                                : QString::fromStdString("Error loading " + dataDir + "data.json"));
     }
 }
 

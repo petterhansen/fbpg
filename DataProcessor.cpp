@@ -1,4 +1,5 @@
 #include "DataProcessor.h"
+#include <filesystem>
 #include <cmath>
 #include <zlib.h>
 #include <QByteArray>
@@ -25,6 +26,25 @@ std::vector<std::string> DataProcessor::getAvailablePoles() const {
     return out;
 }
 
+std::string DataProcessor::findDataDir(const std::string& start) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto has = [&](const fs::path& d) { return fs::is_regular_file(d / "data.json", ec); };
+    auto slash = [](const fs::path& d) { return (d / "").generic_string(); };
+    if (const char* env = std::getenv("FBPG_DATA_DIR"); env && *env)
+        return has(env) ? slash(env) : std::string();
+    std::vector<fs::path> starts;
+    if (!start.empty()) starts.push_back(fs::absolute(start, ec));
+    starts.push_back(fs::current_path(ec));
+    for (fs::path dir : starts)
+        for (int up = 0; up < 6 && !dir.empty(); ++up) {
+            if (has(dir / "game-json")) return slash(dir / "game-json");
+            if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+            dir = dir.parent_path();
+        }
+    return {};
+}
+
 bool DataProcessor::loadData(const std::string& filePath) {
     try {
         std::ifstream file(filePath);
@@ -42,6 +62,10 @@ bool DataProcessor::loadData(const std::string& filePath) {
                 try { m_fluidPorts = json::parse(ports); } catch (...) { m_fluidPorts = json::object(); }
             }
         }
+        m_offworldItems.clear();
+        if (m_fluidPorts.contains("offworld_items") && m_fluidPorts["offworld_items"].is_array())
+            for (const auto& id : m_fluidPorts["offworld_items"])
+                if (id.is_string()) m_offworldItems.insert(id.get<std::string>());
         
         m_recipes.clear();
         m_machines.clear();
@@ -506,4 +530,37 @@ std::string DataProcessor::encodeBlueprintBook(const std::vector<std::pair<std::
         }}
     };
     return compressAndEncode(book);
+}
+
+std::vector<std::pair<int, int>> DataProcessor::fluidPortTargets(const BlueprintEntity& e) const {
+    std::vector<std::pair<int, int>> out;
+    if (e.recipe.empty() || !m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(e.name)) return out;
+    auto rit = m_recipes.find(e.recipe);
+    if (rit == m_recipes.end()) return out;
+    bool usesFluid = false;
+    for (const char* side : {"in", "out"})
+        if (rit->second.contains(side) && rit->second[side].is_object())
+            for (auto it = rit->second[side].begin(); it != rit->second[side].end(); ++it)
+                if (it.key().rfind("fluid-", 0) == 0) usesFluid = true;
+    if (!usesFluid) return out;
+    const nlohmann::json* boxes = &m_fluidPorts["machines"][e.name]["boxes"];
+    if (m_fluidPorts.contains("recipe_boxes") && m_fluidPorts["recipe_boxes"].contains(e.name)) {
+        const auto& rb = m_fluidPorts["recipe_boxes"][e.name];
+        const std::string& r = e.recipe;
+        if (rb.contains(r)) boxes = &rb[r];
+        else if (r.size() > 4 && r.compare(r.size() - 4, 4, "-alt") == 0 && rb.contains(r.substr(0, r.size() - 4)))
+            boxes = &rb[r.substr(0, r.size() - 4)];
+    }
+    for (const auto& b : *boxes)
+        for (const auto& c : b["conns"]) {
+            double cx = c[0].get<double>(), cy = c[1].get<double>();
+            int cd = c[2].get<int>();
+            if (e.mirror) { cx = -cx; if (cd == Direction::East || cd == Direction::West) cd = (cd + 8) % 16; }
+            for (int r = 0; r < e.direction / 4; ++r) { double t = cx; cx = -cy; cy = t; cd = (cd + 4) % 16; }
+            int tx = static_cast<int>(std::floor(e.x + cx)), ty = static_cast<int>(std::floor(e.y + cy));
+            tx += cd == Direction::East ? 1 : cd == Direction::West ? -1 : 0;
+            ty += cd == Direction::South ? 1 : cd == Direction::North ? -1 : 0;
+            out.push_back({tx, ty});
+        }
+    return out;
 }

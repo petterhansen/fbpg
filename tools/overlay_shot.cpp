@@ -1,3 +1,4 @@
+#include <filesystem>
 // Renders the preview with the load overlay on to a PNG (to check the look).
 //   overlay_shot.exe item-advanced-circuit 2 out.png [mode]
 #include <QApplication>
@@ -13,7 +14,8 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     if (argc < 4) { std::cerr << "usage: overlay_shot target rate out.png [mode]\n"; return 2; }
     DataProcessor p;
-    if (!p.loadData("E:/Projects/FBPG/game-json/data.json")) return 1;
+    const std::string dataDir = DataProcessor::findDataDir(std::filesystem::absolute(argv[0]).parent_path().string());
+    if (dataDir.empty() || !p.loadData(dataDir + "data.json")) { std::cerr << "no game-json/data.json found\n"; return 1; }
     PlannerOptions o;
     o.preferredMachine = "assembling-machine-3";
     auto plan = p.planProduction(argv[1], std::atof(argv[2]), o);
@@ -26,7 +28,7 @@ int main(int argc, char** argv) {
     if (!info.error.empty()) { std::cerr << info.error << "\n"; return 1; }
 
     BlueprintView v;
-    v.loadSpritesheet("E:/Projects/FBPG/game-json/icons.png");
+    v.loadSpritesheet(QString::fromStdString(dataDir + "icons.png"));
     v.setIconLookup([&](const std::string& recipe, IconCoords& c) {
         for (const auto& s : plan.stages)
             if (s.recipeId == recipe) return p.getItemIcon(s.itemId, c);

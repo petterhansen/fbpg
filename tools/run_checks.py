@@ -3,6 +3,7 @@
     python tools/run_checks.py                 # all targets, modes 0 1 2
     python tools/run_checks.py --modes 2       # dense only
     python tools/run_checks.py --quick         # the fixed sample (tools/quick_targets.txt)
+    python tools/run_checks.py --realistic     # each target at a player's rate (tools/realistic_targets.py)
     python tools/run_checks.py --save DIR      # also keep each mode's layouts as DIR/mN.jsonl
 
 Targets are split across layout_check processes (one per core); their output is
@@ -25,6 +26,10 @@ jobs = int(arg("--jobs", os.cpu_count()))
 save = arg("--save")
 if "--quick" in sys.argv:
     targets = [l.strip() for l in open(os.path.join(ROOT, "tools", "quick_targets.txt")) if l.strip() and not l.startswith("#")]
+elif "--realistic" in sys.argv:
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import realistic_targets
+    targets = [f"{t}@{r:g}" for t, r, _ in realistic_targets.targets(jobs)]
 else:
     targets = subprocess.run([EXE, "--list"], capture_output=True, text=True, check=True).stdout.split()
 

@@ -254,6 +254,29 @@ local function setup()
     r.sources[#r.sources + 1] = src
   end
 
+  -- Fluid drains: an infinity pipe that keeps nothing replaces the pipe; other
+  -- fluid entities are emptied every tick.
+  storage.fluid_drains = {}
+  r.drains = {}
+  for _, s in ipairs(job.drains or {}) do
+    local p = { s.x + 0.5 + off.x, s.y + 0.5 + off.y }
+    local d = { fluid = s.name, pos = { x = s.x, y = s.y } }
+    local e = surface.find_entities_filtered({ position = p, type = { "pipe", "pipe-to-ground", "pump", "storage-tank" } })[1]
+    if e and e.type == "pipe" then
+      local pos = e.position
+      e.destroy()
+      local ip = surface.create_entity({ name = "infinity-pipe", position = pos, force = force })
+      ip.set_infinity_pipe_filter({ name = s.name, percentage = 0, mode = "exactly" })
+      d.how = "infinity-pipe"
+    elseif e then
+      storage.fluid_drains[#storage.fluid_drains + 1] = e
+      d.how = "emptied " .. e.name
+    else
+      d.how = "MISSING: no fluid entity at the drain tile"
+    end
+    r.drains[#r.drains + 1] = d
+  end
+
   -- Sinks: belt ends that lead nowhere drain the target and by-products.
   local sink_items = { [job.target] = true }
   for n in pairs(produced) do if not consumed[n] then sink_items[n] = true end end
@@ -287,6 +310,9 @@ local function feed()
   end
   for _, f in pairs(storage.fluid_feeds) do
     if f.e.valid then f.e.insert_fluid({ name = f.name, amount = 1000, temperature = f.temp }) end
+  end
+  for _, e in pairs(storage.fluid_drains or {}) do
+    if e.valid then e.clear_fluid_inside() end
   end
 end
 

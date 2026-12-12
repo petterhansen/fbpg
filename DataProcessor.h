@@ -34,6 +34,7 @@ struct BlueprintEntity {
     double x;
     double y;
     int direction = 0; // A Direction:: value (Factorio 2.0 16-way scheme)
+    bool mirror = false; // flipped (Factorio 2.0): fluid connections x -> -x before the rotation
     std::string recipe; // For assemblers
     std::string undergroundType; // "input" / "output" for underground belts
     int bar = -1; // containers: index of the first locked slot (-1 = no limit)
@@ -318,6 +319,11 @@ public:
     
     // Load data from JSON and build internal maps
     bool loadData(const std::string& filePath);
+    // The folder holding data.json (and fluid-ports.json, icons.png), with a
+    // trailing slash: $FBPG_DATA_DIR, else game-json/ next to `start` (the
+    // exe's folder) or one of its parents, else in the working directory.
+    // Empty when none has data.json.
+    static std::string findDataDir(const std::string& start);
     
     // ---- Planning (ProductionPlanner.cpp) ----
     // Items that at least one usable recipe can produce, sorted by display name.
@@ -328,6 +334,9 @@ public:
     // Recipes that make the item (net positive output), visible ones first.
     std::vector<std::string> getRecipesForItem(const std::string& itemId, bool includeHidden) const;
     bool isRawItem(const std::string& itemId) const { return m_rawItems.count(itemId) > 0; }
+    // Mined only from resources that do not generate on Nauvis (methane ice,
+    // vulcanite, other planets' core fragments; fluid-ports.json "offworld_items").
+    bool isOffworldItem(const std::string& itemId) const { return m_offworldItems.count(itemId) > 0; }
     // Machine a recipe would use on the surface: the preferred one if allowed, else the
     // fastest usable producer; "" if no producer can be placed there.
     std::string defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine,
@@ -379,6 +388,10 @@ public:
     const nlohmann::json& gameData() const { return m_data; }
     const nlohmann::json& fluidPortData() const { return m_fluidPorts; }
 
+    // Tiles outside a machine where a pipe would join one of its fluid boxes
+    // (as validate_layout.py connects them): only for recipes that use fluids.
+    std::vector<std::pair<int, int>> fluidPortTargets(const BlueprintEntity& e) const;
+
 private:
     // One layout attempt; generateBlueprint picks the best of several.
     LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
@@ -391,6 +404,8 @@ private:
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;
     struct PipeNames { std::string pipe, toGround; int toGroundMax = 10; };
     PipeNames pipesFor(Surface surface) const;
+    const char* splitPipeNetworks(LayoutInfo& info, const std::vector<std::pair<std::string, std::vector<int>>>& routes,
+                                  const std::vector<ProductionStage>& stages, const PipeNames& pipes) const; // SynthLayout.cpp
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     
@@ -400,6 +415,7 @@ private:
     std::unordered_map<std::string, std::vector<std::string>> m_itemHiddenRecipes; // recycling, by-product, ...
     std::unordered_map<std::string, std::string> m_itemNames;
     std::unordered_set<std::string> m_rawItems;
+    std::unordered_set<std::string> m_offworldItems;
     std::unordered_map<std::string, MachineInfo> m_machines;
     std::unordered_map<std::string, ModuleInfo> m_modules;
     std::unordered_map<std::string, BeaconInfo> m_beacons;

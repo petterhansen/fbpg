@@ -4,3 +4,4 @@ out/
 *.user
 CMakeUserPresets.json
 tools/ingame/run/
+__pycache__/

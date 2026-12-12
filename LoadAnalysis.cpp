@@ -658,6 +658,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
             for (const auto& c : sub(boxes[b], "conns")) {
                 double cx = c[0].get<double>(), cy = c[1].get<double>();
                 int cd = c[2].get<int>();
+                if (e.e->mirror) { cx = -cx; if (cd == 4 || cd == 12) cd = (cd + 8) % 16; } // mirrored first, then rotated
                 for (int k = 0; k < e.d / 4; ++k) {
                     double ox = cx;
                     cx = -cy;

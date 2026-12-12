@@ -80,6 +80,8 @@ std::vector<Piece> routeOnce(const Board& B, const std::vector<char>& ban, const
     // A pipe must not touch other fluid things except on the sides in `allow`.
     auto pipeOk = [&](int x, int y, int allow) {
         if (!B.in(x, y) || (B.f(x, y) & Board::Occupied) || banned(x, y)) return false;
+        // A pipe here would join a machine's fluid box or a pump (the route ends may).
+        if ((B.f(x, y) & Board::FluidPort) && !isStart(x, y) && !(x == R.gx && y == R.gy)) return false;
         for (int k = 0; k < 4; ++k) {
             if (allow & (1 << k)) continue;
             int nx = x + dxOf(kDirs[k]), ny = y + dyOf(kDirs[k]);
@@ -165,12 +167,15 @@ std::vector<Piece> routeOnce(const Board& B, const std::vector<char>& ban, const
         // Underground, only to pass something.
         int fx = x + dxOf(din), fy = y + dyOf(din);
         bool frontBlocked = fluid ? !pipeOk(fx, fy, 1 << dirIndex(opposite(din))) : !beltOk(fx, fy);
-        bool entryOk = fluid ? !(B.f(x, y) & Board::Occupied) && !banned(x, y) : beltOk(x, y);
+        auto portFree = [&](int px, int py) { // no machine or pump joins a pipe-to-ground here (route ends may)
+            return !(B.f(px, py) & Board::FluidPort) || isStart(px, py) || (px == R.gx && py == R.gy);
+        };
+        bool entryOk = fluid ? !(B.f(x, y) & Board::Occupied) && !banned(x, y) && portFree(x, y) : beltOk(x, y);
         if ((frontBlocked || (fluid && !plain)) && entryOk) {
             for (int L = 2; L <= reach; ++L) {
                 int qx = x + dxOf(din) * L, qy = y + dyOf(din) * L;
                 if (!B.in(qx, qy)) break;
-                bool exitOk = fluid ? !(B.f(qx, qy) & Board::Occupied) && !banned(qx, qy) : beltOk(qx, qy);
+                bool exitOk = fluid ? !(B.f(qx, qy) & Board::Occupied) && !banned(qx, qy) && portFree(qx, qy) : beltOk(qx, qy);
                 if (!exitOk || isStart(qx, qy)) continue;
                 if (!lineClear(x, y, din, L)) break;
                 if (qx == R.gx && qy == R.gy) { // surfaces on the last tile
@@ -628,6 +633,7 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
                 if (i < 0 || seen[i] || removed.count(i)) continue;
                 seen[i] = 1;
                 B.add(ents[i], fps[i]);
+                B.addFluidPorts(fluidPortTargets(ents[i]));
             }
     }
     for (size_t i = 0; i < added.size(); ++i) B.add(added[i], addedFp[i]);
@@ -718,9 +724,28 @@ void DataProcessor::addTrainStations(LayoutInfo& info, const GlobalSettings& set
                 if (i >= n) break;
                 x0 = x1 = path[i].x; y0 = y1 = path[i].y;
             }
-            if (pumps.empty() || pumps.back().first < n - 40)
-                for (int j = n - 3; j > n - 60 && j > (pumps.empty() ? 1 : pumps.back().first + 2); --j)
-                    if (int kind = spot(j)) { pumps.push_back({j, kind}); break; }
+            // The line's pipe rows leave each network 80 tiles of room (PipelineLayout
+            // pumps every 240): what follows the last pump must stay inside that.
+            // Pieces are not tiles (an underground hop is one piece), so measure.
+            auto tail = [&](int from) {
+                int tx0 = path[from].x, tx1 = tx0, ty0 = path[from].y, ty1 = ty0;
+                for (int i = from; i < n; ++i) {
+                    tx0 = std::min(tx0, path[i].x); tx1 = std::max(tx1, path[i].x);
+                    ty0 = std::min(ty0, path[i].y); ty1 = std::max(ty1, path[i].y);
+                }
+                return std::max(tx1 - tx0, ty1 - ty0) + 1;
+            };
+            constexpr int kTail = 60;
+            const int after = pumps.empty() ? 0 : pumps.back().first + 2;
+            if (after < n && tail(after) > kTail) {
+                int pick = -1, kind = 0;
+                for (int j = n - 3; j > std::max(1, after) && pick < 0; --j)
+                    if ((kind = spot(j))) pick = j;
+                if (pick >= 0) pumps.push_back({pick, kind});
+                if (int left = tail(pick >= 0 ? pick + 2 : after); left > kTail)
+                    info.warnings.push_back(getItemName(f->item) + ": the station pipe runs " + std::to_string(left) +
+                                            " tiles into the line with no place for a pump; Factorio 2.0 needs one at least every 320 tiles");
+            }
             std::sort(pumps.begin(), pumps.end());
             std::vector<Piece> out;
             size_t k = 0;

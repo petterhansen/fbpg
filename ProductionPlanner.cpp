@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <queue>
 
 using json = nlohmann::json;
@@ -14,6 +15,9 @@ namespace {
 // that, all else equal, trees needing fewer raw resources win.
 constexpr double kRawCost = 0.02;
 constexpr double kNoRecipeCost = 50.0; // unproducible leaf: allowed, but avoided
+// On a planet, a resource Nauvis does not have arrives from another world like
+// any import: allowed, but a local route wins whenever there is one.
+constexpr double kOffworldCost = kNoRecipeCost;
 constexpr double kInf = 1e18;
 // A recipe that needs some of its own product (K2 biomass, kovarex) only runs
 // once seeded, and the layout does not loop its output back: avoid it while
@@ -169,6 +173,14 @@ void DataProcessor::buildRecipeIndex() {
         }
     }
 
+    // Everything a resource entity yields is mined, not crafted (measured in game,
+    // fluid-ports.json "resource_products"). data.json has drill recipes for only
+    // some resources; for the rest it lists only AAI mining depot recipes (one
+    // drone for 65535 ore), which would make those resources look free.
+    if (m_fluidPorts.contains("resource_products") && m_fluidPorts["resource_products"].is_array())
+        for (const auto& id : m_fluidPorts["resource_products"])
+            if (id.is_string()) m_rawItems.insert(id.get<std::string>());
+
     // Stable, predictable order: the recipe named after the item first, then by id.
     auto order = [this](std::unordered_map<std::string, std::vector<std::string>>& map) {
         for (auto& [itemId, list] : map) {
@@ -295,8 +307,17 @@ struct DataProcessor::CostContext {
     std::unordered_set<std::string> cycleBlocked;          // items whose every recipe loops back
     std::unordered_set<std::string> surfaceBlocked;        // items with a recipe no machine here can make
 
+    // Prices items past maxDepth: they become inputs, but what they cost to
+    // make (or import) still counts, without the depth limit.
+    bool unlimited = false;
+    PlannerOptions deepOptions;
+    std::unique_ptr<CostContext> deep;
+
     explicit CostContext(const PlannerOptions& o) : options(o) {}
-    static std::string key(const std::string& item, int depth) { return item + "#" + std::to_string(depth); }
+    // Without a depth limit an item's cost does not depend on its depth.
+    std::string key(const std::string& item, int depth) const {
+        return item + "#" + std::to_string(unlimited ? 0 : depth);
+    }
 };
 
 double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext& ctx) const {
@@ -305,12 +326,22 @@ double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext
 
     if (!isTarget) {
         if (opt.suppliedItems.count(itemId)) return 0.0;
-        if (m_rawItems.count(itemId)) return kRawCost;
-        if (depth > opt.maxDepth) return kRawCost;
+        if (m_rawItems.count(itemId))
+            return opt.surface == Surface::Planet && m_offworldItems.count(itemId) ? kOffworldCost : kRawCost;
+        if (depth > opt.maxDepth && !ctx.unlimited) {
+            if (!ctx.deep) {
+                ctx.deepOptions = opt;
+                ctx.deepOptions.maxDepth = std::numeric_limits<int>::max() / 2;
+                ctx.deep = std::make_unique<CostContext>(ctx.deepOptions);
+                ctx.deep->unlimited = true;
+            }
+            double c = bestCost(itemId, depth, *ctx.deep);
+            return c >= kInf / 2 ? kNoRecipeCost : c;
+        }
     }
     if (ctx.onPath.count(itemId)) return kInf; // this branch loops back
 
-    std::string k = CostContext::key(itemId, depth);
+    std::string k = ctx.key(itemId, depth);
     auto mit = ctx.memo.find(k);
     if (mit != ctx.memo.end()) return mit->second;
 
@@ -374,7 +405,7 @@ double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext
 
 std::string DataProcessor::chooseRecipe(const std::string& itemId, int depth, CostContext& ctx) const {
     bestCost(itemId, depth, ctx);
-    auto it = ctx.choice.find(CostContext::key(itemId, depth));
+    auto it = ctx.choice.find(ctx.key(itemId, depth));
     return it != ctx.choice.end() ? it->second : "";
 }
 
@@ -498,6 +529,7 @@ bool runLpPlanner(const DataProcessor& dp,
         bool isTarget = targetSet.count(itId) > 0;
         if (isTarget) c[nRec + i] = 1e6; // forbid external supply of targets
         else if (options.suppliedItems.count(itId)) c[nRec + i] = 0.0;
+        else if (rawItems.count(itId) && options.surface == Surface::Planet && dp.isOffworldItem(itId)) c[nRec + i] = kOffworldCost;
         else if (rawItems.count(itId) || itemDepth[itId] >= options.maxDepth) c[nRec + i] = kRawCost;
         else if (hasUsableRecipe.count(itId)) c[nRec + i] = 1e6;
         else c[nRec + i] = kNoRecipeCost;

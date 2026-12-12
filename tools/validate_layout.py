@@ -230,6 +230,7 @@ def validate(line):
     rec["connections"] = [c for c in rec["connections"] if not c["item"].startswith("fluid-")]
     for c in rec["connections"]:
         for to in c["to"]: all_targets.setdefault(tuple(to), set()).add(c["item"])
+    leaks = []  # (item, items meant there, tile): checked once the lane merges are known
     for c in rec["connections"]:
         reach = trace(tuple(c["from"]))
         for t in reach: item_at.setdefault(t, set()).add(c["item"])
@@ -238,7 +239,7 @@ def validate(line):
                 problems.append(f"{c['item']} from {c['from']} never reaches {to}")
         for t, its in all_targets.items():
             if c["item"] not in its and t in reach:
-                problems.append(f"{c['item']} leaks into {sorted(its)}'s belt at {t}")
+                leaks.append((c["item"], its, t))
     # Lane merges: two items may share belts only downstream of their declared
     # merge tile, which must be fed from both sides and not from behind.
     allowed = {}
@@ -255,6 +256,11 @@ def validate(line):
         if item_at.get((mt[0], mt[1] - 1)) != {m["a"]} and item_at.get((mt[0], mt[1] - 1)) != {m["b"]} or            item_at.get((mt[0], mt[1] + 1)) not in ({m["a"]}, {m["b"]}) or item_at.get((mt[0], mt[1] - 1)) == item_at.get((mt[0], mt[1] + 1)):
             problems.append(f"merge tile {mt}: sides carry {item_at.get((mt[0], mt[1] - 1))} / {item_at.get((mt[0], mt[1] + 1))}")
         for t in trace(mt): allowed.setdefault(t, set()).add(pair)
+    # An item reaching another item's inserter is fine on a merged belt: both
+    # lanes feed the same machines, which take both items.
+    for item, its, t in leaks:
+        if not any(item in pair and its <= pair for pair in allowed.get(t, set())):
+            problems.append(f"{item} leaks into {sorted(its)}'s belt at {t}")
     for t, its in item_at.items():
         if len(its) > 1 and frozenset(its) not in allowed.get(t, set()):
             problems.append(f"belts mix {sorted(its)} at {t}")
@@ -341,6 +347,7 @@ def validate(line):
             node = ("box", e["entity_number"], i)
             find(node)
             for cx, cy, cd in b["conns"]:
+                if e.get("mirror"): cx, cd = -cx, {4: 12, 12: 4}.get(cd, cd)  # mirrored first, then rotated
                 for _ in range(e["_d"] // 4): cx, cy, cd = -cy, cx, (cd + 4) % 16
                 tile = (math.floor(x + cx), math.floor(y + cy))
                 tgt = step(tile, cd)
@@ -364,7 +371,9 @@ def validate(line):
     for c in fluid_conns:
         if c["external"] and tuple(c["from"]) in tiles: sources.setdefault(find(("t", tuple(c["from"]))), set()).add(strip(c["item"]))
     for root, fl in fluids_of.items():
-        if len(fl) > 1: problems.append(f"pipes mix fluids {sorted(fl)}")
+        if len(fl) > 1:
+            where = sorted({(e["name"], e["position"]["x"], e["position"]["y"]) for node, f, e in ports if f and find(node) == root})
+            problems.append(f"pipes mix fluids {sorted(fl)} at {where[:4]}")
     piped = set(t for t, e in tiles.items() if e["_k"] in ("pipe", "ptg"))
     for node, f, e in ports:
         root = find(node)
@@ -662,7 +671,8 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         rec["_flow"][n] = (f, cap)
         if f > cap * 1.001: slow.append((f / cap, n, e["name"], f, cap))
     slow.sort(reverse=True)
-    return [f"{name} at {n} carries ~{f:.1f}/s, holds {cap:g}/s" for _, n, name, f, cap in slow[:5]] +            ([f"... {len(slow) - 5} more tiles over capacity"] if len(slow) > 5 else [])
+    return [f"{name} at {n} ({', '.join(sorted(item_at.get(n, ())))}) carries ~{f:.1f}/s, holds {cap:g}/s"
+            for _, n, name, f, cap in slow[:5]] +            ([f"... {len(slow) - 5} more tiles over capacity"] if len(slow) > 5 else [])
 
 def size_stats(line):
     rec = json.loads(line)

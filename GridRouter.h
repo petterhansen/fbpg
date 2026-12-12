@@ -21,7 +21,9 @@ inline bool strHas(const std::string& s, const char* part) { return s.find(part)
 
 struct RouterBoard {
     int x0 = 0, y0 = 0, w = 0, h = 0;
-    enum : unsigned char { Occupied = 1, FedInto = 2, Grabbed = 4, Fluidish = 8 };
+    // Fluidish: a pipe-like that joins any pipe next to it. FluidPort: a pipe on
+    // this tile would join a machine's fluid box or a pump's end.
+    enum : unsigned char { Occupied = 1, FedInto = 2, Grabbed = 4, Fluidish = 8, FluidPort = 16 };
     std::vector<unsigned char> flags;
     std::vector<int> ugName, ugDir; // underground belts and pipe-to-grounds: name id (-1 none), direction
     std::vector<char> ugIn;         // underground belts: an input
@@ -72,15 +74,32 @@ struct RouterBoard {
             int r = strHas(n, "long") ? 2 : 1;
             mark(fp[0] + ex * r, fp[1] + ey * r, Grabbed);
             mark(fp[0] - ex * r, fp[1] - ey * r, Grabbed);
+        } else if (strHas(n, "loader")) {
+            // A loader takes from one end and puts onto the other, along its axis:
+            // the tiles past both ends are someone's pickup or drop.
+            for (int dx = 0; dx < fp[2]; ++dx)
+                for (int dy = 0; dy < fp[3]; ++dy) {
+                    int x = fp[0] + dx, y = fp[1] + dy;
+                    if (ex || ey) {
+                        if (!(x + ex >= fp[0] && x + ex < fp[0] + fp[2] && y + ey >= fp[1] && y + ey < fp[1] + fp[3])) mark(x + ex, y + ey, Grabbed);
+                        if (!(x - ex >= fp[0] && x - ex < fp[0] + fp[2] && y - ey >= fp[1] && y - ey < fp[1] + fp[3])) mark(x - ex, y - ey, Grabbed);
+                    }
+                }
         } else if (strHas(n, "pipe-to-ground")) {
             mark(fp[0], fp[1], Fluidish);
             if (in(fp[0], fp[1])) { ugName[at(fp[0], fp[1])] = nameId(n); ugDir[at(fp[0], fp[1])] = d; }
-        } else if (strHas(n, "pipe")) {
+        } else if (strHas(n, "pump") && !strHas(n, "offshore")) {
+            // A pump joins pipes only at its two ends, along its axis.
+            if (ex) { mark(fp[0] - 1, fp[1], FluidPort); mark(fp[0] + fp[2], fp[1], FluidPort); }
+            else { mark(fp[0], fp[1] - 1, FluidPort); mark(fp[0], fp[1] + fp[3], FluidPort); }
+        } else if (strHas(n, "pipe") && !strHas(n, "heat-pipe")) {
             mark(fp[0], fp[1], Fluidish);
         }
-        if (fp[2] * fp[3] > 1 && !strHas(n, "splitter"))
-            for (int dx = 0; dx < fp[2]; ++dx)
-                for (int dy = 0; dy < fp[3]; ++dy) mark(fp[0] + dx, fp[1] + dy, Fluidish);
+    }
+
+    // A machine's fluid connection tiles (DataProcessor::fluidPortTargets).
+    void addFluidPorts(const std::vector<std::pair<int, int>>& tiles) {
+        for (const auto& [x, y] : tiles) mark(x, y, FluidPort);
     }
 
     void add(const BlueprintEntity& e, const std::array<int, 4>& fp) { addEntity(e, fp); }

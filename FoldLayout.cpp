@@ -105,6 +105,8 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
     const int namePtg = B.names.count(ptg) ? B.names.at(ptg) : -2;
     auto pipeOk = [&](int x, int y, int allow) {
         if ((B.f(x, y) & Board::Occupied) || banned(x, y)) return false;
+        // A pipe here would join a machine's fluid box or a pump (the port itself may).
+        if ((B.f(x, y) & Board::FluidPort) && !(x == to.x && y == to.y) && !(x == from.x && y == from.y)) return false;
         for (int k = 0; k < 4; ++k) {
             if (allow & (1 << k)) continue;
             int nx = x + dxOf(kDirs[k]), ny = y + dyOf(kDirs[k]);
@@ -194,7 +196,10 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
         // Underground, only to pass something.
         int fx = x + dxOf(din), fy = y + dyOf(din);
         bool frontBlocked = fluid ? !pipeOk(fx, fy, 1 << dirIndex(opposite(din))) : !beltOk(fx, fy);
-        bool entryOk = fluid ? !(B.f(x, y) & Board::Occupied) && !banned(x, y) : beltOk(x, y);
+        auto portFree = [&](int px, int py) { // no machine or pump joins a pipe-to-ground here (route ends may)
+            return !(B.f(px, py) & Board::FluidPort) || (px == to.x && py == to.y) || (px == from.x && py == from.y);
+        };
+        bool entryOk = fluid ? !(B.f(x, y) & Board::Occupied) && !banned(x, y) && portFree(x, y) : beltOk(x, y);
         // A pipe-to-ground only connects along its axis, so it may also start
         // where a plain pipe would touch another fluid.
         // Also under tiles other routes want (negotiation prices them).
@@ -203,7 +208,7 @@ std::vector<Placed> routeOnce(const Board& B, const std::vector<char>& ban, cons
             for (int L = 2; L <= reach; ++L) {
                 int qx = x + dxOf(din) * L, qy = y + dyOf(din) * L;
                 if (!inWin(qx, qy)) break;
-                bool exitOk = fluid ? !(B.f(qx, qy) & Board::Occupied) && !banned(qx, qy) : beltOk(qx, qy);
+                bool exitOk = fluid ? !(B.f(qx, qy) & Board::Occupied) && !banned(qx, qy) && portFree(qx, qy) : beltOk(qx, qy);
                 if (!exitOk) continue;
                 if (!lineClear(x, y, din, L)) break;
                 if (qx == to.x && qy == to.y && din == Direction::East) { // surfaces into the port
@@ -653,12 +658,15 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 for (int xx = box[s][0]; xx <= box[s][2]; ++xx)
                     if (B.in(xx, yy)) B.cost[B.at(xx, yy)] = 6;
         }
-        for (size_t i = 0; i < out.entities.size(); ++i) B.addEntity(out.entities[i], out.footprints[i]);
+        for (size_t i = 0; i < out.entities.size(); ++i) {
+            B.addEntity(out.entities[i], out.footprints[i]);
+            B.addFluidPorts(fluidPortTargets(out.entities[i]));
+        }
         g_foldTime.board += nowSec() - tBoard;
         auto place = [&](const Placed& p) {
             BlueprintEntity e{};
             e.name = p.name;
-            const bool pump = p.name == "pump";
+            const bool pump = p.name == "pump" || p.name == "kr-steel-pump";
             const bool across = p.dir == Direction::East || p.dir == Direction::West;
             const int w = pump && across ? 2 : 1, h = pump && !across ? 2 : 1;
             e.x = p.x + w / 2.0;
@@ -902,7 +910,11 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 }
                 if (ex.fluid) {
                     bool complete = true;
-                    path = withPumps(path, pipe, "pump", [&](int x, int y) { return B.in(x, y) && !(B.f(x, y) & Board::Occupied); }, complete);
+                    // A pump moves 1200/s; a K2 steel pump twice that, for heavier transfers.
+                    double rate = 0.0;
+                    for (const auto& st : stages) if (st.itemId == ex.item) rate += st.targetRate;
+                    const std::string pumpName = rate > 1200 && m_itemNames.count("item-kr-steel-pump") ? "kr-steel-pump" : "pump";
+                    path = withPumps(path, pipe, pumpName, [&](int x, int y) { return B.in(x, y) && !(B.f(x, y) & Board::Occupied); }, complete);
                     if (!complete)
                         out.warnings.push_back("Square fold: the " + ex.item.substr(ex.item.find('-') + 1) +
                                                " pipe between strips has no room for a pump; Factorio 2.0 needs one at least every 320 tiles, add it by hand");

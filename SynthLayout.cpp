@@ -36,6 +36,41 @@ using fbpg::dirIndex;
 using fbpg::kDirs;
 using fbpg::strHas;
 
+// A pipe path is a list of A* states (tile id * 5 + ds, ds > 0: landed from a
+// pipe-to-ground hop in kDirs[ds - 1]). Two hops of one path on the same line
+// whose spans meet would pair with each other's pipe-to-grounds, and a hop
+// whose ends the path also crosses elsewhere would turn a plain pipe of its
+// own into a pipe-to-ground. Bans the offending hop's span on its axis (so the
+// next search cannot repeat it) and returns true; false when the path is sound.
+bool banOverlappingHop(const std::vector<int>& path, int x0, int y0, int w, std::vector<char> (&banSpan)[2]) {
+    struct Hop { int axis, line, lo, hi; std::vector<int> tiles; };
+    std::vector<Hop> hops;
+    std::map<int, int> visits;
+    for (int st : path) ++visits[st / 5];
+    for (size_t k = 1; k < path.size(); ++k) {
+        int ds = path[k] % 5;
+        if (ds == 0) continue;
+        int a = path[k - 1] / 5, b = path[k] / 5;
+        int ax = x0 + a % w, ay = y0 + a / w, bx = x0 + b % w, by = y0 + b / w;
+        int d = kDirs[ds - 1];
+        Hop h;
+        h.axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
+        h.line = h.axis == 0 ? ay : ax;
+        h.lo = h.axis == 0 ? std::min(ax, bx) : std::min(ay, by);
+        h.hi = h.axis == 0 ? std::max(ax, bx) : std::max(ay, by);
+        for (int t = h.lo; t <= h.hi; ++t)
+            h.tiles.push_back(h.axis == 0 ? (h.line - y0) * w + (t - x0) : (t - y0) * w + (h.line - x0));
+        bool bad = visits[a] > 1 || visits[b] > 1;
+        for (const Hop& o : hops) bad = bad || (o.axis == h.axis && o.line == h.line && o.hi >= h.lo && h.hi >= o.lo);
+        if (bad) {
+            for (int id : h.tiles) banSpan[h.axis][id] = 1;
+            return true;
+        }
+        hops.push_back(std::move(h));
+    }
+    return false;
+}
+
 constexpr int kMaxSynthMachines = 150;
 
 bool isFluid(const std::string& id) { return id.rfind("fluid-", 0) == 0; }
@@ -75,6 +110,7 @@ struct Macro {
     int w = 3, h = 3;
     int x = 0, y = 0;
     int dir = Direction::North;
+    bool mirror = false; // flipped: fluid connections x -> -x before the rotation (measured in game)
     double outRate = 0.0;
     double remOut = 0.0;
     std::map<std::string, double> inRate;
@@ -120,6 +156,7 @@ struct Net {
     std::string itemB;
     double rateA = 0.0, rateB = 0.0;
     std::vector<int> consPinsA, consPinsB;
+    bool exportsOut = false; // carries (part of) the cluster's export of `item`
 };
 
 struct RoutedTile {
@@ -346,8 +383,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
             // Assign fluids to boxes in recipe order (matching validate_layout.py::box_fluids).
             std::vector<std::string> inFluids, outFluids;
-            if (m_fluidPorts.contains("recipes") && m_fluidPorts["recipes"].contains(stage.recipeId)) {
-                const auto& rp = m_fluidPorts["recipes"][stage.recipeId];
+            const json* rpPins = nullptr; // recipe entry of fluid-ports.json (in/out order, in_box/out_box pins)
+            if (m_fluidPorts.contains("recipes")) {
+                const auto& R = m_fluidPorts["recipes"];
+                const std::string base = stage.recipeId.size() > 4 && stage.recipeId.substr(stage.recipeId.size() - 4) == "-alt"
+                                       ? stage.recipeId.substr(0, stage.recipeId.size() - 4) : std::string();
+                if (R.contains(stage.recipeId)) rpPins = &R[stage.recipeId];
+                else if (!base.empty() && R.contains(base)) rpPins = &R[base];
+            }
+            if (rpPins) {
+                const auto& rp = *rpPins;
                 for (const auto& f : rp["in"]) inFluids.push_back("fluid-" + f.get<std::string>());
                 for (const auto& f : rp["out"]) outFluids.push_back("fluid-" + f.get<std::string>());
             } else {
@@ -359,8 +404,30 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                         if (isFluid(el.key())) outFluids.push_back(el.key());
             }
             auto assignSide = [&](const std::vector<std::string>& flist, bool isIn) {
+                auto fits = [&](size_t bi) {
+                    std::string bt = (*boxesJson)[bi].value("type", "");
+                    return isIn ? (bt == "input" || bt == "input-output") : (bt == "output" || bt == "input-output");
+                };
+                // Recipes may pin a fluid to the n-th input (output) box; the game's own
+                // per-recipe boxes already carry the right order.
+                const char* pinKey = isIn ? "in_box" : "out_box";
+                const json* pins = !fromRecipeBoxes && rpPins && rpPins->contains(pinKey) ? &(*rpPins)[pinKey] : nullptr;
+                if (pins) {
+                    for (auto it = pins->begin(); it != pins->end(); ++it) {
+                        int want = it.value().get<int>(), seen = 0;
+                        for (size_t bi = 0; bi < boxesJson->size(); ++bi) {
+                            if (!fits(bi) || ++seen != want) continue;
+                            if (parsedBoxes[bi].used) return false;
+                            parsedBoxes[bi].used = true;
+                            parsedBoxes[bi].fluid = "fluid-" + it.key();
+                            parsedBoxes[bi].isInput = isIn;
+                            break;
+                        }
+                    }
+                }
                 for (const auto& fl : flist) {
                     std::string bare = stripPrefix(fl);
+                    if (pins && pins->contains(bare)) continue;
                     bool done = false;
                     for (int pass = 0; pass < 2 && !done; ++pass) {
                         for (size_t bi = 0; bi < boxesJson->size() && !done; ++bi) {
@@ -722,6 +789,91 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     for (auto& pb : activeBeacons) { pb.x -= minX; pb.y -= minY; }
     maxX -= minX; maxY -= minY;
 
+    // ---- 2c. Machine orientation ------------------------------------------------
+    // Rotating or mirroring a machine moves its fluid connections (measured in
+    // game: mirror flips x, East <-> West, then the rotation applies). Pick, per
+    // machine with fluids, the orientation whose connections are free, keep
+    // apart from other fluids and lie closest to the same fluid's other machines.
+    auto connTarget = [&](const Macro& m, const Macro::BoxConn& c, int dir, bool mir, int& tx, int& ty, int& cd) {
+        double cx = c.cx, cy = c.cy;
+        cd = c.dir;
+        if (mir) { cx = -cx; if (cd == Direction::East || cd == Direction::West) cd = (cd + 8) % 16; }
+        for (int r = 0; r < dir / 4; ++r) { double t = cx; cx = -cy; cy = t; cd = (cd + 4) % 16; }
+        tx = static_cast<int>(std::floor(m.x + m.w / 2.0 + cx)) + dxOf(cd);
+        ty = static_cast<int>(std::floor(m.y + m.h / 2.0 + cy)) + dyOf(cd);
+    };
+    {
+        std::set<std::pair<int, int>> solid;
+        for (const auto& m : macros)
+            for (int dx = 0; dx < m.w; ++dx)
+                for (int dy = 0; dy < m.h; ++dy) solid.insert({m.x + dx, m.y + dy});
+        for (const auto& pb : activeBeacons)
+            for (int dx = 0; dx < pb.w; ++dx)
+                for (int dy = 0; dy < pb.h; ++dy) solid.insert({pb.x + dx, pb.y + dy});
+        std::vector<int> fluidMacros;
+        for (int i = 0; i < N; ++i) if (macros[i].hasFluids) fluidMacros.push_back(i);
+        // Cost of the current orientations: blocked boxes, foreign fluids touching, spread per fluid.
+        auto orientCost = [&]() {
+            struct T { int x, y; const std::string* fluid; bool used; };
+            std::vector<T> ts;
+            std::map<std::string, std::vector<std::pair<int, int>>> best; // fluid -> one free connection per box
+            double cost = 0.0;
+            for (int i : fluidMacros) {
+                const Macro& m = macros[i];
+                for (const auto& box : m.fluidBoxes) {
+                    bool any = false;
+                    std::pair<int, int> first{0, 0};
+                    for (const auto& c : box.conns) {
+                        int tx, ty, cd;
+                        connTarget(m, c, m.dir, m.mirror, tx, ty, cd);
+                        bool blocked = solid.count({tx, ty}) > 0;
+                        ts.push_back({tx, ty, &box.fluid, box.used && !blocked});
+                        if (box.used && !blocked && !any) { any = true; first = {tx, ty}; }
+                    }
+                    if (box.used && !any) cost += 1000.0;
+                    if (box.used && any) best[box.fluid].push_back(first);
+                }
+            }
+            for (size_t a = 0; a < ts.size(); ++a)
+                for (size_t b = a + 1; b < ts.size(); ++b) {
+                    if (*ts[a].fluid == *ts[b].fluid && ts[a].used && ts[b].used) continue;
+                    int d = std::abs(ts[a].x - ts[b].x) + std::abs(ts[a].y - ts[b].y);
+                    if (d <= 1 && (ts[a].used || ts[b].used)) cost += 200.0;
+                }
+            for (const auto& [f, pts] : best) {
+                int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+                for (const auto& [x, y] : pts) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
+                cost += 10.0 * ((x1 - x0) + (y1 - y0));
+            }
+            return cost;
+        };
+        double cur = orientCost();
+        for (int pass = 0; pass < 4; ++pass) {
+            bool changed = false;
+            for (int i : fluidMacros) {
+                Macro& m = macros[i];
+                const int d0 = m.dir;
+                const bool m0 = m.mirror;
+                int bd = d0;
+                bool bm = m0;
+                for (int d : {0, 4, 8, 12}) {
+                    if (m.w != m.h && (d == 4 || d == 12)) continue; // a quarter turn would change the footprint
+                    for (bool mir : {false, true}) {
+                        if (d == d0 && mir == m0) continue;
+                        m.dir = d;
+                        m.mirror = mir;
+                        double c = orientCost();
+                        if (c < cur - 1e-9) { cur = c; bd = d; bm = mir; }
+                    }
+                }
+                m.dir = bd;
+                m.mirror = bm;
+                changed = changed || bd != d0 || bm != m0;
+            }
+            if (!changed) break;
+        }
+    }
+
     // ---- 3. Build Grid, Direct Insertion, and Perimeter Pins -------------------
     const int margin = 10;
     const int bx0 = -margin, by0 = -margin, bx1 = maxX + margin, by1 = maxY + margin;
@@ -761,34 +913,92 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         return id;
     };
     std::vector<int> fluidPinOwner(static_cast<size_t>(bw) * bh, -1); // >=0: fluidNet id
+    std::vector<int> fluidPinDir(static_cast<size_t>(bw) * bh, -1);   // a fluid pin: direction away from its machine
+    std::vector<int> escapeOwner(static_cast<size_t>(bw) * bh, -1);   // a fluid pin's escape tile: fluidNet id
+    // Where each fluid's machines are, to pick the box connection facing them.
+    std::map<std::string, std::pair<double, double>> fluidCentre;
+    {
+        std::map<std::string, std::array<double, 3>> acc;
+        for (const auto& m : macros)
+            for (const auto& box : m.fluidBoxes)
+                if (box.used) { auto& a = acc[box.fluid]; a[0] += m.x + m.w / 2.0; a[1] += m.y + m.h / 2.0; a[2] += 1.0; }
+        for (const auto& [f, a] : acc) fluidCentre[f] = {a[0] / a[2], a[1] / a[2]};
+    }
+    std::vector<int> fluidOwnOnly(static_cast<size_t>(bw) * bh, -1); // a used box's other connections: only its own fluid may pipe there
     for (int i = 0; i < N; ++i) {
         const Macro& m = macros[i];
         if (!m.hasFluids) continue;
-        double mx = m.x + m.w / 2.0, my = m.y + m.h / 2.0;
         for (const auto& box : m.fluidBoxes) {
-            bool firstConn = true;
+            struct C { int x, y, d; };
+            std::vector<C> cs;
             for (const auto& c : box.conns) {
-                double cx = c.cx, cy = c.cy;
-                int cd = c.dir;
-                for (int r = 0; r < m.dir / 4; ++r) { double t = cx; cx = -cy; cy = t; cd = (cd + 4) % 16; }
-                int tx = static_cast<int>(std::floor(mx + cx)) + dxOf(cd);
-                int ty = static_cast<int>(std::floor(my + cy)) + dyOf(cd);
+                int tx, ty, cd;
+                connTarget(m, c, m.dir, m.mirror, tx, ty, cd);
                 if (!inB(tx, ty)) return fallbackDense();
-                if (!box.used || !firstConn) {
-                    pipeForbidden[idxB(tx, ty)] = 1;
-                } else {
-                    if (staticOcc[idxB(tx, ty)] != 0) return fallbackDense("fluid_port_occupied");
-                    int fid = getFluidNet(box.fluid);
-                    if (fluidPinOwner[idxB(tx, ty)] >= 0 && fluidPinOwner[idxB(tx, ty)] != fid) return fallbackDense("fluid_port_conflict");
-                    fluidPinOwner[idxB(tx, ty)] = fid;
-                    staticOcc[idxB(tx, ty)] = 4; // reserve for fluid pipe terminal (belts cannot use)
-                    if (box.isInput) fluidNets[fid].sinks.push_back({tx, ty});
-                    else fluidNets[fid].sources.push_back({tx, ty});
-                    firstConn = false; // one connection per box is enough; forbid secondary ports from other fluids
+                cs.push_back({tx, ty, cd});
+            }
+            if (!box.used) {
+                for (const auto& c : cs) pipeForbidden[idxB(c.x, c.y)] = 1; // would join an unfiltered box
+                continue;
+            }
+            const int fid = getFluidNet(box.fluid);
+            // A box joins any of its connections: take a free one, nearest the fluid's other machines.
+            const auto ctr = fluidCentre[box.fluid];
+            int pick = -1;
+            double bestD = 1e18;
+            for (size_t k = 0; k < cs.size(); ++k) {
+                int id = idxB(cs[k].x, cs[k].y);
+                if (staticOcc[id] != 0 || pipeForbidden[id]) continue;
+                if (fluidPinOwner[id] >= 0 && fluidPinOwner[id] != fid) continue;
+                if (fluidOwnOnly[id] >= 0 && fluidOwnOnly[id] != fid) continue;
+                double dd = std::abs(cs[k].x - ctr.first) + std::abs(cs[k].y - ctr.second);
+                if (dd < bestD) { bestD = dd; pick = static_cast<int>(k); }
+            }
+            if (pick < 0) return fallbackDense("fluid_port_occupied");
+            for (size_t k = 0; k < cs.size(); ++k) {
+                int id = idxB(cs[k].x, cs[k].y);
+                if (static_cast<int>(k) != pick) {
+                    if (fluidOwnOnly[id] >= 0 && fluidOwnOnly[id] != fid) return fallbackDense("fluid_port_conflict");
+                    fluidOwnOnly[id] = fid;
+                    continue;
                 }
+                fluidPinOwner[id] = fid;
+                staticOcc[id] = 4; // reserve for fluid pipe terminal (belts cannot use)
+                fluidPinDir[id] = cs[k].d;
+                if (box.isInput) fluidNets[fid].sinks.push_back({cs[k].x, cs[k].y});
+                else fluidNets[fid].sources.push_back({cs[k].x, cs[k].y});
             }
         }
     }
+    // A pin on a tile another box keeps for its own fluid would mix them.
+    for (size_t id = 0; id < fluidPinOwner.size(); ++id)
+        if (fluidPinOwner[id] >= 0 && fluidOwnOnly[id] >= 0 && fluidOwnOnly[id] != fluidPinOwner[id]) return fallbackDense("fluid_port_conflict");
+
+    // Every fluid pin keeps one free tile next to it (away from its machine if
+    // possible) that belts and inserters may not take: from there its pipe can
+    // always continue, at worst as a pipe-to-ground under the belts.
+    for (int y = by0; y < by0 + bh; ++y)
+        for (int x = bx0; x < bx0 + bw; ++x) {
+            int id = idxB(x, y);
+            if (fluidPinOwner[id] < 0 || fluidPinDir[id] < 0) continue;
+            const int d = fluidPinDir[id];
+            for (int c : {d, turnL(d), turnR(d)}) {
+                int ex = x + dxOf(c), ey = y + dyOf(c);
+                if (!inB(ex, ey)) continue;
+                int eid = idxB(ex, ey);
+                if (staticOcc[eid] != 0 || pipeForbidden[eid] || fluidPinOwner[eid] >= 0 || escapeOwner[eid] >= 0) continue;
+                if (fluidOwnOnly[eid] >= 0 && fluidOwnOnly[eid] != fluidPinOwner[id]) continue;
+                bool foreign = false; // next to another fluid's pin, a pipe here would join it
+                for (int k = 0; k < 4; ++k) {
+                    int nx = ex + dxOf(kDirs[k]), ny = ey + dyOf(kDirs[k]);
+                    if (inB(nx, ny) && fluidPinOwner[idxB(nx, ny)] >= 0 && fluidPinOwner[idxB(nx, ny)] != fluidPinOwner[id]) foreign = true;
+                }
+                if (foreign) continue;
+                staticOcc[eid] = 6;
+                escapeOwner[eid] = fluidPinOwner[id];
+                break;
+            }
+        }
 
     std::vector<BlueprintEntity> placedIns;
     std::vector<std::array<int, 4>> placedInsFp;
@@ -1095,6 +1305,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 for (const auto& pb : pBuckets) {
                     int nid = static_cast<int>(nets.size());
                     nets.push_back({nid, item, ext, 0.0, {}, {}, {}, 0, 0, false});
+                    nets.back().exportsOut = true;
                     for (const auto& pr : pb)
                         if (!findPinForMacro(pr.first, nid, true, pr.second)) return fallbackDense("find_out_pin");
                 }
@@ -1106,8 +1317,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 std::vector<std::pair<int, double>> prods, cons;
                 double demand = 0.0, supply = 0.0;
             };
+            // What leaves for later clusters is a consumer too (macro -1), in belts
+            // of at most cap: only the nets carrying it get an export pin.
+            std::vector<std::pair<int, double>> cons = req.cons;
+            if (io && io->exports.count(item) && !ext) {
+                double out = 0.0;
+                for (const auto& pr : req.prods) out += pr.second;
+                for (const auto& cr : req.cons) out -= cr.second;
+                for (; out > 1e-6; out -= cap) cons.push_back({-1, std::min(out, cap)});
+            }
             std::vector<Bucket> buckets(1);
-            for (const auto& cr : req.cons) {
+            for (const auto& cr : cons) {
                 if (!buckets.back().cons.empty() && buckets.back().demand + cr.second > cap + 1e-9)
                     buckets.emplace_back();
                 buckets.back().cons.push_back(cr);
@@ -1134,8 +1354,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 nets.push_back({nid, item, ext || bk.prods.empty(), 0.0, {}, {}, {}, 0, 0, false});
                 for (const auto& pr : bk.prods)
                     if (!findPinForMacro(pr.first, nid, true, pr.second)) return fallbackDense("find_out_pin");
-                for (const auto& cr : bk.cons)
+                for (const auto& cr : bk.cons) {
+                    if (cr.first < 0) { nets[nid].exportsOut = true; continue; }
                     if (!findPinForMacro(cr.first, nid, false, cr.second)) return fallbackDense("find_in_pin");
+                }
             }
         }
     }
@@ -1190,11 +1412,13 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (!inB(ex, ey) || staticOcc[idxB(ex, ey)] != 0 || pinOwner[idxB(ex, ey)] >= 0) return fallbackDense("ext_pin");
             pinOwner[idxB(ex, ey)] = net.id;
             staticOcc[idxB(ex - 1, ey)] = 3; // reserve tile for display-panel label or hierarchical import port
+            // A hierarchical import port (ex - 1) is entered from the west: keep that tile free too.
+            if (io && io->imports.count(net.item) && inB(ex - 2, ey)) staticOcc[idxB(ex - 2, ey)] = 3;
             net.extX = ex;
             net.extY = ey;
             net.hasExt = true;
         }
-        if (io && io->exports.count(net.item) && !net.prodPins.empty()) {
+        if (io && io->exports.count(net.item) && net.exportsOut && !net.prodPins.empty()) {
             int avgY = 0;
             for (int pid : net.prodPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.prodPins.size());
@@ -1320,15 +1544,40 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     std::vector<int> tileUgTier(gridSize, -1);    // tier index of underground belt at tile (-1 if none)
     std::vector<int> tileUgDir(gridSize, -1);     // direction of underground belt at tile
     std::vector<int> fedByNet(gridSize, -1);      // if a belt points into this tile, which net (-2 = multiple)
+    // Tiles strictly inside an underground pair, per axis (0 = H, 1 = V): bit per tier index.
+    std::vector<unsigned char> tunnelMask[2] = {std::vector<unsigned char>(gridSize, 0), std::vector<unsigned char>(gridSize, 0)};
+    auto tierOfUg = [&](const std::string& n) {
+        for (size_t ti = 0; ti < tiers.size(); ++ti) if (tiers[ti].underground == n) return static_cast<int>(ti);
+        return -1;
+    };
+    auto markTunnels = [&](const std::vector<RoutedTile>& route, std::vector<unsigned char> (&mask)[2]) {
+        for (size_t ri = 0; ri + 1 < route.size(); ++ri) {
+            const auto& a = route[ri];
+            const auto& b = route[ri + 1];
+            if (a.ugType != "input" || b.ugType != "output") continue;
+            int t = tierOfUg(a.name);
+            if (t < 0 || t >= 8) continue;
+            int axis = (a.dir == Direction::East || a.dir == Direction::West) ? 0 : 1;
+            int dx = dxOf(a.dir), dy = dyOf(a.dir);
+            int dist = std::abs(b.x - a.x) + std::abs(b.y - a.y);
+            for (int k = 1; k < dist; ++k)
+                if (inB(a.x + k * dx, a.y + k * dy)) mask[axis][idxB(a.x + k * dx, a.y + k * dy)] |= static_cast<unsigned char>(1u << t);
+        }
+    };
+    // The net being routed: its segments so far (set by the routing loop), whose
+    // undergrounds a later segment must not catch either.
+    const std::vector<RoutedTile>* ownRoute = nullptr;
 
     auto rebuildBoardMaps = [&](int skipNet) {
         std::fill(occCount.begin(), occCount.end(), 0);
+        for (auto& m : tunnelMask) std::fill(m.begin(), m.end(), 0);
         std::fill(tileNet.begin(), tileNet.end(), -1);
         std::fill(tileUgTier.begin(), tileUgTier.end(), -1);
         std::fill(tileUgDir.begin(), tileUgDir.end(), -1);
         std::fill(fedByNet.begin(), fedByNet.end(), -1);
         for (int ni = 0; ni < nNets; ++ni) {
             if (ni == skipNet) continue;
+            markTunnels(netRoutes[ni], tunnelMask);
             for (const auto& rt : netRoutes[ni]) {
                 if (!inB(rt.x, rt.y) || rt.ugType == "split_replaced") continue;
                 int id = idxB(rt.x, rt.y);
@@ -1376,10 +1625,27 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         for (size_t ti = 0; ti < tiers.size(); ++ti)
             if (tiers[ti].belt == tier.belt) myTierIdx = static_cast<int>(ti);
 
-        // Pick an alternate researched tier (>= tier.speed) for belt weaving if needed.
-        int weaveTierIdx = -1;
+        // Underground tiers a hop may use: the net's own, then every other researched
+        // tier at least as fast (belt weaving: different tiers may cross each other).
+        std::vector<int> hopTiers = {myTierIdx};
         for (size_t ti = 0; ti < tiers.size(); ++ti)
-            if (static_cast<int>(ti) != myTierIdx && tiers[ti].speed + 1e-9 >= tier.speed) { weaveTierIdx = static_cast<int>(ti); break; }
+            if (static_cast<int>(ti) != myTierIdx && tiers[ti].speed + 1e-9 >= tier.speed) hopTiers.push_back(static_cast<int>(ti));
+        // This net's earlier segments: underground ends and tunnels.
+        std::vector<unsigned char> ownTunnel[2] = {std::vector<unsigned char>(gridSize, 0), std::vector<unsigned char>(gridSize, 0)};
+        std::map<int, std::pair<int, int>> ownUg; // tile -> (tier, dir)
+        if (ownRoute) {
+            markTunnels(*ownRoute, ownTunnel);
+            for (const auto& rt : *ownRoute)
+                if (!rt.ugType.empty() && rt.ugType != "split_replaced" && inB(rt.x, rt.y)) ownUg[idxB(rt.x, rt.y)] = {tierOfUg(rt.name), rt.dir};
+        }
+        auto ugEndAt = [&](int id, int ti, int d) { // a same-tier underground end on this axis
+            if (tileUgTier[id] == ti && (tileUgDir[id] == d || tileUgDir[id] == opposite(d))) return true;
+            auto it = ownUg.find(id);
+            return it != ownUg.end() && it->second.first == ti && (it->second.second == d || it->second.second == opposite(d));
+        };
+        auto inTunnel = [&](int id, int ti, int axis) {
+            return ((tunnelMask[axis][id] | ownTunnel[axis][id]) >> ti) & 1u;
+        };
 
         const int nStates = bw * bh * 8;
         std::vector<int> gCost(nStates, INT_MAX / 4);
@@ -1476,21 +1742,33 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
             // 2. Underground hop starting from (x, y) in direction curD (cannot start on a drop/pickup pin or right after another underground hop).
             if (!isH && !(x == sx && y == sy) && !pinIsDrop[idxB(x, y)] && pinOwner[idxB(x, y)] != ni) {
-                int tryTiers[2] = {myTierIdx, weaveTierIdx};
-                for (int ti : tryTiers) {
-                    if (ti < 0) continue;
+                const int axis = (curD == Direction::East || curD == Direction::West) ? 0 : 1;
+                for (int ti : hopTiers) {
                     const SynthTier& ut = tiers[ti];
+                    // The entrance must not sit inside another same-tier tunnel on this axis.
+                    if (inTunnel(idxB(x, y), ti, axis)) continue;
                     for (int k = 2; k <= ut.ugMax; ++k) {
                         int ex = x + k * dxOf(curD), ey = y + k * dyOf(curD);
                         if (!inB(ex, ey)) break;
-                        // Check intermediate tile (k-1) for same-tier underground interference (belt weaving allowed for different tiers!).
+                        // The tunnel must not pass a same-tier underground end on this axis, nor
+                        // run inside another same-tier tunnel (belt weaving allowed for different tiers!).
                         int mx = x + (k - 1) * dxOf(curD), my = y + (k - 1) * dyOf(curD);
                         int mid = idxB(mx, my);
-                        if (tileUgTier[mid] == ti && (tileUgDir[mid] == curD || tileUgDir[mid] == opposite(curD))) break;
+                        if (ugEndAt(mid, ti, curD) || inTunnel(mid, ti, axis)) break;
+                        if (inTunnel(idxB(ex, ey), ti, axis)) break;
                         // Cannot land directly on goal pin (must land at least 1 tile before goal so goal is a surface belt).
                         if (ex == gx && ey == gy) continue;
                         if (tileHardBlocked(ex, ey, false)) continue;
                         if (pinOwner[idxB(ex, ey)] == ni) continue;
+                        {
+                            bool onPath = false; // the landing tile must not be on this segment already
+                            int p = s;
+                            for (int st = 0; st < 32 && p >= 0; ++st, p = parentState[p]) {
+                                int pc = p >> 3;
+                                if (bx0 + (pc % bw) == ex && by0 + (pc / bw) == ey) { onPath = true; break; }
+                            }
+                            if (onPath) continue;
+                        }
                         int ugPen = 24 + (ti != myTierIdx ? 15 : 0);
                         int ng = gCost[s] + stepCost(ex, ey) + ugPen;
                         int ns = sid(ex, ey, di, 1);
@@ -1567,6 +1845,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
     // Route all nets with negotiated-congestion rip-up and reroute.
     bool routedAll = false;
+    std::vector<int> netFails(nNets, 0); // consecutive iterations a net could not be built
     constexpr int kMaxRipup = 25;
     for (int iter = 0; iter < kMaxRipup && elapsed() < maxSeconds; ++iter) {
         bool allBuilt = true;
@@ -1586,7 +1865,18 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             std::vector<RoutedSplitter> curSplitters;
             std::set<std::pair<int, int>> selfUsed;
             const size_t prodEndIdx = (nets[ni].hasExt ? 1 : 0) + nets[ni].prodPins.size();
-            bool ok = true;
+            // Other nets only cost, so a segment fails when the net's own earlier
+            // segments (or fixed things) wall in its ends. Make the net's own tiles
+            // around the stuck ends dearer and route it again, so the earlier
+            // segments leave room.
+            bool ok = false;
+            for (int retry = 0; retry < 3 && !ok; ++retry) {
+            fullRoute.clear();
+            curSplitters.clear();
+            selfUsed.clear();
+            ownRoute = &fullRoute;
+            ok = true;
+            std::pair<int, int> stuckA{INT_MIN / 2, 0}, stuckB{INT_MIN / 2, 0};
             for (size_t wi = 0; wi + 1 < wps.size(); ++wi) {
                 std::vector<RoutedTile> seg;
                 int sDir = 0, eDir = 0;
@@ -1650,6 +1940,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                         }
                     }
                     ok = false;
+                    stuckA = wps[wi];
+                    stuckB = wps[wi + 1];
                     break;
                     }
                 }
@@ -1671,15 +1963,34 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     }
                 }
             }
-            if (!ok) { allBuilt = false; break; }
+            if (!ok) {
+                auto near = [](const RoutedTile& rt, std::pair<int, int> p) { return std::max(std::abs(rt.x - p.first), std::abs(rt.y - p.second)) <= 2; };
+                for (const auto& rt : fullRoute)
+                    if (inB(rt.x, rt.y) && (near(rt, stuckA) || near(rt, stuckB))) histCost[idxB(rt.x, rt.y)] += 4;
+            }
+            } // retry
+            if (!ok) {
+                ownRoute = nullptr;
+                allBuilt = false;
+                // Failing again and again is not congestion: stop early.
+                if (++netFails[ni] >= 3) break;
+                continue;
+            }
+            netFails[ni] = 0;
             if (!fullRoute.empty() && fullRoute.back().ugType.empty()) {
                 fullRoute.back().dir = nets[ni].hasExp ? Direction::East
                                      : safeTerminalDir(ni, fullRoute.back().x, fullRoute.back().y, fullRoute.back().dir);
             }
             netRoutes[ni] = std::move(fullRoute);
+            ownRoute = nullptr;
             netSplitters[ni] = std::move(curSplitters);
         }
-        if (!allBuilt) break;
+        if (!allBuilt) {
+            bool stuck = false;
+            for (int f : netFails) stuck = stuck || f >= 3;
+            if (stuck) break;
+            continue;
+        }
 
         // Check for any tile overlaps, cross-net belt feeding, or same-tier underground interference.
         rebuildBoardMaps(-1);
@@ -1831,7 +2142,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 avgY /= static_cast<int>(fn.sinks.size());
                 int ex = -3, ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
                 int guard = 0;
+                const bool hierImport = io && io->imports.count(fn.fluid);
                 while (guard++ < bh && (!inB(ex, ey) || pipeOcc[idxB(ex, ey)] != 0 || pipeOcc[idxB(ex - 1, ey)] != 0 ||
+                                        (hierImport && pipeOcc[idxB(ex - 2, ey)] != 0) ||
                                         (inB(ex, ey - 1) && fluidPinOwner[idxB(ex, ey - 1)] >= 0) ||
                                         (inB(ex, ey + 1) && fluidPinOwner[idxB(ex, ey + 1)] >= 0))) {
                     ey = (ey + 2 <= by1 - 2) ? ey + 2 : by0 + 2 + (extYCursor++ % std::max(1, bh - 4));
@@ -1840,7 +2153,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 fn.extX = ex; fn.extY = ey; fn.hasExt = true;
                 fn.sources.push_back({ex, ey});
                 pipeOcc[idxB(ex, ey)] = 4;
-                if (!io || !io->imports.count(fn.fluid)) pipeOcc[idxB(ex - 1, ey)] = 3;
+                if (!hierImport) pipeOcc[idxB(ex - 1, ey)] = 3;
+                else { pipeOcc[idxB(ex - 2, ey)] = 3; staticOcc[idxB(ex - 2, ey)] = 3; } // the port's approach from the west
                 fluidPinOwner[idxB(ex, ey)] = fn.id;
             }
             if (io && io->exports.count(fn.fluid) && !fn.sources.empty()) {
@@ -1877,7 +2191,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (!inB(x, y)) return false;
             int id = idxB(x, y);
             if (pipeForbidden[id]) return false;
-            if (pipeOcc[id] != 0 && !(pipeOcc[id] == 4 && fluidPinOwner[id] == fid)) return false;
+            if (fluidOwnOnly[id] >= 0 && fluidOwnOnly[id] != fid) return false;
+            if (pipeOcc[id] != 0 && !(pipeOcc[id] == 4 && fluidPinOwner[id] == fid) && !(pipeOcc[id] == 6 && escapeOwner[id] == fid)) return false;
             if (tileFluid[id] >= 0 && tileFluid[id] != fid) return false;
             // Must not orthogonally touch a different fluid's surface pipe!
             for (int di = 0; di < 4; ++di) {
@@ -1917,6 +2232,11 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
                 // 4-neighbor A* from any tile in treeTiles to (gx, gy), with pipe-to-ground hops.
                 // State = id * 5 + ds (ds == 0: surface pipe; ds == 1..4: landed from ptg hop in kDirs[ds-1]).
+                // Hops of one path must not overlap on a line (they would pair with each other):
+                // a found path whose hops do overlap bans the later hop's span and searches again.
+                std::vector<char> banSpan[2] = {std::vector<char>(gridSize, 0), std::vector<char>(gridSize, 0)};
+                std::vector<int> path;
+                for (int attempt = 0; ; ++attempt) {
                 std::vector<int> gCost(gridSize * 5, INT_MAX / 4);
                 std::vector<int> parent(gridSize * 5, -1);
                 using QItem = std::pair<int, int>;
@@ -1980,8 +2300,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                 if (!inB(ex, ey)) break;
                                 int mx = x + (k - 1) * dxOf(d), my = y + (k - 1) * dyOf(d);
                                 int mid = idxB(mx, my);
-                                if (ptgTunnel[axis][mid] >= 0 || (ptgDirAt[mid] >= 0 && (ptgDirAt[mid] == d || ptgDirAt[mid] == opposite(d)))) break;
+                                if (ptgTunnel[axis][mid] >= 0 || banSpan[axis][mid] || (ptgDirAt[mid] >= 0 && (ptgDirAt[mid] == d || ptgDirAt[mid] == opposite(d)))) break;
                                 if (ex == gx && ey == gy || fluidPinOwner[idxB(ex, ey)] >= 0) continue; // keep terminals & fluid ports as surface pipes
+                                if (treeTiles.count({ex, ey}) || banSpan[axis][idxB(ex, ey)]) continue; // a hop lands on a new tile
                                 if (!pipeSafeAt(fn.id, ex, ey)) continue;
                                 if (ptgTunnel[axis][idxB(ex, ey)] >= 0) continue;
                                 {
@@ -2006,10 +2327,14 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 }
                 if (!found) return fallbackDense("fluid_route_fail");
 
-                // Reconstruct fluid path
-                std::vector<int> path;
+                path.clear();
                 for (int cur = goalSt; cur >= 0; cur = parent[cur]) path.push_back(cur);
                 std::reverse(path.begin(), path.end());
+                if (!banOverlappingHop(path, bx0, by0, bw, banSpan)) break;
+                if (attempt >= 8) return fallbackDense("fluid_route_fail");
+                }
+
+                // Reconstruct fluid path
                 for (size_t k = 1; k < path.size(); ++k) {
                     int id = path[k] / 5, ds = path[k] % 5;
                     int pid = path[k - 1] / 5;
@@ -2064,6 +2389,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         e.x = m.x + m.w / 2.0;
         e.y = m.y + m.h / 2.0;
         e.direction = m.dir;
+        e.mirror = m.mirror;
         e.recipe = m.stage->recipeId;
         e.items = m.modItems;
         emit(e, m.x, m.y, m.w, m.h);
@@ -2317,6 +2643,21 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             ++synthClusters2D;
         }
         if (!li.error.empty() || li.entities.empty() || li.overlaps > 0) return fallbackDense("cluster_build_fail");
+        // A recipe whose fluids the cluster left for the player exports nothing
+        // through a pipe: its later consumers take that fluid as an external
+        // input, as in a single dense layout.
+        for (const std::string& rid : li.unpipedRecipes)
+            for (const auto& st : clusters[ci]) {
+                if (st.recipeId != rid || !isFluid(st.itemId) || !ios[ci].exports.count(st.itemId)) continue;
+                bool ported = false;
+                for (const auto& p : li.ports) ported |= !p.import && p.item == st.itemId;
+                if (ported) continue;
+                ios[ci].exports.erase(st.itemId);
+                for (int cj = ci + 1; cj < nClust; ++cj)
+                    if (ios[cj].imports.erase(st.itemId))
+                        ios[cj].importOrder.erase(std::remove(ios[cj].importOrder.begin(), ios[cj].importOrder.end(), st.itemId),
+                                                  ios[cj].importOrder.end());
+            }
 
         ClusterBlock cb;
         cb.x0 = INT_MAX; cb.y0 = INT_MAX; cb.x1 = INT_MIN; cb.y1 = INT_MIN;
@@ -2482,6 +2823,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     board.init(bx0, by0, bx1, by1);
     for (size_t i = 0; i < combined.entities.size(); ++i) {
         board.addEntity(combined.entities[i], combined.footprints[i]);
+        board.addFluidPorts(fluidPortTargets(combined.entities[i]));
     }
 
     std::map<std::string, int> ugMaxMap;
@@ -2518,15 +2860,25 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         allPortTiles.insert({gp.port.x, gp.port.y});
         reservedApproach.try_emplace({gp.port.x - 1, gp.port.y}, gp.port.item);
     }
+    // Fluid ports get their pipe later: no other fluid's pipe may run next to one.
+    std::map<std::pair<int, int>, std::string> fluidPortItem;
+    for (const auto* list : {&exportsList, &importsList})
+        for (const auto& gp : *list)
+            if (gp.port.fluid) fluidPortItem[{gp.port.x, gp.port.y}] = gp.port.item;
 
     const size_t hierGridSize = static_cast<size_t>(board.w) * board.h;
     std::vector<int> hierPipeFluid(hierGridSize, -1); // fluid id owning surface pipe/ptg
     std::vector<int> hierPipeTunnel[2] = {std::vector<int>(hierGridSize, -1), std::vector<int>(hierGridSize, -1)}; // 0=H, 1=V
-    std::vector<int> hierTunnelUg[2] = {std::vector<int>(hierGridSize, -1), std::vector<int>(hierGridSize, -1)}; // 0=H, 1=V
+    // Underground belt tunnels per axis (0=H, 1=V): a bit per underground name (several tiers may weave).
+    std::vector<unsigned> hierTunnelUg[2] = {std::vector<unsigned>(hierGridSize, 0), std::vector<unsigned>(hierGridSize, 0)};
+    std::map<int, unsigned> ugBits;
+    auto ugBit = [&](int nameId) { auto it = ugBits.find(nameId); if (it != ugBits.end()) return it->second; unsigned b = ugBits.size() < 32 ? 1u << ugBits.size() : 0u; ugBits[nameId] = b; return b; };
     int curFluidId = 0;
+    // Inter-cluster pipe routes: their entities in flow order (export side first).
+    std::vector<std::pair<std::string, std::vector<int>>> hierPipeRoutes; // (fluid, entity indices)
     for (size_t id = 0; id < hierGridSize; ++id) {
         if (board.flags[id] & fbpg::RouterBoard::Fluidish) {
-            hierPipeFluid[id] = 999999; // cluster internal pipe or machine fluidbox (do not touch orthogonally)
+            hierPipeFluid[id] = 999999; // cluster internal pipe (do not touch orthogonally)
         }
     }
     // Pre-mark existing cluster pipe-to-ground tunnels so inter-cluster pipes never intercept them.
@@ -2577,18 +2929,40 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     const int tid = board.at(tx, ty);
                     if (board.ugName[tid] != board.ugName[id] || board.ugDir[tid] != d) continue;
                     if (!board.ugIn[tid]) // its exit: the tunnel spans entrance..exit
-                        for (int s = 0; s <= k; ++s) hierTunnelUg[axis][board.at(x + s * ux, y + s * uy)] = board.ugName[id];
+                        for (int s = 0; s <= k; ++s) hierTunnelUg[axis][board.at(x + s * ux, y + s * uy)] |= ugBit(board.ugName[id]);
                     break;
                 }
             }
         }
     }
 
-    for (const auto& [item, imps] : impsByItem) {
+    // Inter-cluster routes are negotiated: a pass routes every item in order;
+    // when a route fails, the state is restored, the failed item goes first and
+    // the tiles earlier routes took around the failed one cost more, so they
+    // leave it room (rip-up and reroute with history costs).
+    std::vector<int> hierHist(hierGridSize, 0);
+    std::vector<std::string> routeOrder;
+    for (const auto& [it, v] : impsByItem) routeOrder.push_back(it);
+    struct HierFail { std::string item; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
+    HierFail hierFail;
+    int failSx = 0, failSy = 0, failGx = 0, failGy = 0; // the route being laid
+    auto failAt = [&](const std::string& item, const char* why) -> const char* {
+        hierFail = {item, std::min(failSx, failGx), std::min(failSy, failGy), std::max(failSx, failGx), std::max(failSy, failGy)};
+        return why;
+    };
+    const LayoutInfo snapCombined = combined;
+    const fbpg::RouterBoard snapBoard = board;
+    const auto snapPipeFluid = hierPipeFluid;
+    const std::vector<int> snapPipeTunnel[2] = {hierPipeTunnel[0], hierPipeTunnel[1]};
+    const std::vector<unsigned> snapTunnelUg[2] = {hierTunnelUg[0], hierTunnelUg[1]};
+    const auto snapSourceOfImport = sourceOfImport;
+    auto routeAllItems = [&]() -> const char* {
+    for (const std::string& item : routeOrder) {
+        const auto& imps = impsByItem.at(item);
         auto eit = expByItem.find(item);
         if (eit == expByItem.end() || eit->second.empty()) {
             if (synthDbg) std::cerr << "HIER_MISSING_EXP: " << item << std::endl;
-            return fallbackDense("missing_exp");
+            return failAt(item, "missing_exp");
         }
         const auto& exps = eit->second;
         int myFluidId = exps[0].port.fluid ? (++curFluidId) : -1;
@@ -2629,7 +3003,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         if (allPortTiles.count({sx2, sy2}) || allPortTiles.count({outX, outY})) continue;
                         if (reservedApproach.count({sx2, sy2}) || reservedApproach.count({outX, outY})) continue;
                         // Replace belt at bn.entIdx with a 1x2 splitter.
-                        std::string splName = ep.belt.empty() ? "splitter" : ep.belt;
+                        const LayoutPort& trunk = exps[bn.src].port; // the splitter sits on that export's belt
+                        std::string splName = trunk.belt.empty() ? "splitter" : trunk.belt;
                         size_t p = splName.find("transport-belt");
                         if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
                         BlueprintEntity& se = combined.entities[bn.entIdx];
@@ -2687,19 +3062,22 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                   << " straight=" << placedStraight.size()
                                   << " ep=(" << ep.x << "," << ep.y << ") ip=(" << ip.x << "," << ip.y << ")\n";
                     }
-                    return fallbackDense("no_splitter_branch");
+                    return failAt(item, "no_splitter_branch");
                 }
             } else if (ii > 0 && ep.fluid) {
                 sx = sortedImps[ii - 1].port.x;
                 sy = sortedImps[ii - 1].port.y;
             }
             const int gx = ip.x, gy = ip.y;
+            failSx = sx; failSy = sy; failGx = gx; failGy = gy;
             sourceOfImport[{ip.x, ip.y}] = {exps[curSrc].port.x, exps[curSrc].port.y};
 
             if (ep.fluid) {
-                if (std::abs(gx - sx) > 260 || std::abs(gy - sy) > 260 || (bx1 - bx0 > 310))
-                    return fallbackDense("fluid_span_limit");
-                // 4-neighbor A* with pipe-to-ground hops (state = id * 5 + ds).
+                // 4-neighbor A* with pipe-to-ground hops (state = id * 5 + ds); a path whose
+                // hops overlap bans the offending span and searches again (banOverlappingHop).
+                std::vector<char> banSpan[2] = {std::vector<char>(hierGridSize, 0), std::vector<char>(hierGridSize, 0)};
+                std::vector<int> path;
+                for (int attempt = 0; ; ++attempt) {
                 std::vector<int> gCost(hierGridSize * 5, INT_MAX / 4), parent(hierGridSize * 5, -1);
                 using QItem = std::pair<int, int>;
                 std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
@@ -2725,9 +3103,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             if (rit != reservedApproach.end() && rit->second != item) return false;
                         }
                         if (board.f(px, py) & fbpg::RouterBoard::Occupied) return false;
+                        // A pipe here would join a machine's fluid box or a pump's end.
+                        if ((board.f(px, py) & fbpg::RouterBoard::FluidPort) && !isEnd) return false;
                         for (int di = 0; di < 4; ++di) {
                             int nx = px + fbpg::dxOf(fbpg::kDirs[di]), ny = py + fbpg::dyOf(fbpg::kDirs[di]);
                             if (!board.in(nx, ny)) continue;
+                            auto fpi = fluidPortItem.find({nx, ny});
+                            if (fpi != fluidPortItem.end() && fpi->second != item) return false;
                             int nid = board.at(nx, ny);
                             if (hierPipeFluid[nid] >= 0 && hierPipeFluid[nid] != myFluidId) {
                                 bool neighIsEnd = (nx == sx && ny == sy) || (nx == gx && ny == gy);
@@ -2753,7 +3135,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             if (onPath) continue;
                         }
                         int nst = board.at(nx, ny) * 5;
-                        int ng = gCost[st] + 10;
+                        int ng = gCost[st] + 10 + hierHist[board.at(nx, ny)];
                         if (ng < gCost[nst]) {
                             gCost[nst] = ng; parent[nst] = st;
                             pq.push({ng + 10 * (std::abs(gx - nx) + std::abs(gy - ny)), nst});
@@ -2772,10 +3154,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             if (!board.in(ex, ey)) break;
                             int mx = x + (k - 1) * fbpg::dxOf(d), my = y + (k - 1) * fbpg::dyOf(d);
                             int mid = board.at(mx, my);
-                            if (hierPipeTunnel[axis][mid] >= 0 ||
+                            if (hierPipeTunnel[axis][mid] >= 0 || banSpan[axis][mid] ||
                                 (board.ugName[mid] == board.nameId(pipes.toGround) &&
                                  (board.ugDir[mid] == d || board.ugDir[mid] == fbpg::opposite(d)))) break;
                             if (ex == gx && ey == gy) continue;
+                            if (banSpan[axis][board.at(ex, ey)]) continue;
                             if (!okPipe(ex, ey)) continue;
                             if (hierPipeTunnel[axis][board.at(ex, ey)] >= 0) continue;
                             {
@@ -2788,7 +3171,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 if (onPath) continue;
                             }
                             int est = board.at(ex, ey) * 5 + (dIdx + 1);
-                            int ng = gCost[st] + 10 * k + 18;
+                            int ng = gCost[st] + 10 * k + 18 + hierHist[board.at(ex, ey)];
                             if (ng < gCost[est]) {
                                 gCost[est] = ng; parent[est] = st;
                                 pq.push({ng + 10 * (std::abs(gx - ex) + std::abs(gy - ey)), est});
@@ -2803,7 +3186,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                   << " gf=" << int(board.f(gx, gy)) << " wf=" << int(board.f(gx - 1, gy))
                                   << " sf=" << int(board.f(sx + 1, sy)) << " bw=" << board.w << " bh=" << board.h;
                         if (reservedApproach.count({gx - 1, gy}))
-                            std::cerr << " resW=" << reservedApproach[{gx - 1, gy}];
+                            std::cerr << " resW=" << (reservedApproach.count({gx - 1, gy}) ? reservedApproach.at({gx - 1, gy}) : std::string("-"));
                         std::cerr << "\n";
                         auto dumpWin = [&](const char* lbl, int cx, int cy) {
                             std::cerr << "  " << lbl << " (" << cx << "," << cy << "):\n";
@@ -2825,26 +3208,34 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         dumpWin("START", sx, sy);
                         dumpWin("GOAL", gx, gy);
                     }
-                    return fallbackDense("inter_cluster_route_fail");
+                    return failAt(item, "inter_cluster_route_fail");
                 }
-                std::vector<int> path;
+                path.clear();
                 for (int cur = goalSt; cur >= 0; cur = parent[cur]) path.push_back(cur);
                 std::reverse(path.begin(), path.end());
+                if (!banOverlappingHop(path, board.x0, board.y0, board.w, banSpan)) break;
+                if (attempt >= 8) return failAt(item, "inter_cluster_route_fail");
+                }
+                std::vector<int> entOfStep(path.size(), -1); // combined.entities index placed for each path step
                 for (size_t k = 0; k < path.size(); ++k) {
                     int id = path[k] / 5, ds = path[k] % 5;
                     int x = board.x0 + (id % board.w), y = board.y0 + (id / board.w);
-                    if (board.f(x, y) & fbpg::RouterBoard::Occupied) continue;
+                    if (board.f(x, y) & fbpg::RouterBoard::Occupied) {
+                        if (ds > 0) return failAt(item, "inter_cluster_route_fail"); // a hop must land on its own tile
+                        continue;
+                    }
                     BlueprintEntity pe;
                     pe.name = pipes.pipe; pe.x = x + 0.5; pe.y = y + 0.5; pe.direction = Direction::North;
                     if (ds > 0) {
                         int d = fbpg::kDirs[ds - 1];
                         pe.name = pipes.toGround; pe.direction = d;
-                        // Also convert previous tile to ptg
-                        if (!combined.entities.empty() && k > 0) {
+                        // Also convert the hop's entrance (the previous step, a pipe this path placed) to a ptg.
+                        if (k > 0) {
+                            if (entOfStep[k - 1] < 0) return failAt(item, "inter_cluster_route_fail");
                             int pid = path[k - 1] / 5;
                             int px = board.x0 + (pid % board.w), py = board.y0 + (pid / board.w);
-                            combined.entities.back().name = pipes.toGround;
-                            combined.entities.back().direction = fbpg::opposite(d);
+                            combined.entities[entOfStep[k - 1]].name = pipes.toGround;
+                            combined.entities[entOfStep[k - 1]].direction = fbpg::opposite(d);
                             board.ugName[pid] = board.nameId(pipes.toGround);
                             board.ugDir[pid] = fbpg::opposite(d);
                             int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
@@ -2856,19 +3247,42 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             }
                         }
                     }
+                    entOfStep[k] = static_cast<int>(combined.entities.size());
                     combined.entities.push_back(pe);
                     combined.footprints.push_back({x, y, 1, 1});
                     board.addEntity(pe, {x, y, 1, 1});
                     hierPipeFluid[id] = myFluidId;
                 }
+                hierPipeRoutes.push_back({item, {}});
+                for (int ei : entOfStep) if (ei >= 0) hierPipeRoutes.back().second.push_back(ei);
             } else {
                 // Belt A* from (sx, sy) facing East to (gx, gy) facing East.
-                const std::string& beltName = ep.belt.empty() ? "transport-belt" : ep.belt;
-                const std::string& ugName = ep.underground.empty() ? "underground-belt" : ep.underground;
-                int ugMax = ugMaxMap.count(ugName) ? ugMaxMap[ugName] : 5;
+                // The belt carries its source's flow: a branch split off another export's
+                // belt takes that export's tier.
+                const LayoutPort& src = exps[curSrc].port;
+                const std::string& beltName = src.belt.empty() ? "transport-belt" : src.belt;
+                const std::string& ugName = src.underground.empty() ? "underground-belt" : src.underground;
                 int ugId = board.nameId(ugName);
+                // Underground tiers a hop may use: the route's own, then every other one at
+                // least as fast (belt weaving: different tiers may cross under each other).
+                struct HopTier { int id, max; std::string name; };
+                std::vector<HopTier> hopTiers = {{ugId, ugMaxMap.count(ugName) ? ugMaxMap[ugName] : 5, ugName}};
+                {
+                    auto beltOf = [](std::string u) { u.replace(u.find("underground-belt"), 16, "transport-belt"); return u; };
+                    const double own = getBeltSpeed(beltName);
+                    const double cap = settings.maxBelt.empty() ? 0.0 : getBeltSpeed(settings.maxBelt);
+                    for (const auto& [un, umax] : ugMaxMap) {
+                        if (un == ugName || !fbpg::strHas(un, "underground-belt") || !m_itemNames.count("item-" + un)) continue;
+                        const bool spaceUg = fbpg::strHas(un, "space");
+                        if ((settings.surface == Surface::Space) != spaceUg) continue;
+                        const double sp = getBeltSpeed(beltOf(un));
+                        if (sp + 1e-9 < own || (cap > 0.0 && sp > cap + 1e-9)) continue;
+                        hopTiers.push_back({board.nameId(un), umax, un});
+                    }
+                }
                 const int nStates = board.w * board.h * 8;
                 std::vector<int> gCost(nStates, INT_MAX / 4), parent(nStates, -1);
+                std::vector<signed char> hopTierOf(nStates, -1); // hop landing state: index in hopTiers
                 auto sid = [&](int x, int y, int di, int h) { return (((y - board.y0) * board.w + (x - board.x0)) * 4 + di) * 2 + h; };
                 using QItem = std::pair<int, int>;
                 std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
@@ -2914,7 +3328,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             }
                             if (onPath) continue;
                         }
-                        int ng = gCost[s] + 10 + (nd != curD ? 4 : 0);
+                        int ng = gCost[s] + 10 + (nd != curD ? 4 : 0) + hierHist[board.at(nx, ny)];
                         int ns = sid(nx, ny, ndi, 0);
                         if (ng < gCost[ns]) {
                             gCost[ns] = ng; parent[ns] = s;
@@ -2923,14 +3337,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     }
                     if (!isH && !(x == sx && y == sy)) {
                         int axis = (curD == Direction::East || curD == Direction::West) ? 0 : 1;
-                        if (hierTunnelUg[axis][board.at(x, y)] != ugId)
-                        for (int k = 2; k <= ugMax; ++k) {
+                        for (size_t hti = 0; hti < hopTiers.size(); ++hti) {
+                        const int hugId = hopTiers[hti].id;
+                        if (hierTunnelUg[axis][board.at(x, y)] & ugBit(hugId)) continue;
+                        for (int k = 2; k <= hopTiers[hti].max; ++k) {
                             int ex = x + k * fbpg::dxOf(curD), ey = y + k * fbpg::dyOf(curD);
                             if (!board.in(ex, ey)) break;
                             int mx = x + (k - 1) * fbpg::dxOf(curD), my = y + (k - 1) * fbpg::dyOf(curD);
                             int mid = board.at(mx, my);
-                            if (hierTunnelUg[axis][mid] == ugId ||
-                                (board.ugName[mid] == ugId && (board.ugDir[mid] == curD || board.ugDir[mid] == fbpg::opposite(curD))))
+                            if ((hierTunnelUg[axis][mid] & ugBit(hugId)) ||
+                                (board.ugName[mid] == hugId && (board.ugDir[mid] == curD || board.ugDir[mid] == fbpg::opposite(curD))))
                                 break;
                             if (ex == gx && ey == gy) continue;
                             if (allPortTiles.count({ex, ey})) continue;
@@ -2940,7 +3356,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             }
                             if (board.f(ex, ey) & (fbpg::RouterBoard::Occupied | fbpg::RouterBoard::FedInto | fbpg::RouterBoard::Grabbed))
                                 continue;
-                            if (hierTunnelUg[axis][board.at(ex, ey)] == ugId) continue;
+                            if (hierTunnelUg[axis][board.at(ex, ey)] & ugBit(hugId)) break;
                             {
                                 bool onPath = false;
                                 int p = s;
@@ -2951,12 +3367,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 }
                                 if (onPath) continue;
                             }
-                            int ng = gCost[s] + 10 * k + 18;
+                            int ng = gCost[s] + 10 * k + 18 + (hti ? 15 : 0) + hierHist[board.at(ex, ey)];
                             int ns = sid(ex, ey, di, 1);
                             if (ng < gCost[ns]) {
-                                gCost[ns] = ng; parent[ns] = s;
+                                gCost[ns] = ng; parent[ns] = s; hopTierOf[ns] = static_cast<signed char>(hti);
                                 pq.push({ng + 10 * (std::abs(gx - ex) + std::abs(gy - ey)), ns});
                             }
+                        }
                         }
                     }
                 }
@@ -2967,7 +3384,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                   << " gf=" << int(board.f(gx, gy)) << " wf=" << int(board.f(gx - 1, gy))
                                   << " sf=" << int(board.f(sx + 1, sy)) << " bw=" << board.w << " bh=" << board.h;
                         if (reservedApproach.count({gx - 1, gy}))
-                            std::cerr << " resW=" << reservedApproach[{gx - 1, gy}];
+                            std::cerr << " resW=" << (reservedApproach.count({gx - 1, gy}) ? reservedApproach.at({gx - 1, gy}) : std::string("-"));
                         std::cerr << "\n  gW=(" << gCost[sid(gx-1,gy,0,0)] << "," << gCost[sid(gx-1,gy,1,0)]
                                   << "," << gCost[sid(gx-1,gy,2,0)] << "," << gCost[sid(gx-1,gy,3,0)] << ")"
                                   << " pqEmpty=" << pq.empty() << "\n";
@@ -2991,13 +3408,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         dumpWin("START", sx, sy);
                         dumpWin("GOAL", gx, gy);
                     }
-                    return fallbackDense("inter_cluster_route_fail");
+                    return failAt(item, "inter_cluster_route_fail");
                 }
-                struct Step { int x, y, dir, h; };
+                struct Step { int x, y, dir, h, tier; };
                 std::vector<Step> rev;
                 for (int cur = bestGoalS; cur >= 0; cur = parent[cur]) {
                     int isH = cur & 1, di = (cur >> 1) & 3, cell = cur >> 3;
-                    rev.push_back({board.x0 + (cell % board.w), board.y0 + (cell / board.w), fbpg::kDirs[di], isH});
+                    rev.push_back({board.x0 + (cell % board.w), board.y0 + (cell / board.w), fbpg::kDirs[di], isH, std::max(0, int(hopTierOf[cur]))});
                 }
                 std::reverse(rev.begin(), rev.end());
                 for (size_t k = 0; k < rev.size(); ++k) {
@@ -3007,15 +3424,15 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     BlueprintEntity be;
                     be.x = rev[k].x + 0.5; be.y = rev[k].y + 0.5; be.direction = d;
                     if (!isEnd && rev[k + 1].h) {
-                        be.name = ugName; be.undergroundType = "input"; be.direction = rev[k + 1].dir;
+                        be.name = hopTiers[rev[k + 1].tier].name; be.undergroundType = "input"; be.direction = rev[k + 1].dir;
                     } else if (rev[k].h) {
-                        be.name = ugName; be.undergroundType = "output"; be.direction = rev[k].dir;
+                        be.name = hopTiers[rev[k].tier].name; be.undergroundType = "output"; be.direction = rev[k].dir;
                         int axis = (rev[k].dir == Direction::East || rev[k].dir == Direction::West) ? 0 : 1;
                         int x0 = rev[k - 1].x, y0 = rev[k - 1].y, x1 = rev[k].x, y1 = rev[k].y;
                         int sdx = (x1 > x0) ? 1 : (x1 < x0 ? -1 : 0);
                         int sdy = (y1 > y0) ? 1 : (y1 < y0 ? -1 : 0);
                         for (int tx = x0, ty = y0; ; tx += sdx, ty += sdy) {
-                            hierTunnelUg[axis][board.at(tx, ty)] = ugId;
+                            hierTunnelUg[axis][board.at(tx, ty)] |= ugBit(hopTiers[rev[k].tier].id);
                             if (tx == x1 && ty == y1) break;
                         }
                     } else {
@@ -3032,14 +3449,62 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
         }
     }
+    return nullptr;
+    };
+    const char* hierWhy = nullptr;
+    constexpr int kHierPasses = 6;
+    for (int pass = 0; pass < kHierPasses; ++pass) {
+        if (pass > 0) {
+            combined = snapCombined;
+            board = snapBoard;
+            hierPipeFluid = snapPipeFluid;
+            for (int a = 0; a < 2; ++a) { hierPipeTunnel[a] = snapPipeTunnel[a]; hierTunnelUg[a] = snapTunnelUg[a]; }
+            sourceOfImport = snapSourceOfImport;
+            hierPipeRoutes.clear();
+            curFluidId = 0;
+        }
+        hierWhy = routeAllItems();
+        if (!hierWhy) break;
+        if (std::string(hierWhy) != "inter_cluster_route_fail" && std::string(hierWhy) != "no_splitter_branch") break;
+        if (synthDbg) std::cerr << "HIER_PASS " << pass << " failed at " << hierFail.item << std::endl;
+        // Tiles this pass's earlier routes took near the failed route get dearer.
+        const int m = 8;
+        for (size_t i = snapCombined.entities.size(); i < combined.entities.size(); ++i) {
+            const auto& f = combined.footprints[i];
+            if (f[0] < hierFail.x0 - m || f[0] > hierFail.x1 + m || f[1] < hierFail.y0 - m || f[1] > hierFail.y1 + m) continue;
+            if (board.in(f[0], f[1])) hierHist[board.at(f[0], f[1])] += 6;
+        }
+        auto fit = std::find(routeOrder.begin(), routeOrder.end(), hierFail.item);
+        if (fit != routeOrder.end()) std::rotate(routeOrder.begin(), fit, fit + 1);
+    }
+    if (hierWhy) return fallbackDense(hierWhy);
 
-    // An export belt no import is routed from would strand its machines' output:
-    // the cluster split gave the item more belts out than in.
+    // Factorio 2.x carries no fluid in a pipe network whose bounding box exceeds
+    // the pipeline extent (measured: 320 tiles per axis; pumps split networks).
+    if (const char* why = splitPipeNetworks(combined, hierPipeRoutes, stages, pipes)) return fallbackDense(why);
+
+    // An export belt no import is routed from strands its machines' output. Exports
+    // are split into full belts, so with fewer imports than exports every import
+    // is already full: the consumers take one belt each, and no layout of them
+    // takes more. Anything else is a routing gap.
     {
         std::set<std::pair<int, int>> used;
         for (const auto& [ip, ep] : sourceOfImport) used.insert(ep);
+        std::map<std::string, int> stranded;
         for (const auto& gp : exportsList)
-            if (!gp.port.fluid && !used.count({gp.port.x, gp.port.y})) return fallbackDense("export_unrouted");
+            if (!gp.port.fluid && !used.count({gp.port.x, gp.port.y})) {
+                const auto ii = impsByItem.find(gp.port.item);
+                const size_t nImp = ii == impsByItem.end() ? 0 : ii->second.size();
+                if (nImp == 0 || nImp >= expByItem[gp.port.item].size()) return fallbackDense("export_unrouted");
+                ++stranded[gp.port.item];
+            }
+        for (const auto& [item, n] : stranded) {
+            const size_t nImp = impsByItem.at(item).size();
+            combined.warnings.push_back(getItemName(item) + ": " + std::to_string(expByItem[item].size()) +
+                                        " belts are made but its consumers take " + std::to_string(nImp) +
+                                        " (one each); " + std::to_string(n) + " belt" + (n > 1 ? "s stay" : " stays") +
+                                        " on the producers");
+        }
     }
     // Consumer clusters' targets join the connection of the export feeding their port.
     for (int ci = 0; ci < nClust; ++ci) {
@@ -3071,4 +3536,154 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     if (!analyzeLoad(combined, stages, *this).unreached.empty()) return fallbackDense("inter_cluster_unconnected");
     combined.layoutBadge = "Hierarchical 2D (" + std::to_string(synthClusters2D) + "/" + std::to_string(nClust) + " clusters 2D)";
     return combined;
+}
+
+// Splits every pipe network of `info` whose bounding box exceeds the pipeline
+// extent (320 tiles per axis, measured in game) by turning two plain pipes of
+// an inter-cluster route into a pump, at the spot that leaves the smaller
+// largest part, until all fit. Networks are built as validate_layout.py builds
+// them: pipes join all sides, pipe-to-grounds their open side and their
+// underground partner, pumps and machines join nothing. Returns a fallback
+// reason, or nullptr when every network fits.
+const char* DataProcessor::splitPipeNetworks(LayoutInfo& info, const std::vector<std::pair<std::string, std::vector<int>>>& routes,
+                                             const std::vector<ProductionStage>& stages, const PipeNames& pipes) const {
+    constexpr int kExtent = 320;
+    auto kindOf = [](const std::string& n) { // 1 pipe, 2 pipe-to-ground, 0 other
+        if (strHas(n, "pipe-to-ground")) return 2;
+        if (strHas(n, "pipe") && !strHas(n, "heat-pipe")) return 1;
+        return 0;
+    };
+    std::vector<char> removed(info.entities.size(), 0);
+    bool fits = false;
+    for (int round = 0; round < 64 && !fits; ++round) {
+        // Tiles of pipe-likes and their adjacency.
+        std::map<std::pair<int, int>, int> at; // tile -> node
+        std::vector<int> entOf;
+        for (size_t i = 0; i < info.entities.size(); ++i) {
+            if (removed[i] || !kindOf(info.entities[i].name)) continue;
+            at[{info.footprints[i][0], info.footprints[i][1]}] = static_cast<int>(entOf.size());
+            entOf.push_back(static_cast<int>(i));
+        }
+        const int n = static_cast<int>(entOf.size());
+        std::vector<std::vector<int>> adj(n);
+        auto pos = [&](int v) { return std::pair<int, int>{info.footprints[entOf[v]][0], info.footprints[entOf[v]][1]}; };
+        auto side = [&](int v, int d) { // joins above ground on side d
+            const auto& e = info.entities[entOf[v]];
+            return kindOf(e.name) == 1 || e.direction == d;
+        };
+        for (int v = 0; v < n; ++v) {
+            auto [x, y] = pos(v);
+            for (int d : {Direction::East, Direction::South}) {
+                auto it = at.find({x + dxOf(d), y + dyOf(d)});
+                if (it != at.end() && side(v, d) && side(it->second, opposite(d))) { adj[v].push_back(it->second); adj[it->second].push_back(v); }
+            }
+            const auto& e = info.entities[entOf[v]];
+            if (kindOf(e.name) == 2) {
+                int ud = opposite(e.direction);
+                int maxLen = e.name == pipes.toGround ? pipes.toGroundMax : 10;
+                for (int k = 1; k <= maxLen; ++k) {
+                    auto it = at.find({x + k * dxOf(ud), y + k * dyOf(ud)});
+                    if (it == at.end()) continue;
+                    const auto& o = info.entities[entOf[it->second]];
+                    if (kindOf(o.name) != 2 || (o.direction != ud && o.direction != e.direction)) continue;
+                    if (o.direction == ud && v < it->second) { adj[v].push_back(it->second); adj[it->second].push_back(v); }
+                    break; // (the partner finds this one too; joined once, from the lower node)
+                }
+            }
+        }
+        // Components with a cut set (tiles treated as absent) and their sides.
+        std::vector<int> comp(n, -1);
+        auto flood = [&](int start, const std::vector<char>& cut, std::vector<int>& mark, int id, int box[4]) {
+            std::vector<int> stack = {start};
+            mark[start] = id;
+            box[0] = box[2] = pos(start).first; box[1] = box[3] = pos(start).second;
+            while (!stack.empty()) {
+                int v = stack.back(); stack.pop_back();
+                auto [x, y] = pos(v);
+                box[0] = std::min(box[0], x); box[1] = std::min(box[1], y); box[2] = std::max(box[2], x); box[3] = std::max(box[3], y);
+                for (int u : adj[v]) if (!cut[u] && mark[u] != id) { mark[u] = id; stack.push_back(u); }
+            }
+            return std::max(box[2] - box[0], box[3] - box[1]) + 1;
+        };
+        std::vector<char> noCut(n, 0);
+        int worst = -1, worstSide = 0;
+        for (int v = 0, c = 0; v < n; ++v) {
+            if (comp[v] >= 0) continue;
+            int box[4];
+            int sd = flood(v, noCut, comp, c, box);
+            if (sd > kExtent && sd > worstSide) { worst = c; worstSide = sd; }
+            ++c;
+        }
+        if (worst < 0) { fits = true; break; }
+        // Candidate pumps: two plain pipes of a route in that network, in line with both neighbours.
+        struct Cand { const std::string* item; int a, b; int dir; };
+        std::vector<Cand> cands;
+        for (const auto& [item, ents] : routes) {
+            for (size_t k = 1; k + 2 < ents.size(); ++k) {
+                bool ok = true;
+                for (size_t j = k - 1; j <= k + 2 && ok; ++j) ok = !removed[ents[j]] && kindOf(info.entities[ents[j]].name) == 1;
+                if (!ok) continue;
+                auto p0 = std::pair<int, int>{info.footprints[ents[k - 1]][0], info.footprints[ents[k - 1]][1]};
+                auto p1 = std::pair<int, int>{info.footprints[ents[k]][0], info.footprints[ents[k]][1]};
+                int dx = p1.first - p0.first, dy = p1.second - p0.second;
+                if (std::abs(dx) + std::abs(dy) != 1) continue;
+                for (size_t j = k; j <= k + 2 && ok; ++j)
+                    ok = info.footprints[ents[j]][0] - info.footprints[ents[j - 1]][0] == dx &&
+                         info.footprints[ents[j]][1] - info.footprints[ents[j - 1]][1] == dy;
+                if (!ok || comp[at[p1]] != worst) continue;
+                int dir = dx == 1 ? Direction::East : dx == -1 ? Direction::West : dy == 1 ? Direction::South : Direction::North;
+                cands.push_back({&item, ents[k], ents[k + 1], dir});
+            }
+        }
+        int best = -1, bestSide = worstSide;
+        std::vector<char> cut(n, 0);
+        std::vector<int> mark(n, -1);
+        int stamp = 0;
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            const auto& c = cands[ci];
+            int va = at[{info.footprints[c.a][0], info.footprints[c.a][1]}], vb = at[{info.footprints[c.b][0], info.footprints[c.b][1]}];
+            cut[va] = cut[vb] = 1;
+            int before = -1, after = -1; // the neighbours outside the pump (no branch may join there)
+            for (int u : adj[va]) if (u != vb) before = u;
+            for (int u : adj[vb]) if (u != va) after = u;
+            if (before >= 0 && after >= 0 && adj[va].size() == 2 && adj[vb].size() == 2) {
+                int boxA[4], boxB[4];
+                int sa = flood(before, cut, mark, ++stamp, boxA);
+                if (mark[after] != stamp) { // the pump really separates them
+                    int sb = flood(after, cut, mark, ++stamp, boxB);
+                    if (std::max(sa, sb) < bestSide) { bestSide = std::max(sa, sb); best = static_cast<int>(ci); }
+                }
+            }
+            cut[va] = cut[vb] = 0;
+        }
+        if (best < 0) return "fluid_span_limit";
+        const auto& c = cands[best];
+        double rate = 0.0;
+        for (const auto& st : stages) if (st.itemId == *c.item) rate += st.targetRate;
+        const bool steel = m_itemNames.count("item-kr-steel-pump") > 0;
+        if (rate > (steel ? 2400.0 : 1200.0) + 1e-6) return "fluid_pump_rate";
+        BlueprintEntity& pe = info.entities[c.a];
+        pe.name = rate > 1200.0 ? "kr-steel-pump" : "pump";
+        pe.direction = c.dir;
+        const int x0 = std::min(info.footprints[c.a][0], info.footprints[c.b][0]);
+        const int y0 = std::min(info.footprints[c.a][1], info.footprints[c.b][1]);
+        const bool across = c.dir == Direction::East || c.dir == Direction::West;
+        info.footprints[c.a] = {x0, y0, across ? 2 : 1, across ? 1 : 2};
+        pe.x = x0 + (across ? 1.0 : 0.5);
+        pe.y = y0 + (across ? 0.5 : 1.0);
+        removed[c.b] = 1;
+    }
+    {
+        std::vector<BlueprintEntity> ents;
+        std::vector<std::array<int, 4>> fps;
+        for (size_t i = 0; i < info.entities.size(); ++i) {
+            if (removed[i]) continue;
+            ents.push_back(std::move(info.entities[i]));
+            fps.push_back(info.footprints[i]);
+        }
+        info.entities = std::move(ents);
+        info.footprints = std::move(fps);
+    }
+    // Still too large after 64 pumps: give up rather than emit a dead network.
+    return fits ? nullptr : "fluid_span_limit";
 }

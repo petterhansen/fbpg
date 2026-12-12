@@ -9,6 +9,12 @@ A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 produc
 ### Production Planning
 - **Tree & LP Balancing ([ProductionPlanner.cpp](ProductionPlanner.cpp), [LpSolver.cpp](LpSolver.cpp))**:
   - Tree cost-based recipe selection with configurable **Max depth** and **Alternative lines** explorer.
+    Items below Max depth become inputs but are still priced by their full chain, so a deep
+    chain never looks cheap.
+  - Resources are raw inputs: the items a resource entity yields (measured in game, see
+    `tools/ingame_resource_probe.py`), never their mining-depot recipes. On a planet,
+    resources that do not generate on Nauvis (methane ice, vulcanite, iridium, other core
+    fragments…) cost like imports, so a local route wins whenever one exists.
   - Optional **Two-Phase Simplex LP solver** to balance multi-output by-products (e.g., oil cracking) and profitable recipe loops (e.g., Biomatter, Kovarex).
 - **Multi-Target Factory / Mall Planner**: Queue multiple target items and rates together so upstream intermediates are shared across one unified blueprint.
 - **Flexible Rate Units**: Specify target throughput in `items / s`, `items / min`, `belts` (multiples of Default Belt speed), or `machines`.
@@ -20,9 +26,11 @@ A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 produc
   - **Dual-Sided Bus** placement (North & South of a central bus) and electric pole coverage.
 - **Mode 4: 2D Synthesizer ([SynthLayout.cpp](SynthLayout.cpp), [GridRouter.h](GridRouter.h))**:
   - Simulated Annealing 2D macro placement with direct-insertion detection.
-  - Negotiated-congestion A* Steiner belt routing with multi-tier underground belt weaving (capped at **Max Researched Belt**), 1x2 splitter branching, and self-loop belt sharing.
-  - 4-neighbor A* fluid routing with pipe-to-ground hops and tunnel collision prevention.
-  - **Hierarchical 2D** clustering for large multi-stage chains, plus an interactive **Optimize 2D…** time-budgeted seed search.
+  - **Machine orientation**: fluid machines are rotated and mirrored (every machine accepts the blueprint `mirror` flag, measured in game) so their fluid connections face the pipes they need; any connection of a fluid box can be used, and the others stay closed to other fluids.
+  - Negotiated-congestion A* Steiner belt routing with rip-up and retry, multi-tier underground belt weaving (capped at **Max Researched Belt**), 1x2 splitter branching, and self-loop belt sharing.
+  - 4-neighbor A* fluid routing with pipe-to-ground hops, tunnel collision prevention and a reserved free tile in front of every machine fluid port.
+  - **Pipeline extent**: Factorio 2.x carries no fluid in a pipe network whose bounding box is more than 320 tiles on either axis (measured; length and throughput do not matter). Networks that are too large are split with pumps (K2 steel pump above 1200/s).
+  - **Hierarchical 2D** clustering for large multi-stage chains, with negotiated inter-cluster routing (several passes with history costs and rip-up), plus an interactive **Optimize 2D…** time-budgeted seed search.
 
 ### Modules, Beacons, Power & Export
 - **Machine Modules & Beacons**:
@@ -52,6 +60,10 @@ cmake --build build --config Release --target FactorioBlueprintGenerator layout_
 
 The GUI executable is written to `build/Release/FactorioBlueprintGenerator.exe` and the headless validator CLI to `build/Release/layout_check.exe`.
 
+Both programs look for the game data (`data.json`, `fluid-ports.json`, `icons.png`) in the
+folder named by `FBPG_DATA_DIR`, else in a `game-json` folder next to the executable or in one
+of its parent folders (so the build folder finds the repository's), else in the working directory.
+
 ---
 
 ## Headless Validation & Testing
@@ -65,6 +77,11 @@ python tools/run_checks.py --quick --modes 4
 # With beacons enabled
 $env:FBPG_BEACONS="1"; python tools/run_checks.py --quick --modes 4
 
+# Every target at the rate a player would build it for (tools/realistic_targets.py:
+# rocket capacity / 200 per second, 100/s for fluids, lowered until the plan fits in
+# about 300 machines), instead of 1/s each
+python tools/run_checks.py --realistic --modes "0 1 2 4"
+
 # Single target inspection (e.g., Electric Furnace or LP-balanced Biomatter)
 $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-electric-furnace | python tools/validate_layout.py game-json/data.json --stats
 $env:FBPG_LP="1"; $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-kr-biomass | python tools/validate_layout.py game-json/data.json --stats
@@ -77,9 +94,12 @@ setup in `tools/ingame/run`) and measures delivered output, every machine's stat
 inserters of machines below plan, and belt contents (`--json` keeps them). Mode 4 lines
 fill long belts first: judge a shortfall with a long `--warmup` (e.g. 10800) before
 calling it a layout fault. `tools/ingame_inserter_probe.py` measures real inserter speeds.
+`tools/ingame_resource_probe.py` records every resource's products and which ones Nauvis
+generates (`resource_products`, `nauvis_resources`, `offworld_items` in
+`game-json/fluid-ports.json`); rerun it after changing the mod set.
 
 Test-only switches read by `layout_check` (and so by `ingame_test.py`):
-`FBPG_RATE` (target items/s, default 1), `FBPG_INSERTER` (default inserter),
+`FBPG_RATE` (target items/s, default 1; `TARGET@RATE` sets one target's rate), `FBPG_PLAN_ONLY` (print plan sizes, no layout), `FBPG_INSERTER` (default inserter),
 `FBPG_PREFER` (comma list of machines to use wherever they can make the recipe, e.g.
 `electric-furnace,assembling-machine-3`), `FBPG_INSERTER_RESEARCH` (0-7).
 
