@@ -1318,7 +1318,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // sub-column: C's port goes under its belts to P's line, which only spans
     // the ports. Kept only if that pipe-to-ground reaches.
     if (settings.layoutMode >= 1) {
-        const int reach = m_fluidPorts.value("pipe_to_ground_max", 10);
+        const int reach = pipesFor(settings.surface).toGroundMax;
         auto whole = [&](size_t i) {
             return blocks[i].count == blocks[i].totalCount &&
                    (i == 0 || blocks[i - 1].stage != blocks[i].stage) &&

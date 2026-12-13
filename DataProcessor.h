@@ -397,15 +397,22 @@ private:
     LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
     LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
-    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) {
+        return synthLayout(stages, machineSelections, settings, false);
+    }
+    // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
+    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
+                           const GlobalSettings& settings, bool denseClusters);
     LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;
     struct PipeNames { std::string pipe, toGround; int toGroundMax = 10; };
     PipeNames pipesFor(Surface surface) const;
+    // A fluid port of a cluster (tile in the combined layout); imports carry their cluster's demand.
+    struct FluidPortRate { std::string item; int x = 0, y = 0; bool import = false; double rate = 0.0; };
     const char* splitPipeNetworks(LayoutInfo& info, const std::vector<std::pair<std::string, std::vector<int>>>& routes,
-                                  const std::vector<ProductionStage>& stages, const PipeNames& pipes) const; // SynthLayout.cpp
+                                  const std::vector<FluidPortRate>& ports, const PipeNames& pipes) const; // SynthLayout.cpp
     nlohmann::json m_data;
     nlohmann::json m_fluidPorts; // game-json/fluid-ports.json (pipe connections), empty if missing
     
@@ -433,6 +440,11 @@ private:
     int computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const;
     void buildRecipeIndex();
     double netYield(const nlohmann::json& recipe, const std::string& itemId) const;
+    // Items/s (or fluid units/s) of `itemId` the stage uses up, net of what its
+    // own recipe gives back; 0 when it does not use it.
+    double stageConsumption(const ProductionStage& stage, const std::string& itemId) const;
+    // Items/s of `itemId` the stage makes, net of what it uses (by-products too).
+    double stageProduction(const ProductionStage& stage, const std::string& itemId) const;
     double machineSpeedFor(const std::string& recipeId, const PlannerOptions& options) const;
     std::string machineFor(const std::string& recipeId, const PlannerOptions& options) const;
 

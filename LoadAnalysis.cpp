@@ -130,7 +130,10 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
     };
     const json& poles = sub(F, "poles");
     const json& ugMaxes = sub(F, "underground_max");
+    // Space pipe-to-ground reaches less (SE: pipe_span + 1 = 6).
     const int ptgMax = F.contains("pipe_to_ground_max") ? F["pipe_to_ground_max"].get<int>() : 10;
+    const int spacePtgMax = F.contains("space_pipe_to_ground_max") ? F["space_pipe_to_ground_max"].get<int>() : 6;
+    auto ptgReach = [&](const std::string& n) { return contains(n, "space") ? spacePtgMax : ptgMax; };
     auto ugMax = [&](const std::string& n) { return ugMaxes.contains(n) ? ugMaxes[n].get<int>() : 5; };
     auto kindOf = [&](const std::string& n) {
         if (poles.contains(n)) return Pole;
@@ -539,7 +542,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         if (e.k == Ptg) {
             const int ud = (e.d + 8) % 16;
             Key cur = t;
-            for (int i = 0; i < ptgMax; ++i) {
+            for (int i = 0, reach = ptgReach(e.e->name); i < reach; ++i) {
                 cur = step(cur, ud);
                 const Ent* o = at(cur);
                 if (o && o->k == Ptg && (o->d == ud || o->d == e.d)) { // perpendicular ones lie on another axis

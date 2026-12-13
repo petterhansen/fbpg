@@ -203,6 +203,26 @@ double DataProcessor::netYield(const json& recipe, const std::string& itemId) co
     return out - in;
 }
 
+double DataProcessor::stageConsumption(const ProductionStage& stage, const std::string& itemId) const {
+    auto it = m_recipes.find(stage.recipeId);
+    if (it == m_recipes.end()) return 0.0;
+    const double yield = netYield(it->second, stage.itemId);
+    const double used = -netYield(it->second, itemId);
+    if (yield <= 0.0 || used <= 0.0) return 0.0;
+    const double crafts = stage.targetRate / (yield * (1.0 + std::max(0.0, stage.productivityBonus)));
+    return crafts * used;
+}
+
+double DataProcessor::stageProduction(const ProductionStage& stage, const std::string& itemId) const {
+    if (itemId == stage.itemId) return stage.targetRate;
+    auto it = m_recipes.find(stage.recipeId);
+    if (it == m_recipes.end()) return 0.0;
+    const double yield = netYield(it->second, stage.itemId);
+    const double made = netYield(it->second, itemId);
+    if (yield <= 0.0 || made <= 0.0) return 0.0;
+    return stage.targetRate / yield * made; // productivity scales main and by-products alike
+}
+
 std::vector<std::string> DataProcessor::getTargetItems() const {
     std::vector<std::string> items;
     for (const auto& [itemId, list] : m_itemRecipes) {

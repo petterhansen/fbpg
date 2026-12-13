@@ -507,7 +507,8 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
     };
 
     // The strips depend only on k: lay them out once per k, not per try.
-    struct Strips { bool done = false, ok = false; std::vector<StripIO> io; std::vector<LayoutInfo> L; };
+    struct Strips { bool done = false, ok = false; std::vector<StripIO> io; std::vector<LayoutInfo> L;
+                    std::vector<std::vector<ProductionStage>> parts; };
     std::map<int, Strips> stripCache;
     auto layStrips = [&](int k) -> const Strips& {
         Strips& st = stripCache.at(k); // created up front: each k is laid out by one thread
@@ -529,6 +530,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             if (stripOf[i] >= 0) parts[stripOf[i]].push_back(stages[i]);
         for (const auto& p : parts)
             if (p.empty()) { if (debug) std::cerr << "FOLD empty strip" << std::endl; return false; }
+        st.parts = parts;
         // Flows: producer strip and the strips that use each item.
         // Only items one strip makes are handed on; anything made in several
         // strips stays with each (users elsewhere get it as an input).
@@ -911,8 +913,10 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                 if (ex.fluid) {
                     bool complete = true;
                     // A pump moves 1200/s; a K2 steel pump twice that, for heavier transfers.
+                    // The transfer carries what the later strips use.
                     double rate = 0.0;
-                    for (const auto& st : stages) if (st.itemId == ex.item) rate += st.targetRate;
+                    for (size_t t = s + 1; t < st.parts.size(); ++t)
+                        for (const auto& ps : st.parts[t]) rate += stageConsumption(ps, ex.item);
                     const std::string pumpName = rate > 1200 && m_itemNames.count("item-kr-steel-pump") ? "kr-steel-pump" : "pump";
                     path = withPumps(path, pipe, pumpName, [&](int x, int y) { return B.in(x, y) && !(B.f(x, y) & Board::Occupied); }, complete);
                     if (!complete)
