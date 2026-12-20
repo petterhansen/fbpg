@@ -89,6 +89,7 @@ private:
     QComboBox* m_settingsBeltCombo = nullptr;
     QComboBox* m_settingsMaxBeltCombo = nullptr;
     QComboBox* m_settingsInserterCombo = nullptr;
+    QComboBox* m_settingsFuelCombo = nullptr; // what boilers and other burner machines burn
     QComboBox* m_settingsInserterResearchCombo = nullptr;
     QComboBox* m_settingsPoleCombo = nullptr;
     QComboBox* m_settingsModeCombo = nullptr;

@@ -114,8 +114,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
             }
             if (it.contains("belt")) beltSpeed[n] = num(it["belt"], "speed");
         }
-    if (D.contains("recipes"))
-        for (const auto& r : D["recipes"]) recipes[r.value("id", "")] = &r;
+    for (const auto& [id, r] : data.recipeData()) recipes[id] = &r; // burner fuel included
     auto recipe = [&](const std::string& id) -> const json& {
         auto it = recipes.find(id);
         return it != recipes.end() ? *it->second : empty;

@@ -55,6 +55,22 @@ def tier_speed(name):
 import os
 _fp = os.path.join(os.path.dirname(sys.argv[1]), "fluid-ports.json")
 fports = json.load(open(_fp, encoding="utf-8")) if os.path.exists(_fp) else {"machines": {}, "recipes": {}}
+
+# Burner fuel, as DataProcessor::setBurnerFuel adds it: a recipe only burner machines
+# run (heat-powered ones aside) burns fuel per craft like an ingredient.
+_fuel = os.environ.get("FBPG_FUEL", "item-solid-fuel")
+_fuels = {it["id"]: it["fuel"] for it in data["items"] if isinstance(it.get("fuel"), dict)}
+_mach = {it["id"]: it["machine"] for it in data["items"] if "machine" in it}
+_heat = set(fports.get("heat_powered", []))
+if _fuel in _fuels and _fuels[_fuel].get("value"):
+    for r in recipes.values():
+        prods = [_mach[m] for m in r.get("producers", [])
+                 if m in _mach and m.split("-", 1)[1] not in _heat]
+        if not prods or any(m.get("type") != "burner" for m in prods): continue
+        best = max(prods, key=lambda m: m.get("speed", 1))
+        if not best.get("usage") or _fuels[_fuel].get("category") not in best.get("fuelCategories", []): continue
+        r["in"] = dict(r.get("in", {}))
+        r["in"][_fuel] = r["in"].get(_fuel, 0) + best["usage"] * r.get("time", 1) / best.get("speed", 1) / (_fuels[_fuel]["value"] * 1000)
 PTG_MAX = fports.get("pipe_to_ground_max", 10)
 PTG_MAXES = {fports.get("space_pipe_to_ground", "se-space-pipe-to-ground"): fports.get("space_pipe_to_ground_max", 6)}
 PIPE_EXTENT = 320
@@ -131,6 +147,12 @@ SPACE_OK = {"se-casting-machine", "se-recycling-facility", "se-fuel-refinery", "
             "kr-stabilizer-charging-station", "kr-advanced-lab", "kr-singularity-lab", "kr-singularity-beacon",
             "kr-research-server", "kr-quantum-computer", "kr-se-loader", "kr-se-deep-space-loader-black", "recycler"}
 
+boiler_recipe = {}
+for _r in recipes.values():
+    for _m in _r.get("producers", []):
+        _n = strip(_m)
+        if etype.get(_n) == "boiler": boiler_recipe.setdefault(_n, _r["id"])
+
 def placeable(name, surface):
     n = name.split("-_-")[0]
     for suf in ("-grounded", "-spaced"):
@@ -152,6 +174,9 @@ def validate(line):
     ents = bp["entities"]
     problems = []
     tiles = {}
+    for e in ents:  # a boiler has no recipe in game: it does the one thing it can
+        if "recipe" not in e and etype.get(e["name"]) == "boiler" and e["name"] in boiler_recipe:
+            e["recipe"] = boiler_recipe[e["name"]]
     for e in ents:
         k = kind(e["name"]); d = e.get("direction", 0)
         # An unloading loader faces its belt; as an inserter it points at its pickup.

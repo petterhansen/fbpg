@@ -102,6 +102,9 @@ struct MachineInfo {
     double height = 3.0;
     int moduleSlots = 0;
     std::string entityType; // prototype type, e.g. "assembling-machine", "furnace"
+    std::string energyType; // "burner" (burns fuel), "electric", or empty (heat, void, unknown)
+    double usageKW = 0.0;   // energy use at full speed
+    std::vector<std::string> fuelCategories; // burner: what it burns
     IconCoords iconCoords;
 };
 
@@ -348,6 +351,14 @@ public:
 
     ProductionPlan planProduction(const std::string& targetItem, double rate, const PlannerOptions& options) const;
     ProductionPlan planProductionMulti(const std::vector<std::pair<std::string, double>>& targets, const PlannerOptions& options) const;
+private:
+    ProductionPlan planProductionImpl(const std::string& targetItem, double rate, const PlannerOptions& options) const;
+    ProductionPlan planProductionMultiImpl(const std::vector<std::pair<std::string, double>>& targets, const PlannerOptions& options) const;
+    // Burner fuel comes from outside the line (the player's fuel belt) unless the
+    // line makes it anyway: plan with it supplied, and again without if a stage
+    // uses it as a real ingredient.
+    template <class F> ProductionPlan withSuppliedFuel(const PlannerOptions& options, F plan) const;
+public:
     // Single-choice variations of `current`, cheapest first.
     // Safe to call from a worker thread; stops early when shouldStop() returns true.
     std::vector<PlanAlternative> findAlternatives(const ProductionPlan& current, const PlannerOptions& options, int maxResults,
@@ -386,7 +397,20 @@ public:
 
     // Raw data.json and fluid-ports.json (LoadAnalysis reads them as validate_layout.py does).
     const nlohmann::json& gameData() const { return m_data; }
+    // Recipes as planned: data.json's, with burner fuel added (setBurnerFuel).
+    const std::unordered_map<std::string, nlohmann::json>& recipeData() const { return m_recipes; }
     const nlohmann::json& fluidPortData() const { return m_fluidPorts; }
+    // Fuel for burner machines (base boilers): a recipe only burner machines can run
+    // (heat-powered ones aside) gets the fuel it burns per craft as an ingredient,
+    // so planning and layouts feed it like any input. Default: solid fuel.
+    bool setBurnerFuel(const std::string& fuelItemId);
+    const std::string& burnerFuel() const { return m_burnerFuel; }
+    bool isHeatPowered(const std::string& machineId) const;
+    // Recipes the planner weighs for an item: the user's forced choice, else all of
+    // them, except steam, which comes from the base (burner) boiler where one can boil it.
+    std::vector<std::string> plannedRecipesFor(const std::string& itemId, const PlannerOptions& options) const;
+    double boilerSteamTemperature() const; // the base boiler's steam (165 °C), 0 if unknown
+    std::vector<std::string> fuelItems() const; // items with a fuel value, by name
 
     // Tiles outside a machine where a pipe would join one of its fluid boxes
     // (as validate_layout.py connects them): only for recipes that use fluids.
@@ -418,6 +442,9 @@ private:
     
     // Quick lookup maps
     std::unordered_map<std::string, nlohmann::json> m_recipes;
+    std::unordered_map<std::string, nlohmann::json> m_recipesBase; // as loaded, before fuel
+    std::unordered_map<std::string, std::pair<double, std::string>> m_fuels; // item -> (MJ, category)
+    std::string m_burnerFuel = "item-solid-fuel";
     std::unordered_map<std::string, std::vector<std::string>> m_itemRecipes;       // visible producing recipes
     std::unordered_map<std::string, std::vector<std::string>> m_itemHiddenRecipes; // recycling, by-product, ...
     std::unordered_map<std::string, std::string> m_itemNames;

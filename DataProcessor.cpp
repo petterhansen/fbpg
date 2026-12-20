@@ -143,6 +143,10 @@ bool DataProcessor::loadData(const std::string& filePath) {
                     if (m.contains("speed")) mi.speed = m["speed"].get<double>();
                     mi.moduleSlots = m.value("modules", 0);
                     mi.entityType = m.value("entityType", std::string());
+                    mi.energyType = m.value("type", std::string());
+                    mi.usageKW = m.value("usage", 0.0);
+                    if (m.contains("fuelCategories") && m["fuelCategories"].is_array())
+                        for (const auto& c : m["fuelCategories"]) if (c.is_string()) mi.fuelCategories.push_back(c.get<std::string>());
                     if (m.contains("size") && m["size"].is_array() && m["size"].size() == 2) {
                         mi.width = m["size"][0].get<double>();
                         mi.height = m["size"][1].get<double>();
@@ -185,7 +189,12 @@ bool DataProcessor::loadData(const std::string& filePath) {
             }
         }
         
-        buildRecipeIndex(); // needs recipes and machines
+        m_fuels.clear();
+        for (const auto& item : m_data["items"])
+            if (item.contains("id") && item.contains("fuel") && item["fuel"].is_object())
+                m_fuels[item["id"].get<std::string>()] = {item["fuel"].value("value", 0.0), item["fuel"].value("category", std::string())};
+        m_recipesBase = m_recipes;
+        setBurnerFuel(m_burnerFuel);
         return true;
     } catch (const std::exception& e) {
         std::cerr << "JSON Parse error: " << e.what() << std::endl;
@@ -289,6 +298,52 @@ std::vector<std::string> DataProcessor::getAllRecipeIds() const {
         result.push_back(pair.first);
     }
     return result;
+}
+
+bool DataProcessor::isHeatPowered(const std::string& machineId) const {
+    if (!m_fluidPorts.contains("heat_powered")) return false;
+    const std::string bp = stripPrefix(machineId);
+    for (const auto& n : m_fluidPorts["heat_powered"]) if (n.is_string() && n.get<std::string>() == bp) return true;
+    return false;
+}
+
+std::vector<std::string> DataProcessor::fuelItems() const {
+    std::unordered_set<std::string> burns; // categories some burner machine takes
+    for (const auto& [id, mi] : m_machines)
+        if (mi.energyType == "burner") burns.insert(mi.fuelCategories.begin(), mi.fuelCategories.end());
+    std::vector<std::string> out;
+    for (const auto& [id, f] : m_fuels) if (f.first > 0.0 && burns.count(f.second)) out.push_back(id);
+    std::sort(out.begin(), out.end(), [&](const std::string& a, const std::string& b) { return getItemName(a) < getItemName(b); });
+    return out;
+}
+
+bool DataProcessor::setBurnerFuel(const std::string& fuelItemId) {
+    auto fit = m_fuels.find(fuelItemId);
+    if (fit == m_fuels.end() || fit->second.first <= 0.0) return false;
+    m_burnerFuel = fuelItemId;
+    m_recipes = m_recipesBase;
+    for (auto& [rid, recipe] : m_recipes) {
+        // The machines that can run it, heat-powered ones aside: all burners?
+        const MachineInfo* fastest = nullptr;
+        bool any = false, allBurner = true;
+        for (const auto& id : getProducersForRecipe(rid)) {
+            if (isHeatPowered(id)) continue;
+            const MachineInfo& mi = m_machines.at(id);
+            any = true;
+            if (mi.energyType != "burner") { allBurner = false; break; }
+            if (!fastest || mi.speed > fastest->speed) fastest = &mi;
+        }
+        if (!any || !allBurner || !fastest || fastest->usageKW <= 0.0 || fastest->speed <= 0.0) continue;
+        if (std::find(fastest->fuelCategories.begin(), fastest->fuelCategories.end(), fit->second.second) == fastest->fuelCategories.end()) continue;
+        const double time = recipe.contains("time") && recipe["time"].is_number() ? recipe["time"].get<double>() : 1.0;
+        const double perCraft = fastest->usageKW * time / fastest->speed / (fit->second.first * 1000.0);
+        if (!recipe.contains("in") || !recipe["in"].is_object()) recipe["in"] = json::object();
+        const double had = recipe["in"].contains(fuelItemId) && recipe["in"][fuelItemId].is_number() ? recipe["in"][fuelItemId].get<double>() : 0.0;
+        recipe["in"][fuelItemId] = had + perCraft;
+        recipe["burnerFuel"] = fuelItemId;
+    }
+    buildRecipeIndex(); // needs recipes and machines
+    return true;
 }
 
 std::vector<std::string> DataProcessor::getProducersForRecipe(const std::string& recipeId) const {

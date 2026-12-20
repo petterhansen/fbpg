@@ -63,6 +63,8 @@ int main(int argc, char** argv) {
     const std::string dataDir = DataProcessor::findDataDir(std::filesystem::absolute(argv[0]).parent_path().string());
     if (dataDir.empty() || !p.loadData(dataDir + "data.json")) { std::cerr << "no game-json/data.json found\n"; return 1; }
     PlannerOptions o; o.preferredMachine = "assembling-machine-3";
+    if (const char* fuel = std::getenv("FBPG_FUEL")) // test only: boiler fuel item id
+        if (!p.setBurnerFuel(fuel)) { std::cerr << "unknown fuel " << fuel << "\n"; return 1; }
     double rate = 1.0;
     std::vector<std::string> targets;
     if (argc > 1 && std::string(argv[1]) == "--list") { // target ids, one per line (for tools/run_checks.py)

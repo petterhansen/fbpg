@@ -416,7 +416,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         std::vector<Macro::Box> parsedBoxes;
         if (stageHasFluid) {
             if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(mi.blueprintName))
-                return fallbackDense();
+                return fallbackDense("no_fluid_port_data");
             const json* boxesJson = nullptr;
             bool fromRecipeBoxes = false;
             if (m_fluidPorts.contains("recipe_boxes") && m_fluidPorts["recipe_boxes"].contains(mi.blueprintName)) {
@@ -501,7 +501,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 }
                 return true;
             };
-            if (!assignSide(inFluids, true) || !assignSide(outFluids, false)) return fallbackDense();
+            if (!assignSide(inFluids, true) || !assignSide(outFluids, false)) return fallbackDense("fluid_box_assign");
         }
 
         double yield = netYield(recipe, stage.itemId);
@@ -559,7 +559,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             macros.push_back(std::move(m));
         }
     }
-    if (macros.empty()) return fallbackDense();
+    if (macros.empty()) return fallbackDense("no_macros");
 
     const int N = static_cast<int>(macros.size());
 
@@ -1208,7 +1208,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             for (const auto& c : box.conns) {
                 int tx, ty, cd;
                 connTarget(m, c, m.dir, m.mirror, tx, ty, cd);
-                if (!inB(tx, ty)) return fallbackDense();
+                if (!inB(tx, ty)) return fallbackDense("fluid_conn_off_board");
                 cs.push_back({tx, ty, cd});
             }
             if (!box.used) {
@@ -2689,7 +2689,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                         (inB(ex, ey + 1) && fluidPinOwner[idxB(ex, ey + 1)] >= 0))) {
                     ey = (ey + 2 <= by1 - 2) ? ey + 2 : by0 + 2 + (extYCursor++ % std::max(1, bh - 4));
                 }
-                if (!inB(ex, ey) || pipeOcc[idxB(ex, ey)] != 0) return fallbackDense();
+                if (!inB(ex, ey) || pipeOcc[idxB(ex, ey)] != 0) return fallbackDense("fluid_ext_blocked");
                 fn.extX = ex; fn.extY = ey; fn.hasExt = true;
                 fn.sources.push_back({ex, ey});
                 pipeOcc[idxB(ex, ey)] = 4;
@@ -2930,6 +2930,25 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 }
             }
         if (failedNet < 0) break;
+        if (synthDbg) {
+            const FluidNet& bad = fluidNets[failedNet];
+            std::cerr << "SYNTH_FLUID_FAIL pass=" << fpass << " fluid=" << bad.fluid << " ext=" << bad.external
+                      << " src=" << bad.sources.size() << " sink=" << bad.sinks.size() << " board=" << bw << "x" << bh << "\n";
+            int fx0 = INT_MAX, fy0 = INT_MAX, fx1 = INT_MIN, fy1 = INT_MIN;
+            for (const auto* ts : {&bad.sources, &bad.sinks})
+                for (const auto& [tx, ty] : *ts) { fx0 = std::min(fx0, tx); fy0 = std::min(fy0, ty); fx1 = std::max(fx1, tx); fy1 = std::max(fy1, ty); }
+            for (int yy = fy0 - 4; yy <= fy1 + 4; ++yy) {
+                for (int xx = fx0 - 6; xx <= fx1 + 6; ++xx) {
+                    bool src = false, snk = false;
+                    for (const auto& t : bad.sources) src = src || (t.first == xx && t.second == yy);
+                    for (const auto& t : bad.sinks) snk = snk || (t.first == xx && t.second == yy);
+                    std::cerr << (src ? 'S' : snk ? 'G' : !inB(xx, yy) ? '#' : staticOcc[idxB(xx, yy)] == 1 ? 'M'
+                                  : staticOcc[idxB(xx, yy)] == 2 ? 'I' : staticOcc[idxB(xx, yy)] == 4 ? 'F'
+                                  : fluidPinOwner[idxB(xx, yy)] >= 0 ? 'P' : '.');
+                }
+                std::cerr << '\n';
+            }
+        }
         if (fpass + 1 >= kFluidPasses) return fallbackDense("fluid_route_fail");
         {
             const FluidNet& bad = fluidNets[failedNet];

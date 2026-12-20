@@ -268,6 +268,28 @@ std::vector<std::string> DataProcessor::getRecipesForItem(const std::string& ite
     return result;
 }
 
+std::vector<std::string> DataProcessor::plannedRecipesFor(const std::string& itemId, const PlannerOptions& options) const {
+    auto forced = options.recipeChoices.find(itemId);
+    if (forced != options.recipeChoices.end()) return {forced->second};
+    std::vector<std::string> all = getRecipesForItem(itemId, options.includeHiddenRecipes);
+    if (itemId != "fluid-steam") return all;
+    // Steam: the base boiler unless the user picks another source. No production
+    // recipe in the data asks for hotter steam (planProduction warns if one does).
+    std::vector<std::string> boiled;
+    for (const auto& rid : all) {
+        MachineInfo mi;
+        const std::string m = machineFor(rid, options);
+        if (!m.empty() && getMachineInfo(m, mi) && mi.entityType == "boiler" && mi.energyType == "burner") boiled.push_back(rid);
+    }
+    return boiled.empty() ? all : boiled;
+}
+
+double DataProcessor::boilerSteamTemperature() const {
+    if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains("boiler")) return 0.0;
+    const auto& b = m_fluidPorts["machines"]["boiler"];
+    return b.contains("target_temperature") && b["target_temperature"].is_number() ? b["target_temperature"].get<double>() : 0.0;
+}
+
 std::string DataProcessor::defaultMachineFor(const std::string& recipeId, const std::string& preferredMachine,
                                              Surface surface) const {
     std::vector<std::string> producers;
@@ -280,15 +302,19 @@ std::string DataProcessor::defaultMachineFor(const std::string& recipeId, const 
         std::string candidate = "item-" + want;
         if (std::find(producers.begin(), producers.end(), candidate) != producers.end()) return candidate;
     }
-    // Otherwise the fastest machine: skip spaceship and burner machines
-    // unless nothing else can make the recipe.
-    auto usable = [](const std::string& id) {
-        return id.find("spaceship") == std::string::npos && id.find("burner") == std::string::npos;
+    // Otherwise the fastest machine: skip spaceship and burner machines unless
+    // nothing else can make the recipe, and heat-powered ones (a heat exchanger
+    // needs a reactor's heat pipes) unless nothing at all can.
+    auto usable = [&](const std::string& id) {
+        MachineInfo mi;
+        const bool burner = getMachineInfo(id, mi) && mi.energyType == "burner";
+        return id.find("spaceship") == std::string::npos && id.find("burner") == std::string::npos && !burner;
     };
     std::string best;
     double bestSpeed = -1.0;
-    for (int pass = 0; pass < 2 && best.empty(); ++pass) {
+    for (int pass = 0; pass < 3 && best.empty(); ++pass) {
         for (const auto& id : producers) {
+            if (pass < 2 && isHeatPowered(id)) continue;
             if (pass == 0 && !usable(id)) continue;
             MachineInfo info;
             double speed = getMachineInfo(id, info) ? info.speed : 0.0;
@@ -365,13 +391,7 @@ double DataProcessor::bestCost(const std::string& itemId, int depth, CostContext
     auto mit = ctx.memo.find(k);
     if (mit != ctx.memo.end()) return mit->second;
 
-    std::vector<std::string> candidates;
-    auto forced = opt.recipeChoices.find(itemId);
-    if (forced != opt.recipeChoices.end()) {
-        candidates.push_back(forced->second);
-    } else {
-        candidates = getRecipesForItem(itemId, opt.includeHiddenRecipes);
-    }
+    std::vector<std::string> candidates = plannedRecipesFor(itemId, opt);
 
     double best = kInf;
     std::string bestRecipe;
@@ -478,9 +498,7 @@ bool runLpPlanner(const DataProcessor& dp,
         if (!isTarget && (options.suppliedItems.count(itId) || rawItems.count(itId) || depth >= options.maxDepth))
             continue;
         std::vector<std::string> cands;
-        auto forced = options.recipeChoices.find(itId);
-        if (forced != options.recipeChoices.end()) cands.push_back(forced->second);
-        else cands = dp.getRecipesForItem(itId, options.includeHiddenRecipes);
+        cands = dp.plannedRecipesFor(itId, options);
 
         for (const auto& rid : cands) {
             if (!seenRecipes.insert(rid).second) continue;
@@ -648,7 +666,7 @@ bool runLpPlanner(const DataProcessor& dp,
 }
 } // namespace
 
-ProductionPlan DataProcessor::planProductionMulti(const std::vector<std::pair<std::string, double>>& targets, const PlannerOptions& options) const {
+ProductionPlan DataProcessor::planProductionMultiImpl(const std::vector<std::pair<std::string, double>>& targets, const PlannerOptions& options) const {
     if (targets.empty()) {
         ProductionPlan p;
         p.error = "No target items specified.";
@@ -720,7 +738,27 @@ ProductionPlan DataProcessor::planProductionMulti(const std::vector<std::pair<st
     return plan;
 }
 
+template <class F> ProductionPlan DataProcessor::withSuppliedFuel(const PlannerOptions& options, F plan) const {
+    if (m_burnerFuel.empty() || options.suppliedItems.count(m_burnerFuel)) return plan(options);
+    PlannerOptions fed = options;
+    fed.suppliedItems.insert(m_burnerFuel);
+    ProductionPlan p = plan(fed);
+    for (const auto& st : p.stages) {
+        auto it = m_recipesBase.find(st.recipeId);
+        if (st.itemId != m_burnerFuel && it != m_recipesBase.end() && touchesItem(it->second, "in", m_burnerFuel)) return plan(options);
+    }
+    return p;
+}
+
 ProductionPlan DataProcessor::planProduction(const std::string& targetItem, double rate, const PlannerOptions& options) const {
+    return withSuppliedFuel(options, [&](const PlannerOptions& o) { return planProductionImpl(targetItem, rate, o); });
+}
+
+ProductionPlan DataProcessor::planProductionMulti(const std::vector<std::pair<std::string, double>>& targets, const PlannerOptions& options) const {
+    return withSuppliedFuel(options, [&](const PlannerOptions& o) { return planProductionMultiImpl(targets, o); });
+}
+
+ProductionPlan DataProcessor::planProductionImpl(const std::string& targetItem, double rate, const PlannerOptions& options) const {
     ProductionPlan plan;
     plan.targetItem = targetItem;
     plan.targetRate = rate;
@@ -928,6 +966,15 @@ ProductionPlan DataProcessor::planProduction(const std::string& targetItem, doub
         if (selfFed(recipe, item))
             plan.warnings.push_back(getItemName(item) + ": the chosen recipe needs some " + getItemName(item) +
                                     " to run; put a few in each machine by hand and loop its output back");
+        if (m_fluidPorts.contains("recipes") && m_fluidPorts["recipes"].contains(n.recipe)) {
+            const json& fr = m_fluidPorts["recipes"][n.recipe];
+            const double boiled = boilerSteamTemperature();
+            if (fr.contains("temps") && fr["temps"].contains("steam") && fr["temps"]["steam"].is_array() && boiled > 0.0 &&
+                fr["temps"]["steam"][0].is_number() && fr["temps"]["steam"][0].get<double>() >= boiled &&
+                nodes.count("fluid-steam") && nodes.at("fluid-steam").produced)
+                plan.warnings.push_back(getRecipeName(n.recipe) + " needs steam above " + std::to_string(int(fr["temps"]["steam"][0].get<double>())) +
+                                        " °C; base boilers make " + std::to_string(int(boiled)) + " °C: pick a hotter steam recipe");
+        }
         ProductionStage stage;
         stage.itemId = item;
         stage.recipeId = n.recipe;

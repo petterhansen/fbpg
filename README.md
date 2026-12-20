@@ -101,7 +101,7 @@ generates (`resource_products`, `nauvis_resources`, `offworld_items` in
 Test-only switches read by `layout_check` (and so by `ingame_test.py`):
 `FBPG_RATE` (target items/s, default 1; `TARGET@RATE` sets one target's rate), `FBPG_PLAN_ONLY` (print plan sizes, no layout), `FBPG_INSERTER` (default inserter),
 `FBPG_PREFER` (comma list of machines to use wherever they can make the recipe, e.g.
-`electric-furnace,assembling-machine-3`), `FBPG_INSERTER_RESEARCH` (0-7).
+`electric-furnace,assembling-machine-3`), `FBPG_INSERTER_RESEARCH` (0-7), `FBPG_FUEL` (boiler fuel item, default `item-solid-fuel`; the validator reads it too).
 
 ---
 

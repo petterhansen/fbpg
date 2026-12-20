@@ -19,6 +19,10 @@ Output:
   underground_max: underground belt name -> max_distance
   poles:    name -> {size, supply, wire} for grid-placed electric poles that supply power
   electric: names of crafting machines and inserters that need electric power
+  heat_powered: machines that run on heat (a heat exchanger needs a reactor): never planned
+  Boilers (output-to-separate-pipe) are listed under machines too, with a water box and a
+  steam box and their target_temperature; recipes carry temps: fluid -> [min, max] when an
+  ingredient limits its temperature.
 """
 import json, sys
 
@@ -42,12 +46,41 @@ for kind in ("assembling-machine", "furnace"):
         if boxes:
             machines[name] = {"boxes": boxes, "off_when_no_fluid": bool(e.get("fluid_boxes_off_when_no_fluid_recipe", False))}
 
+# Boilers: a water box (its connections pass water through) and a steam box.
+for name, e in d.get("boiler", {}).items():
+    if e.get("mode", "output-to-separate-pipe") != "output-to-separate-pipe":
+        continue
+    boxes = []
+    for key in ("fluid_box", "output_fluid_box"):
+        fb = e.get(key) or {}
+        conns = [[pc["position"][0], pc["position"][1], pc.get("direction", 0)]
+                 for pc in fb.get("pipe_connections", []) or []
+                 if pc.get("connection_type", "normal") == "normal" and "position" in pc]
+        if not conns:
+            continue
+        box = {"type": "input" if key == "fluid_box" else "output", "conns": conns}
+        if fb.get("filter"):
+            box["filter"] = fb["filter"]
+        boxes.append(box)
+    if len(boxes) == 2:
+        machines[name] = {"boxes": boxes, "off_when_no_fluid": False, "target_temperature": e.get("target_temperature")}
+
+# Machines that run on heat (heat pipes from a reactor): a production line has none.
+heat_powered = sorted(n for kind in ("assembling-machine", "furnace", "boiler")
+                      for n, e in d.get(kind, {}).items() if (e.get("energy_source") or {}).get("type") == "heat")
+
 recipes = {}
 for name, r in d.get("recipe", {}).items():
     ins = [i["name"] for i in r.get("ingredients", []) or [] if i.get("type") == "fluid"]
     outs = [p["name"] for p in r.get("results", []) or [] if p.get("type") == "fluid"]
     if ins or outs:
         recipes[name] = {"in": ins, "out": outs}
+        # Temperature limits a recipe puts on its fluid ingredients (steam: which boiler).
+        temps = {i["name"]: [i.get("minimum_temperature"), i.get("maximum_temperature")]
+                 for i in r.get("ingredients", []) or []
+                 if i.get("type") == "fluid" and ("minimum_temperature" in i or "maximum_temperature" in i)}
+        if temps:
+            recipes[name]["temps"] = temps
         for key, lst in (("in_box", r.get("ingredients")), ("out_box", r.get("results"))):
             pinned = {i["name"]: i["fluidbox_index"] for i in lst or [] if i.get("type") == "fluid" and "fluidbox_index" in i}
             if pinned:
@@ -84,6 +117,7 @@ out = {
     "space_pipe_to_ground_max": ptg_reach("se-space-pipe-to-ground", 6),
     "poles": poles,
     "electric": electric,
+    "heat_powered": heat_powered,
     "underground_max": {n: e.get("max_distance", 5) for n, e in d.get("underground-belt", {}).items()},
 }
 json.dump(out, open(dst, "w", encoding="utf-8"), separators=(",", ":"))

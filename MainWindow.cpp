@@ -309,6 +309,15 @@ void MainWindow::setupUi() {
     connect(m_settingsInserterCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsInserterCombo);
 
+    settingsLayout->addWidget(new QLabel("Boiler fuel:"));
+    m_settingsFuelCombo = new NoWheelComboBox();
+    m_settingsFuelCombo->setToolTip("What boilers (steam) and other burner machines burn. It comes into the line from outside, on its own belt.");
+    connect(m_settingsFuelCombo, &QComboBox::currentIndexChanged, this, [this] {
+        m_processor.setBurnerFuel(m_settingsFuelCombo->currentData().toString().toStdString());
+        requestReplan();
+    });
+    settingsLayout->addWidget(m_settingsFuelCombo);
+
     // Items per swing decide how many inserters (and machines) a step needs.
     settingsLayout->addWidget(new QLabel("Inserter capacity research:"));
     m_settingsInserterResearchCombo = new NoWheelComboBox();
@@ -537,6 +546,14 @@ void MainWindow::populateSettings() {
         m_settingsMaxBeltCombo->setCurrentIndex(0);
     }
     fill(m_settingsInserterCombo, m_processor.getAvailableInserters(), "inserter");
+    {
+        QSignalBlocker b(m_settingsFuelCombo);
+        m_settingsFuelCombo->clear();
+        for (const auto& id : m_processor.fuelItems())
+            m_settingsFuelCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+        int idx = m_settingsFuelCombo->findData(QString::fromStdString(m_processor.burnerFuel()));
+        if (idx >= 0) m_settingsFuelCombo->setCurrentIndex(idx);
+    }
     fill(m_settingsPoleCombo, m_processor.getAvailablePoles(), "substation");
     fill(m_settingsAssemblerCombo, m_processor.getAvailableAssemblers(), "assembling-machine-3");
     {
@@ -1110,6 +1127,7 @@ void MainWindow::saveSettings() const {
     if (m_settingsBeltCombo) s.setValue("defaultBelt", m_settingsBeltCombo->currentText());
     if (m_settingsMaxBeltCombo) s.setValue("maxBelt", m_settingsMaxBeltCombo->currentData().toString());
     if (m_settingsInserterCombo) s.setValue("defaultInserter", m_settingsInserterCombo->currentText());
+    if (m_settingsFuelCombo) s.setValue("burnerFuel", m_settingsFuelCombo->currentData().toString());
     if (m_settingsInserterResearchCombo) s.setValue("inserterResearch", m_settingsInserterResearchCombo->currentIndex());
     if (m_settingsPoleCombo) s.setValue("defaultPole", m_settingsPoleCombo->currentText());
     if (m_settingsModeCombo) s.setValue("layoutMode", m_settingsModeCombo->currentData().toInt());
@@ -1160,6 +1178,8 @@ void MainWindow::loadSettings() {
     setComboText(m_settingsBeltCombo, s.value("defaultBelt").toString());
     setComboData(m_settingsMaxBeltCombo, s.value("maxBelt"));
     setComboText(m_settingsInserterCombo, s.value("defaultInserter").toString());
+    setComboData(m_settingsFuelCombo, s.value("burnerFuel"));
+    if (m_settingsFuelCombo) m_processor.setBurnerFuel(m_settingsFuelCombo->currentData().toString().toStdString());
     setComboIdx(m_settingsInserterResearchCombo, s.value("inserterResearch", 0).toInt());
     setComboText(m_settingsPoleCombo, s.value("defaultPole").toString());
     setComboData(m_settingsModeCombo, s.value("layoutMode"));

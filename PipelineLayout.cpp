@@ -3867,6 +3867,10 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
     }
 
     // ---- Blueprint JSON -------------------------------------------------------
+    auto isBoiler = [&](const std::string& name) {
+        MachineInfo mi;
+        return getMachineInfo("item-" + name, mi) && mi.entityType == "boiler";
+    };
     json bp;
     bp["blueprint"]["item"] = "blueprint";
     bp["blueprint"]["label"] = "Production line";
@@ -3880,7 +3884,8 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         e["position"]["y"] = ent.y;
         if (ent.direction != 0) e["direction"] = ent.direction;
         if (ent.mirror) e["mirror"] = true;
-        if (!ent.recipe.empty()) e["recipe"] = ent.recipe;
+        // A boiler has no recipe in game (FactorioLab names its steam "boiler-steam").
+        if (!ent.recipe.empty() && !isBoiler(ent.name)) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
         if (ent.bar >= 0) e["bar"] = ent.bar;
         if (!ent.station.empty()) e["station"] = ent.station;
