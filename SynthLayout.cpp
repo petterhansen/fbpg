@@ -324,24 +324,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         return rate * (1 + (bulk ? bulkBonus[level] : normalBonus[level]));
     };
     const double baseInsRate = inserterRate(inserterName);
-    auto bestInserterFor = [&](double need, std::string& outName) -> double {
+    // The preferred inserter is the fastest the player can build: a feed too
+    // fast for it gets more machines (below), never a faster inserter.
+    auto bestInserterFor = [&](double, std::string& outName) -> double {
         outName = inserterName;
-        double rate = baseInsRate;
-        if (need <= rate + 1e-6) return rate;
-        for (const char* cand : {"fast-inserter", "bulk-inserter", "kr-superior-inserter"}) {
-            if (!exists(cand)) continue;
-            double r = inserterRate(cand);
-            if (r > rate) {
-                outName = cand;
-                rate = r;
-                if (need <= rate + 1e-6) break;
-            }
-        }
-        return rate;
+        return baseInsRate;
     };
 
     // ---- 1. Expand stages into individual 2D Macro instances -------------------
     std::vector<Macro> macros;
+    std::vector<std::string> machineWarnings;
     std::unordered_set<std::string> producedItems;
     for (const auto& stage : stages) {
         auto rit = m_recipes.find(stage.recipeId);
@@ -351,6 +343,23 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         MachineInfo mi;
         int count = computeStageMachines(stage, recipe, machineSelections, settings, mi);
         if (count <= 0) continue;
+        {
+            // One inserter per item and machine: when it cannot move a machine's
+            // share, add machines (each then runs slower), at most 4x as many.
+            const double yield0 = netYield(recipe, stage.itemId);
+            const double crafts = yield0 > 0 ? stage.targetRate / (yield0 * (1.0 + std::max(0.0, stage.productivityBonus))) : 0.0;
+            double busiest = isFluid(stage.itemId) ? 0.0 : stage.targetRate;
+            if (recipe.contains("in") && recipe["in"].is_object())
+                for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el)
+                    if (!isFluid(el.key())) busiest = std::max(busiest, crafts * std::max(0.0, -netYield(recipe, el.key())));
+            const int need = static_cast<int>(std::ceil(busiest / baseInsRate - 1e-9));
+            if (need > count) {
+                const int m = std::min(need, 4 * count);
+                machineWarnings.push_back(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " +
+                                   std::to_string(count) + ", so their inserters keep up");
+                count = m;
+            }
+        }
         if (static_cast<int>(macros.size()) + count > kMaxSynthMachines) return fallbackDense("max_machines");
 
         // Milestone B: parse fluid boxes if this recipe uses any fluids.
@@ -2444,6 +2453,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
     // ---- 5. Emit Entities, Connections, and finishLayout -----------------------
     LayoutInfo info;
+    info.warnings = machineWarnings;
     info.products = lineProducts(stages);
     for (const auto& st : stages) {
         if (!st.modules.modules.empty() || !st.modules.beacon.empty())

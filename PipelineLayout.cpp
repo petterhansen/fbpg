@@ -476,8 +476,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     };
     const double normalRate = inserterRate(inserterName);
     const double longRate = inserterRate(longInserterName);
-    // Faster inserters a feed may step up to when the chosen one is too slow:
-    // up to the bulk inserter (or the chosen one, if faster), slowest first.
+    // Faster inserters a feed may step up to when the chosen one is too slow.
+    // The chosen inserter is the fastest the player can build, so a normal feed
+    // never steps up (it gets more machines); a long feed may take the long
+    // inserter of the chosen tier, where one exists.
     std::vector<std::pair<std::string, double>> fasterNormal, fasterLong;
     // K2 loader (1x1, electric) for outputs too fast for inserters: the tier
     // of the default belt, as fast as that belt.
@@ -496,9 +498,6 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
     {
-        const double cap = std::max(normalRate, inserterRate("bulk-inserter"));
-        for (const char* n : {"fast-inserter", "bulk-inserter", "kr-superior-inserter"})
-            if (exists(n) && inserterRate(n) > normalRate && inserterRate(n) <= cap + 1e-9) fasterNormal.push_back({n, inserterRate(n)});
         if (inserterName == "kr-superior-inserter" && exists("kr-superior-long-inserter"))
             fasterLong.push_back({"kr-superior-long-inserter", inserterRate("kr-superior-long-inserter")});
         auto bySpeed = [](const auto& a, const auto& b) { return a.second < b.second; };
