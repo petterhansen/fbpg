@@ -2988,7 +2988,12 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
         };
         std::sort(right.begin(), right.end(), [&](int a, int b) { return rowY(a) < rowY(b); });
-        stack(right, rightEdge + 2); // rightEdge + 1 holds the other rows' labels
+        // rightEdge + 1 holds the other rows' labels, or a cluster's export ports:
+        // routes leave those eastward, so the flares then keep 3 columns free for them
+        // (on the exit tile they walled exports in: 242 failed routes on 48 targets).
+        bool exportsRight = false;
+        for (const auto& row : rows) exportsRight = exportsRight || row.exportRight;
+        stack(right, rightEdge + (exportsRight ? 5 : 2));
         std::sort(down.begin(), down.end(), [&](int a, int b) { return rows[a].start > rows[b].start; });
         stack(down, busBottom + 2);
     }
