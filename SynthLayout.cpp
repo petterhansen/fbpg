@@ -608,6 +608,112 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
     }
 
+    // Most a producer can put on a belt: its machine at full speed, through one inserter.
+    auto producerMax = [&](int i) {
+        const ProductionStage& st = *macros[i].stage;
+        const double cap = st.machinesExact > 1e-9 ? st.targetRate / st.machinesExact : macros[i].outRate;
+        return std::max(macros[i].outRate, std::min(cap, baseInsRate));
+    };
+    // ---- 1c. Cells: producers and consumers of an item chained in a row ---------
+    // P C P C ...: neighbours sit one tile apart and inserters hand the item
+    // straight from producer to consumer, no belt. A consumer may take from both
+    // its neighbours; a producer gives only to its neighbours (a belt inserter on it
+    // would race them), so its spare output is written off. A cell is linked whole
+    // or not at all: no consumer gets the item from a link and a belt at once.
+    // Machines with fluid connections stay out (the link side could be a port).
+    struct CellLink { int p, c; double flow; };
+    struct Cell { std::string item; std::vector<int> members; std::vector<int> offX; std::vector<CellLink> links; int w = 0, h = 0; };
+    std::vector<Cell> cells;
+    std::vector<int> cellOf(N, -1);
+    {
+        std::map<std::string, std::pair<std::vector<int>, std::vector<int>>> cand; // item -> (producers, consumers)
+        std::map<std::string, double> totOut, totIn, totMax;
+        for (int i = 0; i < N; ++i) {
+            const std::string& it = macros[i].stage->itemId;
+            if (!isFluid(it) && macros[i].outRate > 1e-6) {
+                totOut[it] += macros[i].outRate;
+                totMax[it] += producerMax(i);
+                if (!macros[i].hasFluids) cand[it].first.push_back(i);
+            }
+            for (const auto& [in, r] : macros[i].inRate) {
+                if (isFluid(in) || r <= 1e-6) continue;
+                totIn[in] += r;
+                if (!macros[i].hasFluids) cand[in].second.push_back(i);
+            }
+        }
+        for (auto& [item, pc] : cand) {
+            auto& [prods, conss] = pc;
+            if (prods.empty() || conss.empty()) continue;
+            const double pr = macros[prods[0]].outRate, cr = macros[conss[0]].inRate.at(item);
+            // Best chain shape: all consumers covered, least spare output.
+            struct Shape { std::vector<bool> isP; std::vector<CellLink> links; double waste = 1e18; int a = 0, b = 0; };
+            Shape best;
+            for (int a = 1; a <= 3; ++a)
+                for (int b = 1; b <= 3; ++b) {
+                    if (std::abs(a - b) > 1) continue;
+                    std::vector<bool> isP;
+                    bool nextP = a >= b;
+                    for (int k = 0; k < a + b; ++k) { isP.push_back(nextP); nextP = !nextP; }
+                    std::vector<double> need(isP.size(), 0.0);
+                    for (size_t k = 0; k < isP.size(); ++k) if (!isP[k]) need[k] = cr;
+                    std::vector<CellLink> links; // p, c as positions in the chain
+                    for (size_t k = 0; k < isP.size(); ++k) {
+                        if (!isP[k]) continue;
+                        double left = pr;
+                        for (int nb : {static_cast<int>(k) - 1, static_cast<int>(k) + 1}) {
+                            if (nb < 0 || nb >= static_cast<int>(isP.size()) || left <= 1e-12) continue;
+                            const double f = std::min(left, need[nb]);
+                            if (f <= 1e-12) continue;
+                            need[nb] -= f; left -= f;
+                            links.push_back({static_cast<int>(k), nb, f});
+                        }
+                    }
+                    bool ok = true;
+                    for (double n : need) ok = ok && n <= 1e-9;
+                    for (const auto& l : links) // the inserters a link needs must fit beside the two machines
+                        ok = ok && std::ceil(l.flow / baseInsRate - 1e-9) <= std::min(macros[prods[0]].h, macros[conss[0]].h);
+                    if (!ok) continue;
+                    const double waste = (a * pr - b * cr) / (a * pr);
+                    if (waste < best.waste - 1e-9 || (std::abs(waste - best.waste) <= 1e-9 && a + b < best.a + best.b))
+                        best = {isP, links, waste, a, b};
+                }
+            if (best.a == 0) continue;
+            size_t ip = 0, ic = 0;
+            // What the producers make beyond this block's consumers leaves it (an
+            // export or the product): the producers left on belts carry that too,
+            // each up to its machine and its one inserter.
+            const double pMax = producerMax(prods[0]);
+            double restOut = totMax[item], restIn = totIn[item] + std::max(0.0, totOut[item] - totIn[item]);
+            while (true) {
+                while (ip < prods.size() && cellOf[prods[ip]] >= 0) ++ip;
+                while (ic < conss.size() && cellOf[conss[ic]] >= 0) ++ic;
+                std::vector<int> fp, fc;
+                for (size_t k = ip; k < prods.size() && static_cast<int>(fp.size()) < best.a; ++k) if (cellOf[prods[k]] < 0) fp.push_back(prods[k]);
+                for (size_t k = ic; k < conss.size() && static_cast<int>(fc.size()) < best.b; ++k)
+                    if (cellOf[conss[k]] < 0 && std::find(fp.begin(), fp.end(), conss[k]) == fp.end()) fc.push_back(conss[k]);
+                if (static_cast<int>(fp.size()) < best.a || static_cast<int>(fc.size()) < best.b) break;
+                // The machines left on belts must still cover the rest.
+                if (restOut - best.a * pMax + 1e-6 < restIn - best.b * cr) break;
+                Cell cell;
+                cell.item = item;
+                size_t kp = 0, kc = 0;
+                int x = 0;
+                for (bool isP : best.isP) {
+                    const int mi = isP ? fp[kp++] : fc[kc++];
+                    cell.members.push_back(mi);
+                    cell.offX.push_back(x);
+                    x += macros[mi].w + 1;
+                    cell.h = std::max(cell.h, macros[mi].h);
+                    cellOf[mi] = static_cast<int>(cells.size());
+                }
+                cell.w = x - 1;
+                for (const auto& l : best.links) cell.links.push_back({cell.members[l.p], cell.members[l.c], l.flow});
+                restOut -= best.a * pMax; restIn -= best.b * cr;
+                cells.push_back(std::move(cell));
+            }
+        }
+    }
+
     // ---- 2. Milestone C: Beacon-First 2D Tiling (when useBeacons is active) ----
     struct PinnedBeacon { int x, y, w, h, range; bool singleOnly; BeaconInfo bi; std::vector<std::pair<std::string, int>> mods; };
     std::vector<PinnedBeacon> pinnedBeacons;
@@ -647,7 +753,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (rectsOverlap(nx, ny, a.w, a.h, pb.x, pb.y, pb.w, pb.h, 1)) return false;
         }
         for (int j = 0; j < N; ++j) {
-            if (j == idx) continue;
+            if (j == idx || (cellOf[idx] >= 0 && cellOf[j] == cellOf[idx])) continue;
             const Macro& b = macros[j];
             // Direct-insertion pairs may sit 1 tile apart; unrelated machines keep a 2-tile (or 3-tile for >40 machines) routing corridor.
             int basePad = ((attempt % 4 == 2) || N > 40) ? 3 : 2;
@@ -656,18 +762,33 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         }
         return true;
     };
+    // A cell moves as one: its members keep their offsets from the first one.
+    auto validCell = [&](int ci, int nx, int ny) {
+        const Cell& c = cells[ci];
+        for (size_t k = 0; k < c.members.size(); ++k)
+            if (!validPlacement(c.members[k], nx + c.offX[k], ny)) return false;
+        return true;
+    };
+    auto placeCell = [&](int ci, int nx, int ny) {
+        const Cell& c = cells[ci];
+        for (size_t k = 0; k < c.members.size(); ++k) { macros[c.members[k]].x = nx + c.offX[k]; macros[c.members[k]].y = ny; }
+    };
 
     {
         int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(N)))));
         int curX = 0, curY = 0, rowH = 0, col = 0;
+        for (auto& m : macros) { m.x = -100000; m.y = -100000; } // not placed yet: out of the way
         for (int i = 0; i < N; ++i) {
+            const int ci = cellOf[i];
+            if (ci >= 0 && cells[ci].members[0] != i) continue; // placed with its cell
+            const int w = ci >= 0 ? cells[ci].w : macros[i].w, h = ci >= 0 ? cells[ci].h : macros[i].h;
             // Find first non-overlapping spot starting from grid cursor.
             int tx = curX, ty = curY;
-            while (!validPlacement(i, tx, ty)) { tx += macros[i].w + 2; }
-            macros[i].x = tx;
-            macros[i].y = ty;
-            curX = tx + macros[i].w + 2;
-            rowH = std::max(rowH, macros[i].h);
+            while (ci >= 0 ? !validCell(ci, tx, ty) : !validPlacement(i, tx, ty)) { tx += w + 2; }
+            if (ci >= 0) placeCell(ci, tx, ty);
+            else { macros[i].x = tx; macros[i].y = ty; }
+            curX = tx + w + 2;
+            rowH = std::max(rowH, h);
             if (++col >= cols) {
                 col = 0;
                 curX = 0;
@@ -747,7 +868,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 // Swap two same-sized machines.
                 int a = static_cast<int>(rng() % N);
                 int b = static_cast<int>(rng() % N);
-                if (a == b || macros[a].w != macros[b].w || macros[a].h != macros[b].h) continue;
+                if (a == b || macros[a].w != macros[b].w || macros[a].h != macros[b].h || cellOf[a] >= 0 || cellOf[b] >= 0) continue;
                 std::swap(macros[a].x, macros[b].x);
                 std::swap(macros[a].y, macros[b].y);
                 double nE = evalEnergy();
@@ -765,7 +886,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             } else if (moveType < 5) {
                 // Pull-adjacent move: snap a producer 1 tile next to one of its consumers.
                 int p = static_cast<int>(rng() % N);
-                if (prodToCons[p].empty()) continue;
+                if (prodToCons[p].empty() || cellOf[p] >= 0) continue;
                 int c = prodToCons[p][rng() % prodToCons[p].size()];
                 int side = static_cast<int>(rng() % 4);
                 int nx = macros[c].x, ny = macros[c].y;
@@ -794,6 +915,24 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 int dx = static_cast<int>(rng() % (2 * step + 1)) - step;
                 int dy = static_cast<int>(rng() % (2 * step + 1)) - step;
                 if (dx == 0 && dy == 0) continue;
+                if (cellOf[i] >= 0) { // the whole cell
+                    const int ci = cellOf[i], lead = cells[ci].members[0];
+                    const int ox = macros[lead].x, oy = macros[lead].y;
+                    if (!validCell(ci, ox + dx, oy + dy)) continue;
+                    placeCell(ci, ox + dx, oy + dy);
+                    double nE = evalEnergy();
+                    double dE = nE - curE;
+                    if (dE <= 0.0 || std::uniform_real_distribution<double>(0.0, 1.0)(rng) < std::exp(-dE / T)) {
+                        curE = nE;
+                        if (curE < bestE) {
+                            bestE = curE;
+                            for (int k = 0; k < N; ++k) bestPos[k] = {macros[k].x, macros[k].y};
+                        }
+                    } else {
+                        placeCell(ci, ox, oy);
+                    }
+                    continue;
+                }
                 int nx = macros[i].x + dx, ny = macros[i].y + dy;
                 if (!validPlacement(i, nx, ny)) continue;
                 int ox = macros[i].x, oy = macros[i].y;
@@ -1061,6 +1200,80 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
     std::vector<BlueprintEntity> placedIns;
     std::vector<std::array<int, 4>> placedInsFp;
+
+    // Cells: link every pair of a cell, or none of them.
+    int cellsLinked = 0;
+    for (const Cell& cell : cells) {
+        struct Slot { int ix, iy, dir; };
+        std::vector<std::vector<Slot>> plan;
+        bool ok = true;
+        std::set<std::pair<int, int>> taken;
+        for (const auto& l : cell.links) {
+            int ov0 = 0, ov1 = 0;
+            const int d = adjacentDir(macros[l.p], macros[l.c], 1, ov0, ov1);
+            if (d < 0) { ok = false; break; }
+            std::string insN;
+            const double perIns = bestInserterFor(l.flow, insN);
+            const int want = std::max(1, static_cast<int>(std::ceil(l.flow / perIns - 1e-9)));
+            std::vector<Slot> sl;
+            for (int pos = ov0; pos < ov1 && static_cast<int>(sl.size()) < want; ++pos) {
+                int ix = 0, iy = 0;
+                const Macro& mp = macros[l.p];
+                if (d == Direction::East) { ix = mp.x + mp.w; iy = pos; }
+                else if (d == Direction::West) { ix = mp.x - 1; iy = pos; }
+                else if (d == Direction::South) { ix = pos; iy = mp.y + mp.h; }
+                else { ix = pos; iy = mp.y - 1; }
+                if (!inB(ix, iy) || staticOcc[idxB(ix, iy)] != 0 || taken.count({ix, iy})) continue;
+                taken.insert({ix, iy});
+                sl.push_back({ix, iy, opposite(d)}); // the inserter points at its pickup (P)
+            }
+            if (static_cast<int>(sl.size()) < want) { ok = false; break; }
+            plan.push_back(std::move(sl));
+        }
+        if (!ok) continue;
+        for (size_t k = 0; k < cell.links.size(); ++k) {
+            const auto& l = cell.links[k];
+            std::string insN;
+            bestInserterFor(l.flow, insN);
+            for (const Slot& sl : plan[k]) {
+                staticOcc[idxB(sl.ix, sl.iy)] = 2;
+                BlueprintEntity e;
+                e.name = insN;
+                e.x = sl.ix + 0.5;
+                e.y = sl.iy + 0.5;
+                e.direction = sl.dir;
+                placedIns.push_back(e);
+                placedInsFp.push_back({sl.ix, sl.iy, 1, 1});
+            }
+        }
+        for (int mi : cell.members) {
+            if (macros[mi].stage->itemId == cell.item) macros[mi].remOut = 0.0; // gives only to its neighbours
+            auto it = macros[mi].remIn.find(cell.item);
+            if (it != macros[mi].remIn.end()) it->second = 0.0;
+        }
+        ++cellsLinked;
+    }
+    // The producers left on belts share what the linked ones no longer deliver.
+    if (cellsLinked > 0) {
+        std::map<std::string, double> out0, in0, inRest;
+        std::map<std::string, std::vector<int>> beltProds;
+        for (int i = 0; i < N; ++i) {
+            const std::string& it = macros[i].stage->itemId;
+            if (!isFluid(it)) {
+                out0[it] += macros[i].outRate;
+                if (macros[i].remOut > 1e-6) beltProds[it].push_back(i);
+            }
+            for (const auto& [in, r] : macros[i].inRate) in0[in] += r;
+            for (const auto& [in, r] : macros[i].remIn) inRest[in] += r;
+        }
+        for (const Cell& cell : cells) {
+            auto bp = beltProds.find(cell.item);
+            if (bp == beltProds.end() || bp->second.empty()) continue;
+            const double need = inRest[cell.item] + std::max(0.0, out0[cell.item] - in0[cell.item]);
+            for (int i : bp->second) macros[i].remOut = need / bp->second.size();
+            beltProds.erase(bp); // once per item
+        }
+    }
 
     // Direct insertion pass: couple 1-tile-adjacent (P, C) pairs directly.
     // A linked producer serves only its direct consumers (never also a belt,
