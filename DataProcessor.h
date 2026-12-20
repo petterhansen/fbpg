@@ -397,9 +397,9 @@ private:
     LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
     LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
     LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
-    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) {
-        return synthLayout(stages, machineSelections, settings, false);
-    }
+    // Mode 4: for a line split into clusters, builds it with 2D clusters and with dense
+    // clusters and keeps the better one.
+    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
                            const GlobalSettings& settings, bool denseClusters);

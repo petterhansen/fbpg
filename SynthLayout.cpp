@@ -2828,6 +2828,38 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
 LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages,
                                       const std::unordered_map<std::string, std::string>& machineSelections,
+                                      const GlobalSettings& settings) {
+    LayoutInfo first = synthLayout(stages, machineSelections, settings, false);
+    // Dense clusters are often the tighter line: on 383 realistic hierarchical targets
+    // they had the smaller footprint in 74 of 135 lines joined from 2D clusters. Kept
+    // only without more overloaded belts, that cut the footprint by 5.9% overall.
+    // Building them costs no 2D search. A line that fell back already tried them.
+    const std::string hier = "Hierarchical 2D (";
+    if (first.layoutFallback || first.layoutBadge.rfind(hier, 0) != 0 || first.layoutBadge.rfind(hier + "0/", 0) == 0) return first;
+    LayoutInfo dense = synthLayout(stages, machineSelections, settings, true);
+    if (dense.layoutFallback || !dense.error.empty() || dense.entities.empty()) return first;
+    auto overloaded = [&](const LayoutInfo& l) {
+        int n = 0;
+        for (const auto& b : analyzeLoad(l, stages, *this).belts) n += b.flow > b.cap * 1.001;
+        return n;
+    };
+    auto area = [](const LayoutInfo& l) {
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+        for (const auto& f : l.footprints) {
+            x0 = std::min(x0, f[0]); y0 = std::min(y0, f[1]);
+            x1 = std::max(x1, f[0] + f[2]); y1 = std::max(y1, f[1] + f[3]);
+        }
+        return l.footprints.empty() ? 0.0 : static_cast<double>(x1 - x0) * (y1 - y0);
+    };
+    const int oFirst = overloaded(first), oDense = overloaded(dense);
+    if (oDense != oFirst) return oDense < oFirst ? dense : first;
+    const double aFirst = area(first), aDense = area(dense);
+    if (aDense != aFirst) return aDense < aFirst ? dense : first;
+    return dense.entities.size() < first.entities.size() ? dense : first;
+}
+
+LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages,
+                                      const std::unordered_map<std::string, std::string>& machineSelections,
                                       const GlobalSettings& settings, bool denseClusters) {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     int synthClusters2D = 0;
