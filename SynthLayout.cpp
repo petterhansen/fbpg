@@ -1692,6 +1692,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     std::vector<unsigned> banTun[2] = {std::vector<unsigned>(gridSize, 0), std::vector<unsigned>(gridSize, 0)};
     std::vector<std::pair<int, int>> banTouched; // (axis, tile)
     std::vector<unsigned> segSelf(gridSize, 0); // the routed net's own earlier tiles, by stamp
+    std::vector<unsigned> segStartAt(gridSize, 0); // the search's start tiles, by the same stamp
     unsigned segSelfCur = 0;
     // Pins next to each tile, counted once: belt and fluid pins stay put while belts route.
     std::vector<unsigned char> nearPinCnt(gridSize, 0), nearFluidCnt(gridSize, 0);
@@ -1705,10 +1706,21 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
 
     // Route a single directed segment (sx, sy) -> (gx, gy) for net `ni` using A* with underground hops.
+    // extraStarts: more tiles the segment may start from instead (one search for all
+    // of them); the path found starts at outSeg[0].
     auto routeSegment = [&](int ni, int iter, int sx, int sy, int gx, int gy,
                             const std::set<std::pair<int, int>>& selfUsed,
-                            std::vector<RoutedTile>& outSeg, int& outStartDir, int& outEndDir) -> bool {
-        if (++segSelfCur == 0) { std::fill(segSelf.begin(), segSelf.end(), 0u); segSelfCur = 1; }
+                            std::vector<RoutedTile>& outSeg, int& outStartDir, int& outEndDir,
+                            const std::vector<std::pair<int, int>>* extraStarts = nullptr) -> bool {
+        if (++segSelfCur == 0) {
+            std::fill(segSelf.begin(), segSelf.end(), 0u);
+            std::fill(segStartAt.begin(), segStartAt.end(), 0u);
+            segSelfCur = 1;
+        }
+        std::vector<std::pair<int, int>> starts = {{sx, sy}};
+        if (extraStarts) starts.insert(starts.end(), extraStarts->begin(), extraStarts->end());
+        for (const auto& [ax, ay] : starts)
+            if (inB(ax, ay)) segStartAt[idxB(ax, ay)] = segSelfCur;
         for (const auto& [ux, uy] : selfUsed)
             if (inB(ux, uy)) segSelf[idxB(ux, uy)] = segSelfCur;
         const SynthTier& tier = nets[ni].tier;
@@ -1783,7 +1795,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int id = idxB(x, y);
             if (staticOcc[id] != 0) return true;
             if (pinOwner[id] >= 0 && pinOwner[id] != ni) return true;
-            if (!allowGoal && segSelf[id] == segSelfCur && !(x == sx && y == sy)) return true;
+            if (!allowGoal && segSelf[id] == segSelfCur && segStartAt[id] != segSelfCur) return true;
             return false;
         };
 
@@ -1810,11 +1822,15 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
         using QItem = std::pair<int, int>;
         std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
-        for (int di = 0; di < 4; ++di) {
-            int s = sid(sx, sy, di, 0);
-            setState(s, 0, -1, -1);
-            int h = 10 * (std::abs(gx - sx) + std::abs(gy - sy));
-            pq.push({h, s});
+        for (const auto& [ax, ay] : starts) {
+            if (!inB(ax, ay)) continue;
+            for (int di = 0; di < 4; ++di) {
+                int s = sid(ax, ay, di, 0);
+                if (gCostOf(s) == 0) continue;
+                setState(s, 0, -1, -1);
+                int h = 10 * (std::abs(gx - ax) + std::abs(gy - ay));
+                pq.push({h, s});
+            }
         }
 
         int bestGoalState = -1;
@@ -1841,7 +1857,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 int nd = kDirs[ndi];
                 if (isH && nd != curD) continue;
                 if (!nets[ni].itemB.empty() && nets[ni].hasExt && x == nets[ni].extX && y == nets[ni].extY && nd != Direction::East) continue;
-                if (nd == opposite(curD) && !(x == sx && y == sy)) continue;
+                if (nd == opposite(curD) && parentState[s] >= 0) continue; // a U-turn only on the start tile
                 int nx = x + dxOf(nd), ny = y + dyOf(nd);
                 bool isGoal = (nx == gx && ny == gy);
                 if (tileHardBlocked(nx, ny, isGoal)) continue;
@@ -1867,7 +1883,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
 
             // 2. Underground hop starting from (x, y) in direction curD (cannot start on a drop/pickup pin or right after another underground hop).
-            if (!isH && !(x == sx && y == sy) && !pinIsDrop[idxB(x, y)] && pinOwner[idxB(x, y)] != ni) {
+            if (!isH && parentState[s] >= 0 && !pinIsDrop[idxB(x, y)] && pinOwner[idxB(x, y)] != ni) {
                 const int axis = (curD == Direction::East || curD == Direction::West) ? 0 : 1;
                 for (int ti : hopTiers) {
                     const SynthTier& ut = tiers[ti];
@@ -2050,7 +2066,13 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     // Steiner splitter fallback: if chaining from wps[wi] is boxed in (consumer segment),
                     // branch with a 1x2 splitter from a free straight tile earlier in fullRoute!
                     if (wi + 1 >= prodEndIdx && !fullRoute.empty()) {
-                        for (size_t ri = 1; ri + 1 < fullRoute.size() && !branched; ++ri) {
+                        // Every straight tile of the route so far, on either side, can take the
+                        // splitter: (rt, side tile) splits, its output tile starts the branch.
+                        // One search from all output tiles finds the cheapest branch.
+                        struct Branch { size_t ri; int sx2, sy2, ox, oy; };
+                        std::vector<Branch> cands;
+                        std::set<std::pair<int, int>> candOut;
+                        for (size_t ri = 1; ri + 1 < fullRoute.size(); ++ri) {
                             const RoutedTile& rt = fullRoute[ri];
                             if (!rt.ugType.empty() || rt.isPin) continue;
                             if (fullRoute[ri - 1].ugType == "input" || fullRoute[ri - 1].dir != rt.dir) continue;
@@ -2064,23 +2086,36 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                 if (!inB(sx2, sy2) || !inB(ox, oy)) continue;
                                 if (staticOcc[idxB(sx2, sy2)] != 0 || pinOwner[idxB(sx2, sy2)] >= 0 || selfUsed.count({sx2, sy2})) continue;
                                 if (staticOcc[idxB(ox, oy)] != 0 || (pinOwner[idxB(ox, oy)] >= 0 && pinOwner[idxB(ox, oy)] != ni) || selfUsed.count({ox, oy})) continue;
-                                std::set<std::pair<int, int>> tmpUsed = selfUsed;
-                                tmpUsed.insert({sx2, sy2});
-                                seg.clear();
-                                if (routeSegment(ni, iter, ox, oy, wps[wi + 1].first, wps[wi + 1].second, tmpUsed, seg, sDir, eDir)) {
-                                    std::string splName = nets[ni].tier.belt;
-                                    size_t p = splName.find("transport-belt");
-                                    if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
-                                    curSplitters.push_back({splName, rt.x, rt.y, sx2, sy2, rt.dir});
-                                    fullRoute[ri].ugType = "split_replaced";
-                                    selfUsed.insert({sx2, sy2});
-                                    if (!fullRoute.empty() && fullRoute.back().ugType.empty()) {
-                                        fullRoute.back().dir = safeTerminalDir(ni, fullRoute.back().x, fullRoute.back().y, fullRoute.back().dir);
-                                    }
-                                    branched = true;
-                                    break;
-                                }
+                                if (!candOut.insert({ox, oy}).second) continue;
+                                cands.push_back({ri, sx2, sy2, ox, oy});
                             }
+                        }
+                        while (!cands.empty() && !branched) {
+                            // The branch may not run over its own splitter's side tile.
+                            std::set<std::pair<int, int>> tmpUsed = selfUsed;
+                            std::vector<std::pair<int, int>> more;
+                            for (size_t k = 1; k < cands.size(); ++k) more.push_back({cands[k].ox, cands[k].oy});
+                            if (cands.size() == 1) tmpUsed.insert({cands[0].sx2, cands[0].sy2});
+                            seg.clear();
+                            if (!routeSegment(ni, iter, cands[0].ox, cands[0].oy, wps[wi + 1].first, wps[wi + 1].second, tmpUsed, seg, sDir, eDir, &more)) break;
+                            size_t k = 0;
+                            while (k < cands.size() && !(cands[k].ox == seg[0].x && cands[k].oy == seg[0].y)) ++k;
+                            if (k == cands.size()) break;
+                            const Branch br = cands[k];
+                            bool crossesSide = false;
+                            for (const auto& t : seg) crossesSide |= (t.x == br.sx2 && t.y == br.sy2);
+                            if (crossesSide) { cands.erase(cands.begin() + static_cast<std::ptrdiff_t>(k)); continue; }
+                            std::string splName = nets[ni].tier.belt;
+                            size_t p = splName.find("transport-belt");
+                            if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
+                            const RoutedTile& rt = fullRoute[br.ri];
+                            curSplitters.push_back({splName, rt.x, rt.y, br.sx2, br.sy2, rt.dir});
+                            fullRoute[br.ri].ugType = "split_replaced";
+                            selfUsed.insert({br.sx2, br.sy2});
+                            if (!fullRoute.empty() && fullRoute.back().ugType.empty()) {
+                                fullRoute.back().dir = safeTerminalDir(ni, fullRoute.back().x, fullRoute.back().y, fullRoute.back().dir);
+                            }
+                            branched = true;
                         }
                     }
                     if (!branched) {
