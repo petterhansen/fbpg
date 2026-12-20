@@ -2976,7 +2976,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     clustersBuilt = true;
 
     // ---- 2D Skyline Floorplanning of Cluster Blocks (area + link length) -----
-    const int kCorridor = (nClust >= 4) ? 8 : 6;
+    // Free tiles between cluster blocks. The routes between clusters also run around
+    // the blocks and under them, so wide corridors mostly cost footprint: on 383
+    // realistic hierarchical targets 3 tiles (instead of 6-8) cut the footprint by 7%
+    // with as many layouts joined; at 1 or 0, 6 and 10 more failed to join.
+    const int kCorridor = 3;
     struct PlacedRect { int x, y, w, h; };
     std::vector<int> topoOrder(nClust), areaOrder(nClust);
     std::iota(topoOrder.begin(), topoOrder.end(), 0);
