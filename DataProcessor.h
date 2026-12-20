@@ -308,7 +308,7 @@ struct GlobalSettings {
     std::set<std::string> noStack; // internal: stages the layout must not stack (their bus rows conflict)
     int rotation = 0;        // 0=0°, 1=90° CW, 2=180°, 3=270° CW
     int synthSeedOffset = 0; // Mode 4 re-roll seed offset
-    double synthTimeBudget = 12.0; // Mode 4 max search time (seconds)
+    double synthTimeBudget = 12.0; // Mode 4 search effort, in seconds of a typical PC (counted as router steps)
     int synthMaxAttempts = 3;      // Mode 4 max SA/routing attempts
     bool synthKeepBest = false;    // true: search up to synthMaxAttempts within budget and keep smallest area
 };
@@ -403,7 +403,7 @@ private:
     // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
                            const GlobalSettings& settings, bool denseClusters);
-    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1);
+    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1, long long* workUsed = nullptr);
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;

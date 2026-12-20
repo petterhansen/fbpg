@@ -1077,7 +1077,9 @@ void MainWindow::onOptimize2DClicked() {
     timeSpin->setDecimals(1);
     timeSpin->setValue(std::max(15.0, m_synthTimeBudget));
     timeSpin->setSuffix(" s");
-    fl->addRow("Max search time:", timeSpin);
+    timeSpin->setToolTip("Search effort, measured in seconds of routing on a typical PC.\n"
+                         "It counts search steps, not clock time, so the same settings always give the same layout.");
+    fl->addRow("Search effort:", timeSpin);
 
     QSpinBox* attSpin = new QSpinBox(&dlg);
     attSpin->setRange(1, 30);

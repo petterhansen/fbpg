@@ -235,23 +235,34 @@ int adjacentDir(const Macro& a, const Macro& b, int gap, int& ov0, int& ov1) {
 
 LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& stages,
                                           const std::unordered_map<std::string, std::string>& machineSelections,
-                                          const GlobalSettings& settings, const StripIO* io, bool finish, int attempt) {
+                                          const GlobalSettings& settings, const StripIO* io, bool finish, int attempt,
+                                          long long* workUsed) {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     const auto startTime = std::chrono::steady_clock::now();
     const double maxSeconds = std::getenv("FBPG_SYNTH_BUDGET") ? std::atof(std::getenv("FBPG_SYNTH_BUDGET")) : settings.synthTimeBudget;
     auto elapsed = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
     };
+    // The search budget counts router search steps, not seconds, so a layout does not
+    // depend on how busy the machine is. The setting stays in seconds: the rip-up router
+    // (nearly all of mode 4's time) measured 1.0 to 1.8 million steps a second.
+    constexpr double kSearchStepsPerSecond = 1.2e6;
+    const long long workBudget = static_cast<long long>(maxSeconds * kSearchStepsPerSecond);
+    long long work = 0;
+    auto reportWorkFn = [&] { if (workUsed) *workUsed = work; };
+    ScopeExit<decltype(reportWorkFn)> reportWork{reportWorkFn};
     if (attempt < 0) {
         const int maxAtt = std::max(1, settings.synthMaxAttempts);
         LayoutInfo bestRes;
         double bestArea = 1e18;
         size_t bestEnts = SIZE_MAX;
         int bestAtt = -1;
-        for (int att = 0; att < maxAtt && elapsed() < maxSeconds * 0.9; ++att) {
+        for (int att = 0; att < maxAtt && work < workBudget * 9 / 10; ++att) {
             GlobalSettings sub = settings;
-            sub.synthTimeBudget = std::max(1.0, maxSeconds - elapsed());
-            LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att);
+            sub.synthTimeBudget = std::max(1.0, static_cast<double>(workBudget - work) / kSearchStepsPerSecond);
+            long long used = 0;
+            LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &used);
+            work += used;
             // Every belt route must arrive, as the game pairs underground belts.
             if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback &&
                 analyzeLoad(res, stages, *this).unreached.empty()) {
@@ -726,10 +737,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
         const int iters = std::min(50000, std::max(4000, 2000 * N));
         const double T0 = 60.0, T1 = 0.08;
-        const double saBudget = std::min(2.5, maxSeconds * 0.25);
 
         for (int it = 0; it < iters; ++it) {
-            if ((it & 1023) == 0 && elapsed() > saBudget) break;
             double frac = static_cast<double>(it) / iters;
             double T = T0 * std::pow(T1 / T0, frac);
 
@@ -1899,6 +1908,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
         }
 
+        work += expanded;
+
         if (bestGoalState < 0) return false;
 
         // Reconstruct path from bestGoalState back to (sx, sy).
@@ -2000,7 +2011,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // slower than the last as the costs grow. Give up after kMaxStall such rounds.
     constexpr int kMaxStall = 5;
     int bestConflicts = INT_MAX, stall = 0;
-    for (int iter = 0; iter < kMaxRipup && elapsed() < maxSeconds; ++iter) {
+    for (int iter = 0; iter < kMaxRipup && work < workBudget; ++iter) {
         bool allBuilt = true;
         for (int nStep = 0; nStep < nNets; ++nStep) {
             int ni = (nStep + iter * 3) % nNets;
