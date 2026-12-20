@@ -1510,12 +1510,30 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     std::vector<std::vector<RoutedTile>> netRoutes(nNets);
     std::vector<std::vector<RoutedSplitter>> netSplitters(nNets);
     std::vector<std::vector<std::pair<int, int>>> netWaypoints(nNets);
-    auto pinFreeDeg = [&](int x, int y, int ni) {
+    // Sides of a pin a belt can come or go by. A free side that only leads into a
+    // small closed pocket (machines, inserters, other nets' pins around it) is no
+    // way out: a belt passing such a pin cannot leave, so the pin must end the route.
+    auto pinFreeDeg = [&](int x, int y, int ni, std::pair<int, int> skip = {INT_MIN, INT_MIN}) {
+        auto freeAt = [&](int fx, int fy) {
+            return inB(fx, fy) && staticOcc[idxB(fx, fy)] == 0 && (pinOwner[idxB(fx, fy)] < 0 || pinOwner[idxB(fx, fy)] == ni);
+        };
+        constexpr int kOpen = 12; // a region this large counts as open board
         int deg = 0;
         for (int di = 0; di < 4; ++di) {
             int nx = x + dxOf(kDirs[di]), ny = y + dyOf(kDirs[di]);
-            if (inB(nx, ny) && staticOcc[idxB(nx, ny)] == 0 && (pinOwner[idxB(nx, ny)] < 0 || pinOwner[idxB(nx, ny)] == ni))
-                ++deg;
+            if (!freeAt(nx, ny) || std::make_pair(nx, ny) == skip) continue;
+            // The net's own pins (its source among them) are where its belt comes from or goes.
+            bool open = false;
+            std::vector<std::pair<int, int>> region = {{nx, ny}};
+            for (size_t k = 0; k < region.size() && !open; ++k) {
+                if (pinOwner[idxB(region[k].first, region[k].second)] == ni || static_cast<int>(region.size()) >= kOpen) { open = true; break; }
+                for (int dj = 0; dj < 4; ++dj) {
+                    int qx = region[k].first + dxOf(kDirs[dj]), qy = region[k].second + dyOf(kDirs[dj]);
+                    if ((qx == x && qy == y) || !freeAt(qx, qy)) continue;
+                    if (std::find(region.begin(), region.end(), std::make_pair(qx, qy)) == region.end()) region.push_back({qx, qy});
+                }
+            }
+            if (open || static_cast<int>(region.size()) >= kOpen) ++deg;
         }
         return deg;
     };
@@ -2045,6 +2063,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             std::vector<RoutedSplitter> curSplitters;
             std::set<std::pair<int, int>> selfUsed;
             const size_t prodEndIdx = (nets[ni].hasExt ? 1 : 0) + nets[ni].prodPins.size();
+            // A consumer pin the belt reached by its only usable side is a dead end: the
+            // belt cannot go on from it, so the next waypoint branches off the route.
+            auto deadEndAt = [&](size_t wi) {
+                if (wi < prodEndIdx || wi == 0 || fullRoute.size() < 2) return false;
+                const RoutedTile& last = fullRoute.back();
+                if (last.x != wps[wi].first || last.y != wps[wi].second || !last.ugType.empty()) return false;
+                const RoutedTile& prev = fullRoute[fullRoute.size() - 2];
+                if (std::abs(prev.x - last.x) + std::abs(prev.y - last.y) != 1) return false;
+                return pinFreeDeg(last.x, last.y, ni, {prev.x, prev.y}) == 0;
+            };
             // Other nets only cost, so a segment fails when the net's own earlier
             // segments (or fixed things) wall in its ends. Make the net's own tiles
             // around the stuck ends dearer and route it again, so the earlier
@@ -2061,7 +2089,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 std::vector<RoutedTile> seg;
                 int sDir = 0, eDir = 0;
                 bool branched = false;
-                if (!routeSegment(ni, iter, wps[wi].first, wps[wi].second, wps[wi + 1].first, wps[wi + 1].second,
+                if (deadEndAt(wi) || !routeSegment(ni, iter, wps[wi].first, wps[wi].second, wps[wi + 1].first, wps[wi + 1].second,
                                   selfUsed, seg, sDir, eDir)) {
                     // Steiner splitter fallback: if chaining from wps[wi] is boxed in (consumer segment),
                     // branch with a 1x2 splitter from a free straight tile earlier in fullRoute!
