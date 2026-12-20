@@ -74,6 +74,39 @@ bool banOverlappingHop(const std::vector<int>& path, int x0, int y0, int w, std:
 
 constexpr int kMaxSynthMachines = 150;
 
+// Cuts the loops out of a found belt path (a tile it visits twice) where the
+// shortcut is a legal belt: no U-turn (except leaving the start), straight on
+// after an underground exit, and an underground entry only where the belt
+// arrives along the hop's axis. Each step's dir is the direction it entered its
+// tile. lastAt: per tile 0, left that way. False when a loop cannot be cut.
+template <class StepT, class HopF, class IdxF>
+bool cutLoops(std::vector<StepT>& rev, HopF isHop, IdxF tileId, std::vector<int>& lastAt, int startDirFixed = -1) {
+    std::vector<int> touched;
+    while (true) {
+        int i = -1, j = -1;
+        touched.clear();
+        for (int k = 0; k < static_cast<int>(rev.size()); ++k) {
+            const int t = tileId(rev[k]);
+            if (lastAt[t]) { i = lastAt[t] - 1; j = k; break; }
+            lastAt[t] = k + 1;
+            touched.push_back(t);
+        }
+        for (int t : touched) lastAt[t] = 0;
+        if (j < 0) return true;
+        if (j + 1 >= static_cast<int>(rev.size())) return false; // the goal itself was passed earlier
+        const StepT& a = rev[i];
+        const StepT& b = rev[j + 1];
+        if (isHop(a) && (isHop(b) || b.dir != a.dir)) return false;
+        if (i > 0 && b.dir == fbpg::opposite(a.dir)) return false;
+        if (isHop(b) && (i == 0 || b.dir != a.dir)) return false;
+        if (i == 0 && startDirFixed >= 0 && b.dir != startDirFixed) return false;
+        rev.erase(rev.begin() + i + 1, rev.begin() + j + 1);
+    }
+}
+template <class F> struct ScopeExit { // runs f when the scope ends, however it is left
+    F f;
+    ~ScopeExit() { f(); }
+};
 bool isFluid(const std::string& id) { return id.rfind("fluid-", 0) == 0; }
 
 struct SynthTier {
@@ -1442,13 +1475,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int ox = maxX + 2;
             int oy = std::max(by0 + 2, std::min(by1 - 2, avgY));
             int guard = 0;
-            while (guard++ < bh && inB(ox, oy) && (staticOcc[idxB(ox, oy)] != 0 || pinOwner[idxB(ox, oy)] >= 0 ||
-                                                   (inB(ox + 1, oy) && (staticOcc[idxB(ox + 1, oy)] != 0 || pinOwner[idxB(ox + 1, oy)] >= 0)))) {
+            auto taken = [&](int x, int y) { return inB(x, y) && (staticOcc[idxB(x, y)] != 0 || pinOwner[idxB(x, y)] >= 0); };
+            while (guard++ < bh && inB(ox, oy) && (taken(ox, oy) || taken(ox + 1, oy) || taken(ox + 2, oy))) {
                 oy = (oy + 2 <= by1 - 2) ? oy + 2 : by0 + 2 + (expYCursor++ % std::max(1, bh - 4));
             }
             if (!inB(ox, oy) || staticOcc[idxB(ox, oy)] != 0 || pinOwner[idxB(ox, oy)] >= 0) return fallbackDense("exp_pin");
             pinOwner[idxB(ox, oy)] = net.id;
             if (inB(ox + 1, oy)) staticOcc[idxB(ox + 1, oy)] = 3; // reserve tile for hierarchical export port
+            // The route between clusters leaves that port eastward: keep that tile free too
+            // (a belt of this cluster across it walled the export in).
+            if (inB(ox + 2, oy)) staticOcc[idxB(ox + 2, oy)] = 3;
             net.expX = ox;
             net.expY = oy;
             net.hasExp = true;
@@ -1633,10 +1669,39 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         }
     };
 
+    // Search buffers shared by every routeSegment call. A state's entries count
+    // only while its stamp is the current search's, so a search costs what it
+    // explores, not a fill of the whole board; the per-net masks are cleared
+    // tile by tile on the way out.
+    const int kSegStates = bw * bh * 8;
+    std::vector<int> segG(kSegStates), segParent(kSegStates), segHop(kSegStates);
+    std::vector<unsigned> segStamp(kSegStates, 0);
+    std::vector<int> segLastAt(gridSize, 0);
+    unsigned segCur = 0;
+    std::vector<unsigned char> ownTunnel[2] = {std::vector<unsigned char>(gridSize, 0), std::vector<unsigned char>(gridSize, 0)};
+    std::vector<int> ownUgTier(gridSize, -1), ownUgDir(gridSize, 0);
+    std::vector<unsigned> banTun[2] = {std::vector<unsigned>(gridSize, 0), std::vector<unsigned>(gridSize, 0)};
+    std::vector<std::pair<int, int>> banTouched; // (axis, tile)
+    std::vector<unsigned> segSelf(gridSize, 0); // the routed net's own earlier tiles, by stamp
+    unsigned segSelfCur = 0;
+    // Pins next to each tile, counted once: belt and fluid pins stay put while belts route.
+    std::vector<unsigned char> nearPinCnt(gridSize, 0), nearFluidCnt(gridSize, 0);
+    for (int y = by0; y < by0 + bh; ++y)
+        for (int x = bx0; x < bx0 + bw; ++x)
+            for (int di = 0; di < 4; ++di) {
+                const int px = x + dxOf(kDirs[di]), py = y + dyOf(kDirs[di]);
+                if (!inB(px, py)) continue;
+                if (pinOwner[idxB(px, py)] >= 0) ++nearPinCnt[idxB(x, y)];
+                if (fluidPinOwner[idxB(px, py)] >= 0) ++nearFluidCnt[idxB(x, y)];
+            }
+
     // Route a single directed segment (sx, sy) -> (gx, gy) for net `ni` using A* with underground hops.
     auto routeSegment = [&](int ni, int iter, int sx, int sy, int gx, int gy,
                             const std::set<std::pair<int, int>>& selfUsed,
                             std::vector<RoutedTile>& outSeg, int& outStartDir, int& outEndDir) -> bool {
+        if (++segSelfCur == 0) { std::fill(segSelf.begin(), segSelf.end(), 0u); segSelfCur = 1; }
+        for (const auto& [ux, uy] : selfUsed)
+            if (inB(ux, uy)) segSelf[idxB(ux, uy)] = segSelfCur;
         const SynthTier& tier = nets[ni].tier;
         int myTierIdx = 0;
         for (size_t ti = 0; ti < tiers.size(); ++ti)
@@ -1648,17 +1713,36 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         for (size_t ti = 0; ti < tiers.size(); ++ti)
             if (static_cast<int>(ti) != myTierIdx && tiers[ti].speed + 1e-9 >= tier.speed) hopTiers.push_back(static_cast<int>(ti));
         // This net's earlier segments: underground ends and tunnels.
-        std::vector<unsigned char> ownTunnel[2] = {std::vector<unsigned char>(gridSize, 0), std::vector<unsigned char>(gridSize, 0)};
-        std::map<int, std::pair<int, int>> ownUg; // tile -> (tier, dir)
-        if (ownRoute) {
-            markTunnels(*ownRoute, ownTunnel);
-            for (const auto& rt : *ownRoute)
-                if (!rt.ugType.empty() && rt.ugType != "split_replaced" && inB(rt.x, rt.y)) ownUg[idxB(rt.x, rt.y)] = {tierOfUg(rt.name), rt.dir};
+        const std::vector<RoutedTile>* ownR = ownRoute;
+        if (ownR) {
+            markTunnels(*ownR, ownTunnel);
+            for (const auto& rt : *ownR)
+                if (!rt.ugType.empty() && rt.ugType != "split_replaced" && inB(rt.x, rt.y)) {
+                    ownUgTier[idxB(rt.x, rt.y)] = tierOfUg(rt.name);
+                    ownUgDir[idxB(rt.x, rt.y)] = rt.dir;
+                }
         }
+        auto segCleanup = [&]() {
+            if (ownR) {
+                for (size_t ri = 0; ri + 1 < ownR->size(); ++ri) {
+                    const auto& a = (*ownR)[ri];
+                    const auto& b = (*ownR)[ri + 1];
+                    if (a.ugType != "input" || b.ugType != "output") continue;
+                    const int axis = (a.dir == Direction::East || a.dir == Direction::West) ? 0 : 1;
+                    const int dist = std::abs(b.x - a.x) + std::abs(b.y - a.y);
+                    for (int k = 1; k < dist; ++k)
+                        if (inB(a.x + k * dxOf(a.dir), a.y + k * dyOf(a.dir))) ownTunnel[axis][idxB(a.x + k * dxOf(a.dir), a.y + k * dyOf(a.dir))] = 0;
+                }
+                for (const auto& rt : *ownR)
+                    if (inB(rt.x, rt.y)) ownUgTier[idxB(rt.x, rt.y)] = -1;
+            }
+            for (const auto& [axis, id] : banTouched) banTun[axis][id] = 0;
+            banTouched.clear();
+        };
+        ScopeExit<decltype(segCleanup)> segExit{segCleanup};
         auto ugEndAt = [&](int id, int ti, int d) { // a same-tier underground end on this axis
             if (tileUgTier[id] == ti && (tileUgDir[id] == d || tileUgDir[id] == opposite(d))) return true;
-            auto it = ownUg.find(id);
-            return it != ownUg.end() && it->second.first == ti && (it->second.second == d || it->second.second == opposite(d));
+            return ownUgTier[id] == ti && (ownUgDir[id] == d || ownUgDir[id] == opposite(d));
         };
         auto inTunnel = [&](int id, int ti, int axis) {
             return ((tunnelMask[axis][id] | ownTunnel[axis][id]) >> ti) & 1u;
@@ -1667,14 +1751,22 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         // Hops of one segment are only on the board once it is laid: two of the
         // same tier on one line whose spans meet would pair with each other. Such
         // a path bans the later hop's span for that tier and searches again.
-        std::vector<unsigned> banTun[2] = {std::vector<unsigned>(gridSize, 0), std::vector<unsigned>(gridSize, 0)};
         struct Step { int x, y, dir, hopTier; };
         std::vector<Step> rev;
+        // A belt may not cross itself. Checking every step against its ancestors
+        // cost hundreds of parent hops per expanded state; instead search freely,
+        // cut what loops the found path has and, where a cut is no legal belt,
+        // search again checking each step against its last 8 tiles, then 32.
+        // (Such loops mostly come from the straight exit after an underground:
+        // the belt drives on and comes back across that tile to turn.)
+        int loopWin = 0;
         for (int attempt = 0; ; ++attempt) {
-        const int nStates = bw * bh * 8;
-        std::vector<int> gCost(nStates, INT_MAX / 4);
-        std::vector<int> parentState(nStates, -1);
-        std::vector<int> parentHopTier(nStates, -1); // -1 = normal step, >=0 = underground hop of tier idx
+        if (++segCur == 0) { std::fill(segStamp.begin(), segStamp.end(), 0u); segCur = 1; }
+        auto gCostOf = [&](int st) { return segStamp[st] == segCur ? segG[st] : INT_MAX / 4; };
+        auto setState = [&](int st, int g, int par, int hop) {
+            segStamp[st] = segCur; segG[st] = g; segParent[st] = par; segHop[st] = hop; // hop: -1 step, else tier idx
+        };
+        std::vector<int>& parentState = segParent;
         auto sid = [&](int x, int y, int di, int h) { return (((y - by0) * bw + (x - bx0)) * 4 + di) * 2 + h; };
 
         auto tileHardBlocked = [&](int x, int y, bool allowGoal) {
@@ -1682,7 +1774,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int id = idxB(x, y);
             if (staticOcc[id] != 0) return true;
             if (pinOwner[id] >= 0 && pinOwner[id] != ni) return true;
-            if (!allowGoal && selfUsed.count({x, y}) && !(x == sx && y == sy)) return true;
+            if (!allowGoal && segSelf[id] == segSelfCur && !(x == sx && y == sy)) return true;
             return false;
         };
 
@@ -1691,16 +1783,18 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int c = 10 + histCost[id] * 16 + occCount[id] * (50 + iter * 80);
             if (fedByNet[id] != -1 && fedByNet[id] != ni) c += 80 + iter * 60;
             if (!(x == gx && y == gy)) {
-                bool nearPin = false, nearFluid = false;
-                for (int di = 0; di < 4; ++di) {
-                    int px = x + dxOf(kDirs[di]), py = y + dyOf(kDirs[di]);
-                    if (!inB(px, py)) continue;
-                    if ((px == sx && py == sy) || (px == gx && py == gy)) continue;
-                    if (pinOwner[idxB(px, py)] >= 0) nearPin = true;
-                    if (fluidPinOwner[idxB(px, py)] >= 0) nearFluid = true;
+                // Pins next to this tile, the segment's own two ends not counted.
+                int np = nearPinCnt[id], nf = nearFluidCnt[id];
+                if (std::abs(sx - x) + std::abs(sy - y) == 1) {
+                    np -= pinOwner[idxB(sx, sy)] >= 0;
+                    nf -= fluidPinOwner[idxB(sx, sy)] >= 0;
                 }
-                if (nearPin) c += 35;
-                if (nearFluid) c += 60;
+                if (std::abs(gx - x) + std::abs(gy - y) == 1 && !(gx == sx && gy == sy)) {
+                    np -= pinOwner[idxB(gx, gy)] >= 0;
+                    nf -= fluidPinOwner[idxB(gx, gy)] >= 0;
+                }
+                if (np > 0) c += 35;
+                if (nf > 0) c += 60;
             }
             return c;
         };
@@ -1709,7 +1803,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
         for (int di = 0; di < 4; ++di) {
             int s = sid(sx, sy, di, 0);
-            gCost[s] = 0;
+            setState(s, 0, -1, -1);
             int h = 10 * (std::abs(gx - sx) + std::abs(gy - sy));
             pq.push({h, s});
         }
@@ -1727,7 +1821,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int x = bx0 + (cell % bw);
             int y = by0 + (cell / bw);
             if (x == gx && y == gy) { bestGoalState = s; break; }
-            if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gCost[s]) continue;
+            const int gS = gCostOf(s);
+            if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gS) continue;
             ++expanded;
 
             int curD = kDirs[di];
@@ -1741,10 +1836,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 int nx = x + dxOf(nd), ny = y + dyOf(nd);
                 bool isGoal = (nx == gx && ny == gy);
                 if (tileHardBlocked(nx, ny, isGoal)) continue;
-                {
+                if (loopWin) {
                     bool onPath = false;
                     int p = s;
-                    for (int st = 0; st < 32 && p >= 0; ++st, p = parentState[p]) {
+                    for (int st = 0; st < loopWin && p >= 0; ++st, p = parentState[p]) {
                         int pc = p >> 3;
                         int px = bx0 + (pc % bw), py = by0 + (pc / bw);
                         if (px == nx && py == ny) { onPath = true; break; }
@@ -1753,12 +1848,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 }
                 // Do not let a belt feed into another net's occupied tile if avoidable.
                 int turnPen = (nd == curD) ? 0 : 4;
-                int ng = gCost[s] + stepCost(nx, ny) + turnPen;
+                int ng = gS + stepCost(nx, ny) + turnPen;
                 int ns = sid(nx, ny, ndi, 0);
-                if (ng < gCost[ns]) {
-                    gCost[ns] = ng;
-                    parentState[ns] = s;
-                    parentHopTier[ns] = -1;
+                if (ng < gCostOf(ns)) {
+                    setState(ns, ng, s, -1);
                     int h = 10 * (std::abs(gx - nx) + std::abs(gy - ny));
                     pq.push({ng + h, ns});
                 }
@@ -1784,22 +1877,20 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                         if (ex == gx && ey == gy) continue;
                         if (tileHardBlocked(ex, ey, false)) continue;
                         if (pinOwner[idxB(ex, ey)] == ni) continue;
-                        {
+                        if (loopWin) {
                             bool onPath = false; // the landing tile must not be on this segment already
                             int p = s;
-                            for (int st = 0; st < 32 && p >= 0; ++st, p = parentState[p]) {
+                            for (int st = 0; st < loopWin && p >= 0; ++st, p = parentState[p]) {
                                 int pc = p >> 3;
                                 if (bx0 + (pc % bw) == ex && by0 + (pc / bw) == ey) { onPath = true; break; }
                             }
                             if (onPath) continue;
                         }
                         int ugPen = 24 + (ti != myTierIdx ? 15 : 0);
-                        int ng = gCost[s] + stepCost(ex, ey) + ugPen;
+                        int ng = gS + stepCost(ex, ey) + ugPen;
                         int ns = sid(ex, ey, di, 1);
-                        if (ng < gCost[ns]) {
-                            gCost[ns] = ng;
-                            parentState[ns] = s;
-                            parentHopTier[ns] = ti;
+                        if (ng < gCostOf(ns)) {
+                            setState(ns, ng, s, ti);
                             int h = 10 * (std::abs(gx - ex) + std::abs(gy - ey));
                             pq.push({ng + h, ns});
                         }
@@ -1818,11 +1909,15 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int cell = cur >> 3;
             int x = bx0 + (cell % bw);
             int y = by0 + (cell / bw);
-            rev.push_back({x, y, kDirs[di], parentHopTier[cur]});
+            rev.push_back({x, y, kDirs[di], segHop[cur]});
             cur = parentState[cur];
         }
         std::reverse(rev.begin(), rev.end());
         if (rev.size() < 2) return false;
+        if (loopWin < 32 &&
+            !cutLoops(rev, [](const Step& st) { return st.hopTier >= 0; }, [&](const Step& st) { return idxB(st.x, st.y); }, segLastAt)) {
+            loopWin = loopWin ? 32 : 8; continue;
+        }
         bool overlap = false;
         {
             struct Hop { int ti, axis, line, lo, hi; };
@@ -1840,7 +1935,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 if (overlap)
                     for (int t = h.lo; t <= h.hi; ++t) {
                         const int bx = h.axis == 0 ? t : h.line, by = h.axis == 0 ? h.line : t;
-                        if (inB(bx, by)) banTun[h.axis][idxB(bx, by)] |= 1u << h.ti;
+                        if (inB(bx, by)) {
+                            banTun[h.axis][idxB(bx, by)] |= 1u << h.ti;
+                            banTouched.push_back({h.axis, idxB(bx, by)});
+                        }
                     }
                 hops.push_back(h);
             }
@@ -1896,6 +1994,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     bool routedAll = false;
     std::vector<int> netFails(nNets, 0); // consecutive iterations a net could not be built
     constexpr int kMaxRipup = 25;
+    // Negotiation that stops improving does not recover: over 417 routings of the
+    // realistic sample every success had at most 4 rounds in a row without a new
+    // fewest-conflicts count, while failures sat 17 to 24 rounds on theirs, each
+    // slower than the last as the costs grow. Give up after kMaxStall such rounds.
+    constexpr int kMaxStall = 5;
+    int bestConflicts = INT_MAX, stall = 0;
     for (int iter = 0; iter < kMaxRipup && elapsed() < maxSeconds; ++iter) {
         bool allBuilt = true;
         for (int nStep = 0; nStep < nNets; ++nStep) {
@@ -2088,6 +2192,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         }
         if (synthDbg) std::cerr << "SYNTH_ITER " << iter << " conflicts=" << conflicts << " elapsed=" << elapsed() << "s\n";
         if (conflicts == 0) { routedAll = true; break; }
+        if (conflicts < bestConflicts) { bestConflicts = conflicts; stall = 0; }
+        else if (++stall >= kMaxStall) break;
     }
 
     if (!routedAll) return fallbackDense("routedAll_false");
@@ -2215,12 +2321,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 avgY /= static_cast<int>(fn.sources.size());
                 int ox = std::max(maxX + 2, bx1 - 3), oy = std::max(by0 + 2, std::min(by1 - 2, avgY));
                 int guard = 0;
-                while (guard++ < bh && (!inB(ox, oy) || pipeOcc[idxB(ox, oy)] != 0 ||
+                // The pin, its port tile and the tile the route between clusters leaves by
+                // must all be free: belts are already laid, and one on the port tile cut the
+                // export off from the pipe outside (as the import side checks its two tiles).
+                auto freeAt = [&](int x, int y) { return !inB(x, y) || pipeOcc[idxB(x, y)] == 0; };
+                while (guard++ < bh && (!inB(ox, oy) || pipeOcc[idxB(ox, oy)] != 0 || !freeAt(ox + 1, oy) || !freeAt(ox + 2, oy) ||
                                         (inB(ox, oy - 1) && fluidPinOwner[idxB(ox, oy - 1)] >= 0) ||
                                         (inB(ox, oy + 1) && fluidPinOwner[idxB(ox, oy + 1)] >= 0))) {
                     oy = (oy + 2 <= by1 - 2) ? oy + 2 : by0 + 2 + (expYCursor++ % std::max(1, bh - 4));
                 }
-                if (!inB(ox, oy) || pipeOcc[idxB(ox, oy)] != 0) return fallbackDense("fluid_exp_pin");
+                if (!inB(ox, oy) || pipeOcc[idxB(ox, oy)] != 0 || !freeAt(ox + 1, oy) || !freeAt(ox + 2, oy)) return fallbackDense("fluid_exp_pin");
                 fn.expX = ox; fn.expY = oy; fn.hasExp = true;
                 fn.sinks.push_back({ox, oy});
                 pipeOcc[idxB(ox, oy)] = 4;
@@ -2625,6 +2735,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         }
     }
 
+    // Factorio 2.x carries no fluid in a pipe network whose bounding box exceeds the
+    // pipeline extent (measured: 320 tiles). Nothing here takes a pump, so a layout
+    // with such a network is no layout: a later attempt or the dense one takes over
+    // (a 395-tile-wide cluster's own pipes sank the whole hierarchical layout).
+    if (!fluidNets.empty() && splitPipeNetworks(info, {}, {}, pipesFor(settings.surface))) return fallbackDense("fluid_span_limit");
+
     if (finish) {
         GlobalSettings finSettings = settings;
         if (!activeBeacons.empty()) finSettings.useBeacons = false; // already placed by beacon-first tiling
@@ -2974,6 +3090,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         reservedApproach.try_emplace({gp.port.x - 1, gp.port.y}, gp.port.item);
         portInner[{gp.port.x, gp.port.y}] = {gp.port.x + 1, gp.port.y};
     }
+    // The same as flat tables for the belt search's inner loop.
+    std::vector<char> portAt(static_cast<size_t>(board.w) * board.h, 0);
+    std::vector<const std::string*> resvAt(static_cast<size_t>(board.w) * board.h, nullptr);
+    for (const auto& pt : allPortTiles)
+        if (board.in(pt.first, pt.second)) portAt[board.at(pt.first, pt.second)] = 1;
+    for (const auto& [pt, it] : reservedApproach)
+        if (board.in(pt.first, pt.second)) resvAt[board.at(pt.first, pt.second)] = &it;
     // Fluid ports get their pipe later: no other fluid's pipe may run next to one.
     std::map<std::pair<int, int>, std::string> fluidPortItem;
     for (const auto* list : {&exportsList, &importsList})
@@ -3012,6 +3135,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     if (!board.in(tx, ty)) break;
                     int tid = board.at(tx, ty);
                     if (board.ugName[tid] == ptgId) {
+                        // One lying across this axis neither pairs with nor ends the tunnel.
+                        if (board.ugDir[tid] != d && board.ugDir[tid] != opp) continue;
                         if (board.ugDir[tid] == opp) {
                             for (int s = 0; s <= k; ++s)
                                 hierPipeTunnel[axis][board.at(x + s * ux, y + s * uy)] = 999999;
@@ -3055,6 +3180,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     // the tiles earlier routes took around the failed one cost more, so they
     // leave it room (rip-up and reroute with history costs).
     std::vector<int> hierHist(hierGridSize, 0);
+    // Belt search buffers, valid per state while its stamp is the current search's.
+    std::vector<int> hbG(hierGridSize * 8), hbPar(hierGridSize * 8);
+    std::vector<signed char> hbHop(hierGridSize * 8);
+    std::vector<unsigned> hbStamp(hierGridSize * 8, 0);
+    std::vector<int> hbLastAt(hierGridSize, 0);
+    unsigned hbCur = 0;
     std::vector<std::string> routeOrder;
     for (const auto& [it, v] : impsByItem) routeOrder.push_back(it);
     struct HierFail { std::string item; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
@@ -3420,14 +3551,24 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         hopTiers.push_back({board.nameId(un), umax, un});
                     }
                 }
-                const int nStates = board.w * board.h * 8;
-                std::vector<int> gCost(nStates, INT_MAX / 4), parent(nStates, -1);
-                std::vector<signed char> hopTierOf(nStates, -1); // hop landing state: index in hopTiers
+                struct Step { int x, y, dir, h, tier; };
+                std::vector<Step> rev;
+                // As in the cluster router: search without the per-step self-crossing
+                // check, cut the found path's loops, and only where a cut is no legal
+                // belt search again checking the last 8, then 32 tiles.
+                for (int hierWin = 0; ; hierWin = hierWin ? 32 : 8) {
+                if (++hbCur == 0) { std::fill(hbStamp.begin(), hbStamp.end(), 0u); hbCur = 1; }
+                auto gCostOf = [&](int st) { return hbStamp[st] == hbCur ? hbG[st] : INT_MAX / 4; };
+                auto setState = [&](int st, int g, int par, int hop) {
+                    hbStamp[st] = hbCur; hbG[st] = g; hbPar[st] = par; hbHop[st] = static_cast<signed char>(hop);
+                };
+                std::vector<int>& parent = hbPar;
+                std::vector<signed char>& hopTierOf = hbHop;
                 auto sid = [&](int x, int y, int di, int h) { return (((y - board.y0) * board.w + (x - board.x0)) * 4 + di) * 2 + h; };
                 using QItem = std::pair<int, int>;
                 std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
                 int s0 = sid(sx, sy, fbpg::dirIndex(startDir), 0);
-                gCost[s0] = 0;
+                setState(s0, 0, -1, -1);
                 pq.push({10 * (std::abs(gx - sx) + std::abs(gy - sy)), s0});
                 int bestGoalS = -1;
                 bool found = false;
@@ -3439,7 +3580,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     if (x == gx && y == gy && !isH && fbpg::kDirs[di] != Direction::West) {
                         bestGoalS = s; found = true; break;
                     }
-                    if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gCost[s]) continue;
+                    const int gS = gCostOf(s);
+                    if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gS) continue;
                     ++exp;
                     int curD = fbpg::kDirs[di];
                     for (int ndi = 0; ndi < 4; ++ndi) {
@@ -3450,28 +3592,25 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         int nx = x + fbpg::dxOf(nd), ny = y + fbpg::dyOf(nd);
                         if (!board.in(nx, ny)) continue;
                         bool isEnd = (nx == gx && ny == gy);
-                        if (!isEnd && allPortTiles.count({nx, ny})) continue;
-                        if (!isEnd) {
-                            auto rit = reservedApproach.find({nx, ny});
-                            if (rit != reservedApproach.end() && rit->second != item) continue;
-                        }
+                        if (!isEnd && portAt[board.at(nx, ny)]) continue;
+                        if (!isEnd && resvAt[board.at(nx, ny)] && *resvAt[board.at(nx, ny)] != item) continue;
                         if (board.f(nx, ny) & (fbpg::RouterBoard::Occupied | fbpg::RouterBoard::FedInto | fbpg::RouterBoard::Grabbed))
                             continue;
                         if (nx == gx && ny == gy && nd == Direction::West) continue;
-                        {
+                        if (hierWin) {
                             bool onPath = false;
                             int p = s;
-                            for (int st = 0; st < 32 && p >= 0; ++st, p = parent[p]) {
+                            for (int st = 0; st < hierWin && p >= 0; ++st, p = parent[p]) {
                                 int pc = p >> 3;
                                 int px = board.x0 + (pc % board.w), py = board.y0 + (pc / board.w);
                                 if (px == nx && py == ny) { onPath = true; break; }
                             }
                             if (onPath) continue;
                         }
-                        int ng = gCost[s] + 10 + (nd != curD ? 4 : 0) + hierHist[board.at(nx, ny)];
+                        int ng = gS + 10 + (nd != curD ? 4 : 0) + hierHist[board.at(nx, ny)];
                         int ns = sid(nx, ny, ndi, 0);
-                        if (ng < gCost[ns]) {
-                            gCost[ns] = ng; parent[ns] = s;
+                        if (ng < gCostOf(ns)) {
+                            setState(ns, ng, s, -1);
                             pq.push({ng + 10 * (std::abs(gx - nx) + std::abs(gy - ny)), ns});
                         }
                     }
@@ -3489,28 +3628,25 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 (board.ugName[mid] == hugId && (board.ugDir[mid] == curD || board.ugDir[mid] == fbpg::opposite(curD))))
                                 break;
                             if (ex == gx && ey == gy) continue;
-                            if (allPortTiles.count({ex, ey})) continue;
-                            {
-                                auto rit = reservedApproach.find({ex, ey});
-                                if (rit != reservedApproach.end() && rit->second != item) continue;
-                            }
+                            if (portAt[board.at(ex, ey)]) continue;
+                            if (resvAt[board.at(ex, ey)] && *resvAt[board.at(ex, ey)] != item) continue;
                             if (board.f(ex, ey) & (fbpg::RouterBoard::Occupied | fbpg::RouterBoard::FedInto | fbpg::RouterBoard::Grabbed))
                                 continue;
                             if (hierTunnelUg[axis][board.at(ex, ey)] & ugBit(hugId)) break;
-                            {
+                            if (hierWin) {
                                 bool onPath = false;
                                 int p = s;
-                                for (int st = 0; st < 32 && p >= 0; ++st, p = parent[p]) {
+                                for (int st = 0; st < hierWin && p >= 0; ++st, p = parent[p]) {
                                     int pc = p >> 3;
                                     int px = board.x0 + (pc % board.w), py = board.y0 + (pc / board.w);
                                     if (px == ex && py == ey) { onPath = true; break; }
                                 }
                                 if (onPath) continue;
                             }
-                            int ng = gCost[s] + 10 * k + 18 + (hti ? 15 : 0) + hierHist[board.at(ex, ey)];
+                            int ng = gS + 10 * k + 18 + (hti ? 15 : 0) + hierHist[board.at(ex, ey)];
                             int ns = sid(ex, ey, di, 1);
-                            if (ng < gCost[ns]) {
-                                gCost[ns] = ng; parent[ns] = s; hopTierOf[ns] = static_cast<signed char>(hti);
+                            if (ng < gCostOf(ns)) {
+                                setState(ns, ng, s, static_cast<int>(hti));
                                 pq.push({ng + 10 * (std::abs(gx - ex) + std::abs(gy - ey)), ns});
                             }
                         }
@@ -3525,8 +3661,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                   << " sf=" << int(board.f(sx + 1, sy)) << " bw=" << board.w << " bh=" << board.h;
                         if (reservedApproach.count({gx - 1, gy}))
                             std::cerr << " resW=" << (reservedApproach.count({gx - 1, gy}) ? reservedApproach.at({gx - 1, gy}) : std::string("-"));
-                        std::cerr << "\n  gW=(" << gCost[sid(gx-1,gy,0,0)] << "," << gCost[sid(gx-1,gy,1,0)]
-                                  << "," << gCost[sid(gx-1,gy,2,0)] << "," << gCost[sid(gx-1,gy,3,0)] << ")"
+                        std::cerr << "\n  gW=(" << gCostOf(sid(gx-1,gy,0,0)) << "," << gCostOf(sid(gx-1,gy,1,0))
+                                  << "," << gCostOf(sid(gx-1,gy,2,0)) << "," << gCostOf(sid(gx-1,gy,3,0)) << ")"
                                   << " pqEmpty=" << pq.empty() << "\n";
                         auto dumpWin = [&](const char* lbl, int cx, int cy) {
                             std::cerr << "  " << lbl << " (" << cx << "," << cy << "):\n";
@@ -3550,13 +3686,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     }
                     return failAt(item, "inter_cluster_route_fail");
                 }
-                struct Step { int x, y, dir, h, tier; };
-                std::vector<Step> rev;
+                rev.clear();
                 for (int cur = bestGoalS; cur >= 0; cur = parent[cur]) {
                     int isH = cur & 1, di = (cur >> 1) & 3, cell = cur >> 3;
                     rev.push_back({board.x0 + (cell % board.w), board.y0 + (cell / board.w), fbpg::kDirs[di], isH, std::max(0, int(hopTierOf[cur]))});
                 }
                 std::reverse(rev.begin(), rev.end());
+                if (hierWin == 32) break;
+                if (cutLoops(rev, [](const Step& st) { return st.h != 0; }, [&](const Step& st) { return board.at(st.x, st.y); }, hbLastAt,
+                             startOccupied ? startDir : -1))
+                    break;
+                } // hierWin
                 for (size_t k = 0; k < rev.size(); ++k) {
                     if (board.f(rev[k].x, rev[k].y) & fbpg::RouterBoard::Occupied) continue;
                     bool isEnd = (k + 1 == rev.size());
