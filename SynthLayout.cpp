@@ -2975,7 +2975,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     }
     clustersBuilt = true;
 
-    // ---- 2D Skyline Floorplanning of Cluster Blocks --------------------------
+    // ---- 2D Skyline Floorplanning of Cluster Blocks (area + link length) -----
     const int kCorridor = (nClust >= 4) ? 8 : 6;
     struct PlacedRect { int x, y, w, h; };
     std::vector<int> topoOrder(nClust), areaOrder(nClust);
@@ -2987,6 +2987,35 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         return blocks[a].h() > blocks[b].h();
     });
 
+    // Item links between clusters: an import port and the export ports of its
+    // producer, in block coordinates. Routes leave exports eastward and enter
+    // imports from the west, so a consumer west of its producer costs a detour.
+    struct Link { int a, b; int ax, ay; std::vector<std::pair<int, int>> bs; }; // a imports from b
+    std::vector<Link> links;
+    for (int ci = 0; ci < nClust; ++ci)
+        for (const auto& p : blocks[ci].info.ports) {
+            if (!p.import) continue;
+            auto pit = producerCluster.find(p.item);
+            if (pit == producerCluster.end() || pit->second == ci) continue;
+            const int pc = pit->second;
+            Link l{ci, pc, p.x - blocks[ci].x0, p.y - blocks[ci].y0, {}};
+            for (const auto& q : blocks[pc].info.ports)
+                if (!q.import && q.item == p.item) l.bs.push_back({q.x - blocks[pc].x0, q.y - blocks[pc].y0});
+            if (!l.bs.empty()) links.push_back(std::move(l));
+        }
+    // Weight of a link tile against a tile of bounding area. On the sample's
+    // hierarchical targets 2 gave fewer entities (-2.5%), a smaller footprint (-1.5%)
+    // and one fewer failed join; from 8 up the footprint grows (+4% at 8, +9% at 32).
+    constexpr double kWireWeight = 2.0;
+    auto linkCost = [&](const Link& l, std::pair<int, int> pa, std::pair<int, int> pb) {
+        int best = INT_MAX;
+        for (const auto& [bx, by] : l.bs) {
+            const int ix = pa.first + l.ax, iy = pa.second + l.ay, ex = pb.first + bx, ey = pb.second + by;
+            best = std::min(best, std::abs(ix - ex) + std::abs(iy - ey) + (ix < ex ? 2 * (ex - ix) : 0));
+        }
+        return best;
+    };
+
     double bestScore = 1e18;
     std::vector<std::pair<int, int>> bestPos(nClust);
     const double mults[] = {1.05, 1.35, 1.75, 2.25, 3.0};
@@ -2995,6 +3024,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             int limitW = std::max(maxBlockW, static_cast<int>(std::ceil(std::sqrt(totalArea * mult))));
             std::vector<PlacedRect> placed;
             std::vector<std::pair<int, int>> pos(nClust);
+            std::vector<char> isPlaced(nClust, 0);
             int maxX = 0, maxY = 0;
             for (int ci : ord) {
                 int bw = blocks[ci].w(), bh = blocks[ci].h();
@@ -3009,7 +3039,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 candY.erase(std::unique(candY.begin(), candY.end()), candY.end());
 
                 int bx = 0, by = INT_MAX;
-                int bestLocalArea = INT_MAX;
+                double bestLocalArea = 1e18;
                 for (int cy : candY) {
                     for (int cx : candX) {
                         if (cx > 0 && cx + bw > limitW) continue;
@@ -3024,7 +3054,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         if (ov) continue;
                         int nW = std::max(maxX, cx + bw);
                         int nH = std::max(maxY, cy + bh);
-                        int nArea = nW * nH;
+                        double nArea = static_cast<double>(nW) * nH;
+                        for (const auto& l : links) {
+                            if (l.a == ci && isPlaced[l.b]) nArea += kWireWeight * linkCost(l, {cx, cy}, pos[l.b]);
+                            else if (l.b == ci && isPlaced[l.a]) nArea += kWireWeight * linkCost(l, pos[l.a], {cx, cy});
+                        }
                         if (nArea < bestLocalArea || (nArea == bestLocalArea && (cy < by || (cy == by && cx < bx)))) {
                             bestLocalArea = nArea;
                             bx = cx; by = cy;
@@ -3033,10 +3067,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 }
                 placed.push_back({bx, by, bw, bh});
                 pos[ci] = {bx, by};
+                isPlaced[ci] = 1;
                 maxX = std::max(maxX, bx + bw);
                 maxY = std::max(maxY, by + bh);
             }
             double area = static_cast<double>(maxX) * maxY;
+            for (const auto& l : links) area += kWireWeight * linkCost(l, pos[l.a], pos[l.b]);
             if (area < bestScore) {
                 bestScore = area;
                 bestPos = std::move(pos);
