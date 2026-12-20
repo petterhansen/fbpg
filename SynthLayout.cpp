@@ -2800,32 +2800,37 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (treeTiles.count({gx, gy})) continue;
 
                     // 4-neighbor A* from any tile in treeTiles to (gx, gy), with pipe-to-ground hops.
-                    // State = id * 5 + ds (ds == 0: surface pipe; ds == 1..4: landed from ptg hop in kDirs[ds-1]).
+                    // State = id * 9 + ds: ds 0 a tree tile, 1..4 landed from a ptg hop in kDirs[ds-1],
+                    // 5..8 a surface pipe entered moving kDirs[ds-5]. The entry direction is part of
+                    // the state because a hop can only start on a pipe entered along the hop (a
+                    // ptg's one surface connection faces away from its tunnel); with one state per
+                    // tile, a cheaper side entry hid the straight one. path keeps id * 5 + hop ds.
                     // Hops of one path must not overlap on a line (they would pair with each other):
                     // a found path whose hops do overlap bans the later hop's span and searches again.
                     std::vector<char> banSpan[2] = {std::vector<char>(gridSize, 0), std::vector<char>(gridSize, 0)};
                     std::vector<int> path;
                     for (int attempt = 0; ; ++attempt) {
-                    std::vector<int> gCost(gridSize * 5, INT_MAX / 4);
-                    std::vector<int> parent(gridSize * 5, -1);
+                    std::vector<int> gCost(gridSize * 9, INT_MAX / 4);
+                    std::vector<int> parent(gridSize * 9, -1);
                     using QItem = std::pair<int, int>;
                     std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
                     for (const auto& [tx, ty] : treeTiles) {
                         int id = idxB(tx, ty);
                         // Only branch from surface pipes (not ptg ends unless opening).
                         if (ptgDirAt[id] >= 0) continue;
-                        int st = id * 5;
+                        int st = id * 9;
                         gCost[st] = 0;
                         pq.push({10 * (std::abs(gx - tx) + std::abs(gy - ty)), st});
                     }
 
-                    int goalSt = idxB(gx, gy) * 5;
+                    const int goalId = idxB(gx, gy);
+                    int goalSt = -1;
                     bool found = false;
                     int exp = 0;
                     while (!pq.empty() && exp < 100000) {
                         auto [f, st] = pq.top(); pq.pop();
-                        if (st == goalSt) { found = true; break; }
-                        int id = st / 5, ds = st % 5;
+                        if (st / 9 == goalId) { found = true; goalSt = st; break; }
+                        int id = st / 9, ds = st % 9;
                         int x = bx0 + (id % bw), y = by0 + (id / bw);
                         if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gCost[st]) continue;
                         ++exp;
@@ -2833,19 +2838,19 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                         // 1-tile surface pipe step (after landing from a ptg hop, must exit straight in kDirs[ds-1]!)
                         for (int di = 0; di < 4; ++di) {
                             int d = kDirs[di];
-                            if (ds > 0 && d != kDirs[ds - 1]) continue;
+                            if (ds >= 1 && ds <= 4 && d != kDirs[ds - 1]) continue;
                             int nx = x + dxOf(d), ny = y + dyOf(d);
                             if (!pipeSafeAt(fn.id, nx, ny)) continue;
                             {
                                 bool onPath = false;
                                 int p = st;
                                 for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
-                                    int pid2 = p / 5;
+                                    int pid2 = p / 9;
                                     if (bx0 + (pid2 % bw) == nx && by0 + (pid2 / bw) == ny) { onPath = true; break; }
                                 }
                                 if (onPath) continue;
                             }
-                            int nst = idxB(nx, ny) * 5;
+                            int nst = idxB(nx, ny) * 9 + 5 + di;
                             int ng = gCost[st] + 10 + fluidHist[idxB(nx, ny)];
                             if (ng < gCost[nst]) {
                                 gCost[nst] = ng;
@@ -2854,13 +2859,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                             }
                         }
                         // pipe-to-ground hop: straight along entry direction (never on a terminal, fluid port, or after another ptg)
-                        if (!treeTiles.count({x, y}) && fluidPinOwner[id] < 0 && ds == 0 && parent[st] >= 0) {
-                            int pid = parent[st] / 5;
-                            int px = bx0 + (pid % bw), py = by0 + (pid / bw);
-                            int entryDx = x - px, entryDy = y - py;
-                            int d = entryDx == 1 ? Direction::East : entryDx == -1 ? Direction::West
-                                  : entryDy == 1 ? Direction::South : entryDy == -1 ? Direction::North : -1;
-                            if (d >= 0) {
+                        if (!treeTiles.count({x, y}) && fluidPinOwner[id] < 0 && ds >= 5) {
+                            int d = kDirs[ds - 5];
+                            {
                                 int dIdx = dirIndex(d);
                                 int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
                                 if (ptgTunnel[axis][id] < 0)
@@ -2878,12 +2879,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                         bool onPath = false;
                                         int p = st;
                                         for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
-                                            int pid2 = p / 5;
+                                            int pid2 = p / 9;
                                             if (bx0 + (pid2 % bw) == ex && by0 + (pid2 / bw) == ey) { onPath = true; break; }
                                         }
                                         if (onPath) continue;
                                     }
-                                    int est = idxB(ex, ey) * 5 + (dIdx + 1);
+                                    int est = idxB(ex, ey) * 9 + (dIdx + 1);
                                     int ng = gCost[st] + 10 * k + 18 + fluidHist[idxB(ex, ey)];
                                     if (ng < gCost[est]) {
                                         gCost[est] = ng;
@@ -2894,10 +2895,28 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                             }
                         }
                     }
-                    if (!found) { failedNet = fn.id; break; }
+                    if (!found) {
+                        if (synthDbg) {
+                            int seen = 0; for (int v : gCost) seen += v < INT_MAX / 4;
+                            std::cerr << "  fluid A* miss: term " << ti << "/" << terms.size() << " goal (" << gx << "," << gy << ") exp=" << exp
+                                      << " states=" << seen << " tree=" << treeTiles.size() << " attempt=" << attempt << "\n";
+                            for (int yy = gy - 4; yy <= gy + 6; ++yy) {
+                                std::cerr << "   ";
+                                for (int xx = gx - 4; xx <= gx + 4; ++xx) {
+                                    if (!inB(xx, yy)) { std::cerr << " #"; continue; }
+                                    int best = INT_MAX / 4, bd = -1;
+                                    for (int k = 0; k < 9; ++k) if (gCost[idxB(xx, yy) * 9 + k] < best) { best = gCost[idxB(xx, yy) * 9 + k]; bd = k; }
+                                    std::cerr << ' ' << (bd < 0 ? '.' : char('0' + bd));
+                                }
+                                std::cerr << '\n';
+                            }
+                        }
+                        failedNet = fn.id; break;
+                    }
 
                     path.clear();
-                    for (int cur = goalSt; cur >= 0; cur = parent[cur]) path.push_back(cur);
+                    for (int cur = goalSt; cur >= 0; cur = parent[cur])
+                        path.push_back(cur / 9 * 5 + (cur % 9 >= 1 && cur % 9 <= 4 ? cur % 9 : 0));
                     std::reverse(path.begin(), path.end());
                     if (!banOverlappingHop(path, bx0, by0, bw, banSpan)) break;
                     if (attempt >= 8) { failedNet = fn.id; break; }
@@ -2937,14 +2956,47 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             int fx0 = INT_MAX, fy0 = INT_MAX, fx1 = INT_MIN, fy1 = INT_MIN;
             for (const auto* ts : {&bad.sources, &bad.sinks})
                 for (const auto& [tx, ty] : *ts) { fx0 = std::min(fx0, tx); fy0 = std::min(fy0, ty); fx1 = std::max(fx1, tx); fy1 = std::max(fy1, ty); }
-            for (int yy = fy0 - 4; yy <= fy1 + 4; ++yy) {
+            std::vector<char> reach(gridSize, 0); // surface steps only, from every sink
+            std::vector<int> bfs;
+            for (const auto& [tx, ty] : bad.sinks) if (inB(tx, ty)) { reach[idxB(tx, ty)] = 1; bfs.push_back(idxB(tx, ty)); }
+            for (size_t qi = 0; qi < bfs.size(); ++qi) {
+                int x = bx0 + bfs[qi] % bw, y = by0 + bfs[qi] / bw;
+                for (int di = 0; di < 4; ++di) {
+                    int nx = x + dxOf(kDirs[di]), ny = y + dyOf(kDirs[di]);
+                    if (!inB(nx, ny) || reach[idxB(nx, ny)] || !pipeSafeAt(bad.id, nx, ny)) continue;
+                    reach[idxB(nx, ny)] = 1; bfs.push_back(idxB(nx, ny));
+                }
+            }
+            std::cerr << "  reach from sinks: " << bfs.size() << " tiles";
+            {   // with straight pipe-to-ground hops (no entry-direction rules)
+                std::vector<char> r2(gridSize, 0); std::vector<int> q2;
+                for (const auto& [tx, ty] : bad.sinks) if (inB(tx, ty)) { r2[idxB(tx, ty)] = 1; q2.push_back(idxB(tx, ty)); }
+                for (size_t qi = 0; qi < q2.size(); ++qi) {
+                    int x = bx0 + q2[qi] % bw, y = by0 + q2[qi] / bw;
+                    for (int di = 0; di < 4; ++di)
+                        for (int k = 1; k <= pipes.toGroundMax; ++k) {
+                            int nx = x + k * dxOf(kDirs[di]), ny = y + k * dyOf(kDirs[di]);
+                            if (!inB(nx, ny)) break;
+                            int axis = (kDirs[di] == Direction::East || kDirs[di] == Direction::West) ? 0 : 1;
+                            if (k > 1 && ptgTunnel[axis][idxB(x + (k - 1) * dxOf(kDirs[di]), y + (k - 1) * dyOf(kDirs[di]))] >= 0) break;
+                            if (r2[idxB(nx, ny)] || !pipeSafeAt(bad.id, nx, ny)) continue;
+                            r2[idxB(nx, ny)] = 1; q2.push_back(idxB(nx, ny));
+                        }
+                }
+                bool hit = false;
+                for (const auto& [tx, ty] : bad.sources) hit = hit || (inB(tx, ty) && r2[idxB(tx, ty)]);
+                std::cerr << ", with hops: " << q2.size() << (hit ? " (reaches a source)" : " (no source)") << "\n";
+            }
+            for (int yy = fy0 - 6; yy <= fy1 + 6; ++yy) {
                 for (int xx = fx0 - 6; xx <= fx1 + 6; ++xx) {
+                    if (inB(xx, yy) && reach[idxB(xx, yy)] && staticOcc[idxB(xx, yy)] == 0 && tileFluid[idxB(xx, yy)] < 0) { std::cerr << 'r'; continue; }
                     bool src = false, snk = false;
                     for (const auto& t : bad.sources) src = src || (t.first == xx && t.second == yy);
                     for (const auto& t : bad.sinks) snk = snk || (t.first == xx && t.second == yy);
-                    std::cerr << (src ? 'S' : snk ? 'G' : !inB(xx, yy) ? '#' : staticOcc[idxB(xx, yy)] == 1 ? 'M'
-                                  : staticOcc[idxB(xx, yy)] == 2 ? 'I' : staticOcc[idxB(xx, yy)] == 4 ? 'F'
-                                  : fluidPinOwner[idxB(xx, yy)] >= 0 ? 'P' : '.');
+                    const int q = inB(xx, yy) ? idxB(xx, yy) : -1;
+                    std::cerr << (src ? 'S' : snk ? 'G' : q < 0 ? '#' : staticOcc[q] == 1 ? 'M' : staticOcc[q] == 2 ? 'I'
+                                  : pipeOcc[q] == 5 ? 'b' : tileFluid[q] >= 0 ? char('a' + tileFluid[q] % 20)
+                                  : fluidPinOwner[q] >= 0 ? 'P' : pipeForbidden[q] ? 'x' : pipeOcc[q] ? char('0' + pipeOcc[q]) : '.');
                 }
                 std::cerr << '\n';
             }
@@ -3853,15 +3905,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             sourceOfImport[{ip.x, ip.y}] = {exps[curSrc].port.x, exps[curSrc].port.y};
 
             if (ep.fluid) {
-                // 4-neighbor A* with pipe-to-ground hops (state = id * 5 + ds); a path whose
+                // 4-neighbor A* with pipe-to-ground hops (state = id * 9 + ds, as in the in-cluster
+                // fluid search: ds 1..4 landed from a hop, 5..8 a surface pipe entered moving
+                // kDirs[ds-5], so a hop starts only on a pipe entered along it); a path whose
                 // hops overlap bans the offending span and searches again (banOverlappingHop).
                 std::vector<char> banSpan[2] = {std::vector<char>(hierGridSize, 0), std::vector<char>(hierGridSize, 0)};
                 std::vector<int> path;
                 for (int attempt = 0; ; ++attempt) {
-                std::vector<int> gCost(hierGridSize * 5, INT_MAX / 4), parent(hierGridSize * 5, -1);
+                std::vector<int> gCost(hierGridSize * 9, INT_MAX / 4), parent(hierGridSize * 9, -1);
                 using QItem = std::pair<int, int>;
                 std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
-                int sSt = board.at(sx, sy) * 5;
+                int sSt = board.at(sx, sy) * 9;
                 gCost[sSt] = 0;
                 pq.push({10 * (std::abs(gx - sx) + std::abs(gy - sy)), sSt});
                 // A further consumer branches off the nearest plain pipe this fluid
@@ -3877,17 +3931,18 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             const int tid = board.at(tx, ty);
                             if (seed[tid]) continue;
                             seed[tid] = 1;
-                            gCost[tid * 5] = 0;
-                            pq.push({10 * (std::abs(gx - tx) + std::abs(gy - ty)), tid * 5});
+                            gCost[tid * 9] = 0;
+                            pq.push({10 * (std::abs(gx - tx) + std::abs(gy - ty)), tid * 9});
                         }
                     }
-                int goalSt = board.at(gx, gy) * 5;
+                const int goalId = board.at(gx, gy);
+                int goalSt = -1;
                 bool found = false;
                 int exp = 0;
                 while (!pq.empty() && exp < 400000) {
                     auto [f, st] = pq.top(); pq.pop();
-                    if (st == goalSt) { found = true; break; }
-                    int id = st / 5, ds = st % 5;
+                    if (st / 9 == goalId) { found = true; goalSt = st; break; }
+                    int id = st / 9, ds = st % 9;
                     int x = board.x0 + (id % board.w), y = board.y0 + (id / board.w);
                     if (f - 10 * (std::abs(gx - x) + std::abs(gy - y)) > gCost[st]) continue;
                     ++exp;
@@ -3928,30 +3983,27 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     };
                     for (int di = 0; di < 4; ++di) {
                         int d = fbpg::kDirs[di];
-                        if (ds > 0 && d != fbpg::kDirs[ds - 1]) continue;
+                        if (ds >= 1 && ds <= 4 && d != fbpg::kDirs[ds - 1]) continue;
                         int nx = x + fbpg::dxOf(d), ny = y + fbpg::dyOf(d);
                         if (!okPipe(nx, ny)) continue;
                         {
                             bool onPath = false;
                             int p = st;
                             for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
-                                int pid2 = p / 5;
+                                int pid2 = p / 9;
                                 if (board.x0 + (pid2 % board.w) == nx && board.y0 + (pid2 / board.w) == ny) { onPath = true; break; }
                             }
                             if (onPath) continue;
                         }
-                        int nst = board.at(nx, ny) * 5;
+                        int nst = board.at(nx, ny) * 9 + 5 + di;
                         int ng = gCost[st] + 10 + hierHist[board.at(nx, ny)];
                         if (ng < gCost[nst]) {
                             gCost[nst] = ng; parent[nst] = st;
                             pq.push({ng + 10 * (std::abs(gx - nx) + std::abs(gy - ny)), nst});
                         }
                     }
-                    if (!(x == sx && y == sy) && ds == 0 && parent[st] >= 0) {
-                        int pid = parent[st] / 5;
-                        int px = board.x0 + (pid % board.w), py = board.y0 + (pid / board.w);
-                        int d = (x - px == 1) ? Direction::East : (x - px == -1) ? Direction::West
-                              : (y - py == 1) ? Direction::South : Direction::North;
+                    if (!(x == sx && y == sy) && ds >= 5) {
+                        int d = fbpg::kDirs[ds - 5];
                         int dIdx = fbpg::dirIndex(d);
                         int axis = (d == Direction::East || d == Direction::West) ? 0 : 1;
                         if (hierPipeTunnel[axis][board.at(x, y)] < 0)
@@ -3971,12 +4023,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 bool onPath = false;
                                 int p = st;
                                 for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
-                                    int pid2 = p / 5;
+                                    int pid2 = p / 9;
                                     if (board.x0 + (pid2 % board.w) == ex && board.y0 + (pid2 / board.w) == ey) { onPath = true; break; }
                                 }
                                 if (onPath) continue;
                             }
-                            int est = board.at(ex, ey) * 5 + (dIdx + 1);
+                            int est = board.at(ex, ey) * 9 + (dIdx + 1);
                             int ng = gCost[st] + 10 * k + 18 + hierHist[board.at(ex, ey)];
                             if (ng < gCost[est]) {
                                 gCost[est] = ng; parent[est] = st;
@@ -4017,7 +4069,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     return failAt(item, "inter_cluster_route_fail");
                 }
                 path.clear();
-                for (int cur = goalSt; cur >= 0; cur = parent[cur]) path.push_back(cur);
+                for (int cur = goalSt; cur >= 0; cur = parent[cur])
+                    path.push_back(cur / 9 * 5 + (cur % 9 >= 1 && cur % 9 <= 4 ? cur % 9 : 0));
                 std::reverse(path.begin(), path.end());
                 if (!banOverlappingHop(path, board.x0, board.y0, board.w, banSpan)) break;
                 if (attempt >= 8) return failAt(item, "inter_cluster_route_fail");
