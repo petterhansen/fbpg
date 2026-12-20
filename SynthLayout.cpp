@@ -1372,9 +1372,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // output is written off, so a link is made only while the other producers
     // can still cover everything else.
     std::map<std::string, double> sumOut, sumIn;
-    for (int i = 0; i < N; ++i) {
-        sumOut[macros[i].stage->itemId] += macros[i].remOut;
-        for (const auto& [it, r] : macros[i].remIn) sumIn[it] += r;
+    {
+        std::map<std::string, double> out0, in0;
+        for (int i = 0; i < N; ++i) {
+            sumOut[macros[i].stage->itemId] += macros[i].remOut;
+            out0[macros[i].stage->itemId] += macros[i].outRate;
+            for (const auto& [it, r] : macros[i].remIn) sumIn[it] += r;
+            for (const auto& [it, r] : macros[i].inRate) in0[it] += r;
+        }
+        // What the cluster exports must stay on belts too.
+        if (io)
+            for (const auto& it : io->exports) sumIn[it] += std::max(0.0, out0[it] - in0[it]);
     }
     std::vector<char> dedicated(N, 0);
     for (int p = 0; p < N; ++p) {
@@ -3210,19 +3218,73 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     // ---- Hierarchical 2D Cluster Synthesis (for 37..2000 machine chains) -----
     constexpr int kMaxClusterMach = 28;
+    // A stage too large for one cluster is split into parts that each make at
+    // most one belt of its item, every part a cluster of its own: one cluster
+    // past kMaxSynthMachines was laid out densely, which carries an item on one
+    // belt row however much of it there is (copper plate at 500/s on a 90/s belt).
+    std::vector<ProductionStage> parts;
+    std::vector<int> partCounts;
+    {
+        const bool space = settings.surface == Surface::Space;
+        const double maxBeltSpeed = !settings.maxBelt.empty() ? getBeltSpeed(settings.maxBelt) : 0.0;
+        double fastest = 0.0;
+        for (const auto& item : m_data["items"]) {
+            if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
+            const std::string name = stripPrefix(item.value("id", ""));
+            const double speed = item["belt"]["speed"].get<double>();
+            if (name.find("transport-belt") == std::string::npos) continue;
+            if (space ? name != "se-space-transport-belt" : (name.find("space") != std::string::npos || (maxBeltSpeed > 0.0 && speed > maxBeltSpeed + 1e-9))) continue;
+            fastest = std::max(fastest, speed);
+        }
+        const double cap = (fastest > 0.0 ? fastest : 15.0) * 0.95; // as a cluster fills its belts
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const ProductionStage& st = stages[i];
+            // The most of one solid item the stage moves: its output, or an input.
+            double busiest = isFluid(st.itemId) ? 0.0 : st.targetRate;
+            auto rit0 = m_recipes.find(st.recipeId);
+            if (rit0 != m_recipes.end() && rit0->second.contains("in") && rit0->second.contains("out")) {
+                const auto& r = rit0->second;
+                double made = 0.0;
+                if (r["out"].contains(st.itemId)) made = r["out"][st.itemId].get<double>();
+                if (made > 1e-9) {
+                    const double crafts = st.targetRate / made;
+                    for (auto el = r["in"].begin(); el != r["in"].end(); ++el)
+                        if (!isFluid(el.key())) busiest = std::max(busiest, crafts * el.value().get<double>());
+                }
+            }
+            int k = 1;
+            if (stageCounts[i] >= 2 && busiest > cap)
+                k = std::min(stageCounts[i], static_cast<int>(std::ceil(busiest / cap - 1e-9)));
+            for (int j = 0; j < k; ++j) {
+                ProductionStage part = st;
+                part.targetRate = st.targetRate / k;
+                part.machinesExact = st.machinesExact / k;
+                int c = stageCounts[i];
+                if (k > 1) {
+                    auto rit = m_recipes.find(part.recipeId);
+                    MachineInfo mi;
+                    c = std::max(0, computeStageMachines(part, rit->second, machineSelections, settings, mi));
+                }
+                parts.push_back(std::move(part));
+                partCounts.push_back(c);
+            }
+        }
+    }
     std::vector<std::vector<ProductionStage>> clusters;
-    std::vector<int> clusterOfStage(stages.size(), 0);
     {
         int curMach = 0;
         clusters.emplace_back();
-        for (size_t i = 0; i < stages.size(); ++i) {
-            if (!clusters.back().empty() && curMach + stageCounts[i] > kMaxClusterMach) {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            // A part of a split stage is a cluster of its own.
+            const bool split = (i > 0 && parts[i - 1].itemId == parts[i].itemId && parts[i - 1].recipeId == parts[i].recipeId) ||
+                               (i + 1 < parts.size() && parts[i + 1].itemId == parts[i].itemId && parts[i + 1].recipeId == parts[i].recipeId);
+            if (!clusters.back().empty() && (split || curMach + partCounts[i] > kMaxClusterMach)) {
                 clusters.emplace_back();
                 curMach = 0;
             }
-            clusterOfStage[i] = static_cast<int>(clusters.size()) - 1;
-            clusters.back().push_back(stages[i]);
-            curMach += stageCounts[i];
+            clusters.back().push_back(parts[i]);
+            curMach += partCounts[i];
+            if (split) curMach = kMaxClusterMach + 1; // nothing joins it
         }
     }
     if (clusters.size() <= 1) return synthLayoutCore(stages, machineSelections, settings, nullptr, true);
@@ -3231,9 +3293,10 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     // Compute StripIO for each cluster (what it must import from earlier clusters
     // and export to later clusters).
     std::vector<StripIO> ios(nClust);
-    std::unordered_map<std::string, int> producerCluster;
+    std::unordered_map<std::string, int> producerCluster; // the last one, for a split stage
+    std::unordered_map<std::string, std::vector<int>> producerClusters;
     for (int ci = 0; ci < nClust; ++ci) {
-        for (const auto& st : clusters[ci]) producerCluster[st.itemId] = ci;
+        for (const auto& st : clusters[ci]) { producerCluster[st.itemId] = ci; producerClusters[st.itemId].push_back(ci); }
     }
     for (int ci = 0; ci < nClust; ++ci) {
         ios[ci].bottom = (ci == 0);
@@ -3242,11 +3305,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (rit == m_recipes.end() || !rit->second.contains("in")) continue;
             for (auto el = rit->second["in"].begin(); el != rit->second["in"].end(); ++el) {
                 const std::string& ing = el.key();
-                auto pit = producerCluster.find(ing);
-                if (pit != producerCluster.end() && pit->second < ci) {
-                    ios[ci].imports.insert(ing);
-                    ios[pit->second].exports.insert(ing);
-                }
+                auto pit = producerClusters.find(ing);
+                if (pit == producerClusters.end()) continue;
+                for (int pc : pit->second)
+                    if (pc < ci) {
+                        ios[ci].imports.insert(ing);
+                        ios[pc].exports.insert(ing);
+                    }
             }
         }
         for (const auto& imp : ios[ci].imports) ios[ci].importOrder.push_back(imp);
@@ -3334,13 +3399,15 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     for (int ci = 0; ci < nClust; ++ci)
         for (const auto& p : blocks[ci].info.ports) {
             if (!p.import) continue;
-            auto pit = producerCluster.find(p.item);
-            if (pit == producerCluster.end() || pit->second == ci) continue;
-            const int pc = pit->second;
-            Link l{ci, pc, p.x - blocks[ci].x0, p.y - blocks[ci].y0, {}};
-            for (const auto& q : blocks[pc].info.ports)
-                if (!q.import && q.item == p.item) l.bs.push_back({q.x - blocks[pc].x0, q.y - blocks[pc].y0});
-            if (!l.bs.empty()) links.push_back(std::move(l));
+            auto pit = producerClusters.find(p.item);
+            if (pit == producerClusters.end()) continue;
+            for (int pc : pit->second) {
+                if (pc == ci) continue;
+                Link l{ci, pc, p.x - blocks[ci].x0, p.y - blocks[ci].y0, {}};
+                for (const auto& q : blocks[pc].info.ports)
+                    if (!q.import && q.item == p.item) l.bs.push_back({q.x - blocks[pc].x0, q.y - blocks[pc].y0});
+                if (!l.bs.empty()) links.push_back(std::move(l));
+            }
         }
     // Weight of a link tile against a tile of bounding area. On the sample's
     // hierarchical targets 2 gave fewer entities (-2.5%), a smaller footprint (-1.5%)
@@ -4263,9 +4330,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 if (k != connOfExport.end()) target = k->second;
             }
             if (target < 0) { // fluids (one network) or no recorded route: the producer's connection
-                auto pit = producerCluster.find(c.itemId);
-                if (pit == producerCluster.end()) continue;
-                auto ec = exportConnIdx.find({pit->second, c.itemId});
+                // The cluster of the export the route came from (a split stage has several).
+                int pc = -1;
+                if (src != sourceOfImport.end())
+                    for (const auto& gp : exportsList)
+                        if (gp.port.x == src->second.first && gp.port.y == src->second.second) pc = gp.cluster;
+                if (pc < 0) {
+                    auto pit = producerCluster.find(c.itemId);
+                    if (pit == producerCluster.end()) continue;
+                    pc = pit->second;
+                }
+                auto ec = exportConnIdx.find({pc, c.itemId});
                 if (ec == exportConnIdx.end()) continue;
                 target = ec->second;
             }
