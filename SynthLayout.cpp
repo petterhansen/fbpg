@@ -1736,8 +1736,13 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     int extYCursor = 0;
     int expYCursor = 0;
     for (auto& net : nets) {
+        double hint = 0.0; // a split stage's part: its export belt carries the whole stage
+        if (io && net.itemB.empty() && !net.external) {
+            auto er = io->exportRate.find(net.item);
+            if (er != io->exportRate.end() && io->exports.count(net.item)) hint = er->second;
+        }
         net.tier = !net.itemB.empty() ? pickTier(std::max(net.rateA, net.rateB) * 2.0)
-                                      : pickTier(net.external ? net.totalRate : net.totalRate * 2.0);
+                                      : pickTier(net.external ? net.totalRate : std::max(net.totalRate, hint) * 2.0);
         if (net.external && !net.consPins.empty() && !net.itemB.empty()) {
             // 3-tile vertical T-merge on West margin: (ex,ey-1) South -> (ex,ey) East <- (ex,ey+1) North
             int avgY = 0;
@@ -3295,6 +3300,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     // belt row however much of it there is (copper plate at 500/s on a 90/s belt).
     std::vector<ProductionStage> parts;
     std::vector<int> partCounts;
+    std::unordered_map<std::string, double> mergedRate; // item -> whole stage's rate, parts merge
     {
         const bool space = settings.surface == Surface::Space;
         const double maxBeltSpeed = !settings.maxBelt.empty() ? getBeltSpeed(settings.maxBelt) : 0.0;
@@ -3326,6 +3332,18 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             int k = 1;
             if (stageCounts[i] >= 2 && busiest > cap)
                 k = std::min(stageCounts[i], static_cast<int>(std::ceil(busiest / cap - 1e-9)));
+            // A fluid stage carries no belt to fill, but one cluster of all its machines
+            // stands as a tower (hydrogen at 1700/s: 90 electrolysers, 865 tiles tall) and its
+            // pipe outgrows what a pipe network carries. Its parts' exports join one pipe.
+            if (isFluid(st.itemId) && i + 1 < stages.size() && stageCounts[i] > kMaxClusterMach)
+                k = std::max(k, (stageCounts[i] + kMaxClusterMach - 1) / kMaxClusterMach);
+            // So does a solid stage below one belt (engine units at 40/s: 320 machines in
+            // one 967-tile column). Its parts leave on belts that merge into the first
+            // one, which is laid for the whole stage (StripIO::exportRate).
+            if (!isFluid(st.itemId) && k == 1 && i + 1 < stages.size() && stageCounts[i] > kMaxClusterMach) {
+                k = (stageCounts[i] + kMaxClusterMach - 1) / kMaxClusterMach;
+                mergedRate[st.itemId] = st.targetRate;
+            }
             for (int j = 0; j < k; ++j) {
                 ProductionStage part = st;
                 part.targetRate = st.targetRate / k;
@@ -3387,6 +3405,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         }
         for (const auto& imp : ios[ci].imports) ios[ci].importOrder.push_back(imp);
     }
+    for (const auto& [it, rate] : mergedRate)
+        for (int pc : producerClusters[it])
+            if (ios[pc].exports.count(it)) ios[pc].exportRate[it] = rate;
 
     // Synthesize each cluster (2D Mode 4 first, per-cluster Mode 2 fallback if too tall/dense).
     struct ClusterBlock {
@@ -3438,6 +3459,14 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         for (const auto& p : li.ports) {
             cb.x0 = std::min(cb.x0, p.x); cb.y0 = std::min(cb.y0, p.y);
             cb.x1 = std::max(cb.x1, p.x + 1); cb.y1 = std::max(cb.y1, p.y + 1);
+        }
+        if (std::getenv("FBPG_SYNTH_DEBUG")) {
+            int nm = 0;
+            for (const auto& f : li.footprints) nm += f[2] >= 2 && f[3] >= 2;
+            std::cerr << "HIER_CLUSTER " << ci << " " << cb.w() << "x" << cb.h() << " machines~" << nm << " "
+                      << (li.layoutBadge.empty() ? std::string("mode2") : li.layoutBadge) << " :";
+            for (const auto& st : clusters[ci]) std::cerr << " " << st.itemId << "@" << st.targetRate;
+            std::cerr << "\n";
         }
         cb.info = std::move(li);
         totalArea += static_cast<double>(cb.w()) * cb.h();
@@ -3628,6 +3657,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 if (t.first == gp.port.x - 1 && t.second == gp.port.y) connOfExport[{gp.port.x, gp.port.y}] = static_cast<int>(k);
         }
     std::map<std::pair<int, int>, std::pair<int, int>> sourceOfImport; // import port -> export port feeding it
+    std::set<std::pair<int, int>> mergedExports; // export ports merged into another belt
 
     // ---- Inter-Cluster PathFinder Routing (Belts & Pipes) --------------------
     const int margin = 10;
@@ -3788,6 +3818,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     const std::vector<int> snapPipeTunnel[2] = {hierPipeTunnel[0], hierPipeTunnel[1]};
     const std::vector<unsigned> snapTunnelUg[2] = {hierTunnelUg[0], hierTunnelUg[1]};
     const auto snapSourceOfImport = sourceOfImport;
+    const auto snapMergedExports = mergedExports;
     auto routeAllItems = [&]() -> const char* {
     for (const std::string& item : routeOrder) {
         const auto& imps = impsByItem.at(item);
@@ -3813,13 +3844,67 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         }
         struct BeltNode { int x, y, dir; size_t entIdx; int src; }; // src: index in exps of the belt's export
         std::vector<BeltNode> placedStraight;
-        for (size_t ii = 0; ii < sortedImps.size(); ++ii) {
-            const LayoutPort& ep = exps[std::min(ii, exps.size() - 1)].port;
-            const LayoutPort& ip = sortedImps[ii].port;
-            int curSrc = static_cast<int>(std::min(ii, exps.size() - 1));
+        // A fluid's further exports (the parts of a split stage) join the pipe its
+        // imports already have: one more route each, from that pipe to the export.
+        // A solid stage split by machine count merges its further exports into a
+        // belt already carrying the item, through a splitter (mergedRate).
+        const bool beltMerge = !exps[0].port.fluid && mergedRate.count(item) && exps.size() > sortedImps.size();
+        const size_t nRoutes = exps[0].port.fluid ? sortedImps.size() + exps.size() - 1
+                             : beltMerge          ? exps.size() : sortedImps.size();
+        for (size_t ii = 0; ii < nRoutes; ++ii) {
+            const bool extraExp = ii >= sortedImps.size();
+            const size_t ei = !extraExp ? std::min(ii, exps.size() - 1) : exps[0].port.fluid ? ii - sortedImps.size() + 1 : ii;
+            const LayoutPort& ep = exps[ei].port;
+            const LayoutPort& ip = extraExp ? sortedImps.back().port : sortedImps[ii].port;
+            int curSrc = static_cast<int>(ei);
             int sx = ep.x, sy = ep.y, startDir = findDirAt(ep.x, ep.y, Direction::East);
             bool startOccupied = (board.f(sx, sy) & fbpg::RouterBoard::Occupied) != 0;
-            if (ii >= exps.size() && !ep.fluid) {
+            int mergeGx = 0, mergeGy = 0, goalDir = Direction::East;
+            if (extraExp && !ep.fluid) {
+                // The splitter sits on a straight trunk tile and the tile beside it; the
+                // route arrives behind that side tile, heading along the trunk. The side
+                // output leads nowhere, so everything leaves on the trunk.
+                int best = -1, bestD = INT_MAX, bestTx = 0, bestTy = 0;
+                for (size_t bi = 0; bi < placedStraight.size(); ++bi) {
+                    const BeltNode& bn = placedStraight[bi];
+                    const int fx = fbpg::dxOf(bn.dir), fy = fbpg::dyOf(bn.dir);
+                    for (int side : {-1, 1}) {
+                        const int tx = bn.x + side * fy, ty = bn.y + side * fx; // beside the trunk
+                        const int bx = tx - fx, by = ty - fy;                   // behind that
+                        if (!board.in(bx, by) || !board.in(tx + fx, ty + fy)) continue;
+                        if (board.f(tx, ty) != 0 || board.f(bx, by) != 0) continue;
+                        if (allPortTiles.count({tx, ty}) || allPortTiles.count({bx, by})) continue;
+                        if (reservedApproach.count({tx, ty}) || reservedApproach.count({bx, by})) continue;
+                        const int d = std::abs(bx - ep.x) + std::abs(by - ep.y);
+                        if (d < bestD) { bestD = d; best = static_cast<int>(bi); bestTx = tx; bestTy = ty; }
+                    }
+                }
+                if (best < 0) {
+                    if (synthDbg) {
+                        int east = 0;
+                        for (const auto& bn : placedStraight) east += bn.dir == Direction::East;
+                        std::cerr << "HIER_NO_MERGE: " << item << " exps=" << exps.size() << " imps=" << sortedImps.size()
+                                  << " straight=" << placedStraight.size() << " east=" << east << "\n";
+                    }
+                    return failAt(item, "no_merge_splitter");
+                }
+                const BeltNode bn = placedStraight[best];
+                const LayoutPort& trunk = exps[bn.src].port;
+                std::string splName = trunk.belt.empty() ? "splitter" : trunk.belt;
+                size_t p = splName.find("transport-belt");
+                if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
+                BlueprintEntity& se = combined.entities[bn.entIdx];
+                se.name = splName;
+                se.x = (bn.x + bestTx) / 2.0 + 0.5;
+                se.y = (bn.y + bestTy) / 2.0 + 0.5;
+                combined.footprints[bn.entIdx] = {std::min(bn.x, bestTx), std::min(bn.y, bestTy),
+                                                  bn.x == bestTx ? 1 : 2, bn.y == bestTy ? 1 : 2};
+                board.addEntity(se, combined.footprints[bn.entIdx]);
+                placedStraight.erase(placedStraight.begin() + best);
+                mergeGx = bestTx - fbpg::dxOf(bn.dir); mergeGy = bestTy - fbpg::dyOf(bn.dir);
+                goalDir = bn.dir;
+                mergedExports.insert({ep.x, ep.y});
+            } else if (ii >= exps.size() && !ep.fluid) {
                 bool branched = false;
                 for (size_t bi = 0; bi < placedStraight.size() && !branched; ++bi) {
                     const BeltNode& bn = placedStraight[bi];
@@ -3897,12 +3982,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     return failAt(item, "no_splitter_branch");
                 }
             } else if (ii > 0 && ep.fluid) {
-                sx = sortedImps[ii - 1].port.x;
-                sy = sortedImps[ii - 1].port.y;
+                sx = sortedImps[std::min(ii, sortedImps.size()) - 1].port.x;
+                sy = sortedImps[std::min(ii, sortedImps.size()) - 1].port.y;
             }
-            const int gx = ip.x, gy = ip.y;
+            const int gx = !extraExp ? ip.x : ep.fluid ? ep.x : mergeGx, gy = !extraExp ? ip.y : ep.fluid ? ep.y : mergeGy;
             failSx = sx; failSy = sy; failGx = gx; failGy = gy;
-            sourceOfImport[{ip.x, ip.y}] = {exps[curSrc].port.x, exps[curSrc].port.y};
+            if (!extraExp) sourceOfImport[{ip.x, ip.y}] = {exps[curSrc].port.x, exps[curSrc].port.y};
 
             if (ep.fluid) {
                 // 4-neighbor A* with pipe-to-ground hops (state = id * 9 + ds, as in the in-cluster
@@ -4165,7 +4250,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     auto [f, s] = pq.top(); pq.pop();
                     int isH = s & 1, di = (s >> 1) & 3, cell = s >> 3;
                     int x = board.x0 + (cell % board.w), y = board.y0 + (cell / board.w);
-                    if (x == gx && y == gy && !isH && fbpg::kDirs[di] != Direction::West) {
+                    if (x == gx && y == gy && !isH && fbpg::kDirs[di] != fbpg::opposite(goalDir)) {
                         bestGoalS = s; found = true; break;
                     }
                     const int gS = gCostOf(s);
@@ -4184,7 +4269,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         if (!isEnd && resvAt[board.at(nx, ny)] && *resvAt[board.at(nx, ny)] != item) continue;
                         if (board.f(nx, ny) & (fbpg::RouterBoard::Occupied | fbpg::RouterBoard::FedInto | fbpg::RouterBoard::Grabbed))
                             continue;
-                        if (nx == gx && ny == gy && nd == Direction::West) continue;
+                        if (nx == gx && ny == gy && nd == fbpg::opposite(goalDir)) continue;
                         if (hierWin) {
                             bool onPath = false;
                             int p = s;
@@ -4288,7 +4373,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 for (size_t k = 0; k < rev.size(); ++k) {
                     if (board.f(rev[k].x, rev[k].y) & fbpg::RouterBoard::Occupied) continue;
                     bool isEnd = (k + 1 == rev.size());
-                    int d = isEnd ? Direction::East : rev[k + 1].dir;
+                    int d = isEnd ? goalDir : rev[k + 1].dir;
                     BlueprintEntity be;
                     be.x = rev[k].x + 0.5; be.y = rev[k].y + 0.5; be.direction = d;
                     if (!isEnd && rev[k + 1].h) {
@@ -4328,12 +4413,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             hierPipeFluid = snapPipeFluid;
             for (int a = 0; a < 2; ++a) { hierPipeTunnel[a] = snapPipeTunnel[a]; hierTunnelUg[a] = snapTunnelUg[a]; }
             sourceOfImport = snapSourceOfImport;
+            mergedExports = snapMergedExports;
             hierPipeRoutes.clear();
             curFluidId = 0;
         }
         hierWhy = routeAllItems();
         if (!hierWhy) break;
-        if (std::string(hierWhy) != "inter_cluster_route_fail" && std::string(hierWhy) != "no_splitter_branch") break;
+        if (std::string(hierWhy) != "inter_cluster_route_fail" && std::string(hierWhy) != "no_splitter_branch" && std::string(hierWhy) != "no_merge_splitter") break;
         if (synthDbg) std::cerr << "HIER_PASS " << pass << " failed at " << hierFail.item << std::endl;
         // Tiles this pass's earlier routes took near the failed route get dearer.
         const int m = 8;
@@ -4373,6 +4459,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     {
         std::set<std::pair<int, int>> used;
         for (const auto& [ip, ep] : sourceOfImport) used.insert(ep);
+        used.insert(mergedExports.begin(), mergedExports.end());
         std::map<std::string, int> stranded;
         for (const auto& gp : exportsList)
             if (!gp.port.fluid && !used.count({gp.port.x, gp.port.y})) {

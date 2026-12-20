@@ -251,6 +251,9 @@ struct StripIO {
     // Imports top to bottom as the strip above exports them: rows in the same
     // order let the transfers run side by side without crossing.
     std::vector<std::string> importOrder;
+    // Items/s an export belt must carry beyond the strip's own output: one part of a
+    // stage split by machine count leaves on the belt the other parts merge onto.
+    std::unordered_map<std::string, double> exportRate;
 };
 
 // Train stations (GlobalSettings::trainStations): one wagon group per input

@@ -2256,6 +2256,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             double out = 0.0;
             for (const auto& b : blocks)
                 if (b.solidOutput && b.stage->itemId == row.item) out += b.outputRate;
+            auto er = io->exportRate.find(row.item); // a split stage's part carries the whole stage
+            if (er != io->exportRate.end()) out = std::max(out, er->second);
             row.needSpeed = row.external ? std::max(row.needSpeed, tiers.back().speed) : std::max(row.needSpeed, 2.0 * out);
             row.tier = pickTier(row.needSpeed);
         }
