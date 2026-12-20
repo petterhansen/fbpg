@@ -620,11 +620,41 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // its neighbours; a producer gives only to its neighbours (a belt inserter on it
     // would race them), so its spare output is written off. A cell is linked whole
     // or not at all: no consumer gets the item from a link and a belt at once.
-    // Machines with fluid connections stay out (the link side could be a port).
-    struct CellLink { int p, c; double flow; };
-    struct Cell { std::string item; std::vector<int> members; std::vector<int> offX; std::vector<CellLink> links; int w = 0, h = 0; };
+    // A machine with fluid connections joins only in an orientation that keeps
+    // every fluid box it uses reachable from the north or south: the row's link
+    // sides (east, west) stay free of ports.
+    // Rows of several stages: a row for one item may continue from an end
+    // machine of an existing row that makes or uses that item (cable -> circuit).
+    struct CellLink { int p, c; double flow; std::string item; };
+    struct CellRole { int m; std::string item; }; // m takes or gives item only through links
+    struct Cell { std::vector<int> members; std::vector<int> offX; std::vector<CellLink> links; std::vector<CellRole> roles; int w = 0, h = 0; };
+    const int kMaxRowMembers = 5; // measured: 5 beats 8, 12 and 20 on footprint
     std::vector<Cell> cells;
     std::vector<int> cellOf(N, -1);
+    // Every used fluid box has a connection facing north or south in this orientation.
+    auto nsOrient = [&](const Macro& m, int d, bool mir) {
+        for (const auto& box : m.fluidBoxes) {
+            if (!box.used) continue;
+            bool any = false;
+            for (const auto& c : box.conns) {
+                int cd = c.dir;
+                if (mir && (cd == Direction::East || cd == Direction::West)) cd = (cd + 8) % 16;
+                cd = (cd + 4 * (d / 4)) % 16;
+                any = any || cd == Direction::North || cd == Direction::South;
+            }
+            if (!any) return false;
+        }
+        return true;
+    };
+    auto rowOk = [&](int i) {
+        const Macro& m = macros[i];
+        if (!m.hasFluids) return true;
+        for (int d : {0, 4, 8, 12}) {
+            if (m.w != m.h && (d == 4 || d == 12)) continue;
+            for (bool mir : {false, true}) if (nsOrient(m, d, mir)) return true;
+        }
+        return false;
+    };
     {
         std::map<std::string, std::pair<std::vector<int>, std::vector<int>>> cand; // item -> (producers, consumers)
         std::map<std::string, double> totOut, totIn, totMax;
@@ -633,12 +663,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (!isFluid(it) && macros[i].outRate > 1e-6) {
                 totOut[it] += macros[i].outRate;
                 totMax[it] += producerMax(i);
-                if (!macros[i].hasFluids) cand[it].first.push_back(i);
+                if (rowOk(i)) cand[it].first.push_back(i);
             }
             for (const auto& [in, r] : macros[i].inRate) {
                 if (isFluid(in) || r <= 1e-6) continue;
                 totIn[in] += r;
-                if (!macros[i].hasFluids) cand[in].second.push_back(i);
+                if (rowOk(i)) cand[in].second.push_back(i);
             }
         }
         for (auto& [item, pc] : cand) {
@@ -684,32 +714,66 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             // each up to its machine and its one inserter.
             const double pMax = producerMax(prods[0]);
             double restOut = totMax[item], restIn = totIn[item] + std::max(0.0, totOut[item] - totIn[item]);
+            // Can row machine m take this chain's role (P or C) for the item?
+            auto fits = [&](int m, bool isP) {
+                for (const auto& r : cells[cellOf[m]].roles) if (r.m == m && r.item == item) return false;
+                if (isP) return macros[m].stage->itemId == item && std::abs(macros[m].outRate - pr) <= 1e-6 * std::max(1.0, pr);
+                auto it = macros[m].inRate.find(item);
+                return it != macros[m].inRate.end() && std::abs(it->second - cr) <= 1e-6 * std::max(1.0, cr);
+            };
             while (true) {
+                // Continue an existing row where one of its end machines fits.
+                int attRow = -1;
+                bool atEnd = false;
+                for (int r = 0; r < static_cast<int>(cells.size()) && attRow < 0; ++r) {
+                    if (static_cast<int>(cells[r].members.size() + best.isP.size()) - 1 > kMaxRowMembers) continue;
+                    if (fits(cells[r].members.back(), best.isP.front())) { attRow = r; atEnd = true; }
+                    else if (fits(cells[r].members.front(), best.isP.back())) { attRow = r; atEnd = false; }
+                }
+                const int attM = attRow < 0 ? -1 : (atEnd ? cells[attRow].members.back() : cells[attRow].members.front());
+                const bool attP = attRow >= 0 && (atEnd ? best.isP.front() : best.isP.back());
+                const int needP = best.a - (attRow >= 0 && attP ? 1 : 0), needC = best.b - (attRow >= 0 && !attP ? 1 : 0);
                 while (ip < prods.size() && cellOf[prods[ip]] >= 0) ++ip;
                 while (ic < conss.size() && cellOf[conss[ic]] >= 0) ++ic;
                 std::vector<int> fp, fc;
-                for (size_t k = ip; k < prods.size() && static_cast<int>(fp.size()) < best.a; ++k) if (cellOf[prods[k]] < 0) fp.push_back(prods[k]);
-                for (size_t k = ic; k < conss.size() && static_cast<int>(fc.size()) < best.b; ++k)
+                for (size_t k = ip; k < prods.size() && static_cast<int>(fp.size()) < needP; ++k) if (cellOf[prods[k]] < 0) fp.push_back(prods[k]);
+                for (size_t k = ic; k < conss.size() && static_cast<int>(fc.size()) < needC; ++k)
                     if (cellOf[conss[k]] < 0 && std::find(fp.begin(), fp.end(), conss[k]) == fp.end()) fc.push_back(conss[k]);
-                if (static_cast<int>(fp.size()) < best.a || static_cast<int>(fc.size()) < best.b) break;
+                if (static_cast<int>(fp.size()) < needP || static_cast<int>(fc.size()) < needC) break;
                 // The machines left on belts must still cover the rest.
                 if (restOut - best.a * pMax + 1e-6 < restIn - best.b * cr) break;
-                Cell cell;
-                cell.item = item;
+                // The chain in order, the attached machine at its end.
+                std::vector<int> chain;
                 size_t kp = 0, kc = 0;
-                int x = 0;
-                for (bool isP : best.isP) {
-                    const int mi = isP ? fp[kp++] : fc[kc++];
-                    cell.members.push_back(mi);
-                    cell.offX.push_back(x);
-                    x += macros[mi].w + 1;
-                    cell.h = std::max(cell.h, macros[mi].h);
-                    cellOf[mi] = static_cast<int>(cells.size());
+                for (size_t k = 0; k < best.isP.size(); ++k) {
+                    const bool isAtt = attRow >= 0 && (atEnd ? k == 0 : k + 1 == best.isP.size());
+                    chain.push_back(isAtt ? attM : (best.isP[k] ? fp[kp++] : fc[kc++]));
                 }
-                cell.w = x - 1;
-                for (const auto& l : best.links) cell.links.push_back({cell.members[l.p], cell.members[l.c], l.flow});
+                const int ci = attRow >= 0 ? attRow : static_cast<int>(cells.size());
+                if (attRow < 0) cells.emplace_back();
+                Cell& cell = cells[ci];
+                std::vector<int> fresh;
+                for (int mi : chain) if (mi != attM) fresh.push_back(mi);
+                if (attRow < 0 || atEnd) {
+                    int x = cell.members.empty() ? 0 : cell.w + 1;
+                    for (int mi : fresh) { cell.members.push_back(mi); cell.offX.push_back(x); x += macros[mi].w + 1; }
+                    cell.w = x - 1;
+                } else {
+                    int pre = 0;
+                    for (int mi : fresh) pre += macros[mi].w + 1;
+                    for (int& o : cell.offX) o += pre;
+                    std::vector<int> mem, off;
+                    int x = 0;
+                    for (int mi : fresh) { mem.push_back(mi); off.push_back(x); x += macros[mi].w + 1; }
+                    mem.insert(mem.end(), cell.members.begin(), cell.members.end());
+                    off.insert(off.end(), cell.offX.begin(), cell.offX.end());
+                    cell.members = std::move(mem); cell.offX = std::move(off);
+                    cell.w += pre;
+                }
+                for (int mi : fresh) { cell.h = std::max(cell.h, macros[mi].h); cellOf[mi] = ci; }
+                for (const auto& l : best.links) cell.links.push_back({chain[l.p], chain[l.c], l.flow, item});
+                for (int mi : chain) cell.roles.push_back({mi, item});
                 restOut -= best.a * pMax; restIn -= best.b * cr;
-                cells.push_back(std::move(cell));
             }
         }
     }
@@ -775,8 +839,16 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     };
 
     {
-        int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(N)))));
-        int curX = 0, curY = 0, rowH = 0, col = 0;
+        // Wrap by width, aiming at a square: a row counts with its full length.
+        double unitArea = 0.0;
+        for (int i = 0; i < N; ++i) {
+            const int ci = cellOf[i];
+            if (ci >= 0 && cells[ci].members[0] != i) continue;
+            const int w = ci >= 0 ? cells[ci].w : macros[i].w, h = ci >= 0 ? cells[ci].h : macros[i].h;
+            unitArea += static_cast<double>(w + 2) * (h + 2);
+        }
+        const int wrapW = static_cast<int>(std::ceil(std::sqrt(unitArea)));
+        int curX = 0, curY = 0, rowH = 0;
         for (auto& m : macros) { m.x = -100000; m.y = -100000; } // not placed yet: out of the way
         for (int i = 0; i < N; ++i) {
             const int ci = cellOf[i];
@@ -789,8 +861,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             else { macros[i].x = tx; macros[i].y = ty; }
             curX = tx + w + 2;
             rowH = std::max(rowH, h);
-            if (++col >= cols) {
-                col = 0;
+            if (curX >= wrapW) {
                 curX = 0;
                 curY += rowH + 2;
                 rowH = 0;
@@ -1038,6 +1109,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             }
             return cost;
         };
+        // Row members start in, and keep to, orientations with no port on a link side.
+        auto rowLocked = [&](int i) { return cellOf[i] >= 0; };
+        for (int i : fluidMacros) {
+            if (!rowLocked(i) || nsOrient(macros[i], macros[i].dir, macros[i].mirror)) continue;
+            bool set = false;
+            for (int d : {0, 4, 8, 12}) {
+                if (set || (macros[i].w != macros[i].h && (d == 4 || d == 12))) continue;
+                for (bool mir : {false, true})
+                    if (!set && nsOrient(macros[i], d, mir)) { macros[i].dir = d; macros[i].mirror = mir; set = true; }
+            }
+        }
         double cur = orientCost();
         for (int pass = 0; pass < 4; ++pass) {
             bool changed = false;
@@ -1051,6 +1133,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (m.w != m.h && (d == 4 || d == 12)) continue; // a quarter turn would change the footprint
                     for (bool mir : {false, true}) {
                         if (d == d0 && mir == m0) continue;
+                        if (rowLocked(i) && !nsOrient(m, d, mir)) continue;
                         m.dir = d;
                         m.mirror = mir;
                         double c = orientCost();
@@ -1142,6 +1225,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 if (staticOcc[id] != 0 || pipeForbidden[id]) continue;
                 if (fluidPinOwner[id] >= 0 && fluidPinOwner[id] != fid) continue;
                 if (fluidOwnOnly[id] >= 0 && fluidOwnOnly[id] != fid) continue;
+                bool touches = false; // pins are pipes: next to another fluid's pin they join it
+                for (int dd = 0; dd < 4; ++dd) {
+                    const int nx = cs[k].x + dxOf(kDirs[dd]), ny = cs[k].y + dyOf(kDirs[dd]);
+                    if (inB(nx, ny) && fluidPinOwner[idxB(nx, ny)] >= 0 && fluidPinOwner[idxB(nx, ny)] != fid) touches = true;
+                }
+                if (touches) continue;
                 double dd = std::abs(cs[k].x - ctr.first) + std::abs(cs[k].y - ctr.second);
                 if (dd < bestD) { bestD = dd; pick = static_cast<int>(k); }
             }
@@ -1246,10 +1335,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 placedInsFp.push_back({sl.ix, sl.iy, 1, 1});
             }
         }
-        for (int mi : cell.members) {
-            if (macros[mi].stage->itemId == cell.item) macros[mi].remOut = 0.0; // gives only to its neighbours
-            auto it = macros[mi].remIn.find(cell.item);
-            if (it != macros[mi].remIn.end()) it->second = 0.0;
+        for (const auto& r : cell.roles) {
+            if (macros[r.m].stage->itemId == r.item) macros[r.m].remOut = 0.0; // gives only to its neighbours
+            auto it = macros[r.m].remIn.find(r.item);
+            if (it != macros[r.m].remIn.end()) it->second = 0.0;
         }
         ++cellsLinked;
     }
@@ -1266,12 +1355,13 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             for (const auto& [in, r] : macros[i].inRate) in0[in] += r;
             for (const auto& [in, r] : macros[i].remIn) inRest[in] += r;
         }
-        for (const Cell& cell : cells) {
-            auto bp = beltProds.find(cell.item);
+        std::set<std::string> linkedItems;
+        for (const Cell& cell : cells) for (const auto& l : cell.links) linkedItems.insert(l.item);
+        for (const std::string& item : linkedItems) {
+            auto bp = beltProds.find(item);
             if (bp == beltProds.end() || bp->second.empty()) continue;
-            const double need = inRest[cell.item] + std::max(0.0, out0[cell.item] - in0[cell.item]);
+            const double need = inRest[item] + std::max(0.0, out0[item] - in0[item]);
             for (int i : bp->second) macros[i].remOut = need / bp->second.size();
-            beltProds.erase(bp); // once per item
         }
     }
 
