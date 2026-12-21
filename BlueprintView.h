@@ -32,6 +32,9 @@ public:
     void setLoadAnalyzer(std::function<LoadReport(const LayoutInfo&)> analyzer);
     void setLoadOverlay(bool on);
     bool loadOverlay() const { return m_showLoad; }
+    // Game sprites: load base Factorio entity PNGs locally from the user's install (no bundled assets).
+    void setGameSprites(bool on);
+    bool gameSprites() const { return m_showGameSprites; }
 
 protected:
     void drawBackground(QPainter* painter, const QRectF& rect) override;
@@ -55,6 +58,8 @@ private:
     QPoint m_lastMousePos;
 
     QPixmap icon(int px, int py, int size); // sprite at pixel (px, py), scaled to size
+    QPixmap loadRawSheet(const QString& relPath);
+    QPixmap spriteFor(const std::string& name, int dir, const std::string& ugType, int pipeMask, int wPx, int hPx);
     void addDirectionArrow(double cx, double cy, int direction, int tileSize, const QColor& color);
     void applyLoadOverlay();
     void clearLoadOverlay();
@@ -71,6 +76,11 @@ private:
     std::vector<QGraphicsItem*> m_overItems; // over capacity: flash
     QGraphicsItem* m_marker = nullptr;       // ring around the picked bottleneck
     QToolButton* m_loadButton = nullptr;
+    QToolButton* m_spritesButton = nullptr;
+    bool m_showGameSprites = false;
+    QString m_factorioDataDir;
+    QHash<QString, QPixmap> m_rawSheetCache;
+    QHash<QString, QPixmap> m_entitySpriteCache;
     QWidget* m_legend = nullptr;
     QFrame* m_bottleneckPanel = nullptr;
     QListWidget* m_bottleneckList = nullptr;
