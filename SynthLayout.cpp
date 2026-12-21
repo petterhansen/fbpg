@@ -3186,6 +3186,34 @@ expandStages:
         }
         if (net.hasExp) {
             info.ports.push_back({net.item, false, false, net.expX + 1, net.expY, net.tier.belt, net.tier.underground});
+        } else if (net.consPins.empty() && !net.prodPins.empty() && !net.item.empty() && !netRoutes[ni].empty() &&
+                   (!io || !io->exports.count(net.item))) {
+            // Label the end of a final product belt so the player can spot where to pull it off.
+            const auto& last = netRoutes[ni].back();
+            int lx = 0, ly = 0;
+            bool foundSpot = false;
+            auto fpFree = [&](int x, int y) {
+                for (const auto& f : info.footprints)
+                    if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]) return false;
+                return true;
+            };
+            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
+                int cx = last.x + dxOf(d), cy = last.y + dyOf(d);
+                if (fpFree(cx, cy)) { lx = cx; ly = cy; foundSpot = true; break; }
+            }
+            if (foundSpot) {
+                BlueprintEntity lbl;
+                lbl.name = "display-panel";
+                lbl.x = lx + 0.5;
+                lbl.y = ly + 0.5;
+                lbl.direction = Direction::North;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(net.item).c_str(), net.totalRate);
+                lbl.text = buf;
+                lbl.iconName = stripPrefix(net.item);
+                lbl.iconType = "item";
+                emit(lbl, lx, ly, 1, 1);
+            }
         }
         if (!net.itemB.empty() && net.hasExt) {
             LayoutConnection cA{net.item, true, {net.extX, net.extY - 1}, {}};
@@ -4635,6 +4663,84 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 target = ec->second;
             }
             for (const auto& t : c.to) combined.connections[target].to.push_back({t.first + dx, t.second + dy});
+        }
+    }
+
+    // Label final product exits and extend straight east when the corridor to the blueprint edge is clear.
+    {
+        std::set<std::string> prodSet(combined.products.begin(), combined.products.end());
+        std::set<std::pair<int, int>> labeledEnds;
+        for (size_t i = 0; i < combined.entities.size(); ++i) {
+            if (combined.entities[i].name == "display-panel" && combined.entities[i].text.rfind("OUT:", 0) == 0)
+                labeledEnds.insert({combined.footprints[i][0], combined.footprints[i][1]});
+        }
+        auto fpFree = [&](int x, int y) {
+            for (const auto& f : combined.footprints)
+                if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]) return false;
+            return true;
+        };
+        auto findBeltAt = [&](int x, int y) -> int {
+            for (size_t i = 0; i < combined.entities.size(); ++i) {
+                const auto& f = combined.footprints[i];
+                if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3] &&
+                    combined.entities[i].name.find("transport-belt") != std::string::npos)
+                    return static_cast<int>(i);
+            }
+            return -1;
+        };
+        int maxEntX = INT_MIN;
+        for (const auto& f : combined.footprints) maxEntX = std::max(maxEntX, f[0] + f[2]);
+        for (const auto& c : combined.connections) {
+            if (c.external || !prodSet.count(c.itemId) || c.to.empty()) continue;
+            int tx = c.to.back().first, ty = c.to.back().second;
+            int bi = findBeltAt(tx, ty);
+            // Already labeled adjacent to this terminal?
+            bool already = false;
+            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West})
+                if (labeledEnds.count({tx + fbpg::dxOf(d), ty + fbpg::dyOf(d)})) already = true;
+            if (already) continue;
+
+            // If this is a solid belt with a clear straight row to the East edge, extend it out East.
+            if (bi >= 0 && !isFluid(c.itemId) && combined.entities[bi].undergroundType.empty() && tx + 1 < maxEntX) {
+                bool rowClear = true;
+                for (int x = tx + 1; x <= maxEntX; ++x)
+                    if (!fpFree(x, ty)) { rowClear = false; break; }
+                if (rowClear) {
+                    const std::string beltName = combined.entities[bi].name;
+                    combined.entities[bi].direction = Direction::East;
+                    for (int x = tx + 1; x <= maxEntX; ++x) {
+                        BlueprintEntity be;
+                        be.name = beltName;
+                        be.x = x + 0.5;
+                        be.y = ty + 0.5;
+                        be.direction = Direction::East;
+                        combined.entities.push_back(be);
+                        combined.footprints.push_back({x, ty, 1, 1});
+                    }
+                    tx = maxEntX;
+                }
+            }
+            double prodRate = 0.0;
+            for (const auto& st : stages)
+                if (st.itemId == c.itemId) prodRate += st.targetRate;
+            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
+                int lx = tx + fbpg::dxOf(d), ly = ty + fbpg::dyOf(d);
+                if (!fpFree(lx, ly)) continue;
+                BlueprintEntity lbl;
+                lbl.name = "display-panel";
+                lbl.x = lx + 0.5;
+                lbl.y = ly + 0.5;
+                lbl.direction = Direction::North;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(c.itemId).c_str(), prodRate);
+                lbl.text = buf;
+                lbl.iconName = stripPrefix(c.itemId);
+                lbl.iconType = isFluid(c.itemId) ? "fluid" : "item";
+                combined.entities.push_back(lbl);
+                combined.footprints.push_back({lx, ly, 1, 1});
+                labeledEnds.insert({lx, ly});
+                break;
+            }
         }
     }
 
