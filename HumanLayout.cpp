@@ -1098,6 +1098,8 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                                 for (int dx = 0; dx < fp[2]; ++dx)
                                     for (int dy = 0; dy < fp[3]; ++dy) occ.insert({fp[0] + dx, fp[1] + dy});
                             }
+                            for (const auto& sl : mv.layout.stages)
+                                combined.stages.push_back(sl);
                             for (auto c : mv.layout.connections) {
                                 c.from.first += macros[mi].ox; c.from.second += macros[mi].oy;
                                 for (auto& t : c.to) { t.first += macros[mi].ox; t.second += macros[mi].oy; }
