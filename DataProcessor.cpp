@@ -292,6 +292,58 @@ DataProcessor::PipeNames DataProcessor::pipesFor(Surface surface) const {
     return p;
 }
 
+bool DataProcessor::isPumpEntity(const std::string& entityName) const {
+    if (m_fluidPorts.contains("pumps") && m_fluidPorts["pumps"].is_object())
+        return m_fluidPorts["pumps"].contains(entityName);
+    return entityName == "pump" || entityName == "kr-steel-pump";
+}
+
+double DataProcessor::pumpRateOf(const std::string& entityName) const {
+    if (m_fluidPorts.contains("pumps") && m_fluidPorts["pumps"].is_object()) {
+        const auto& p = m_fluidPorts["pumps"];
+        if (p.contains(entityName) && p[entityName].is_number())
+            return p[entityName].get<double>();
+    }
+    return entityName == "kr-steel-pump" ? 2400.0 : 1200.0;
+}
+
+std::string DataProcessor::selectPumpForRate(double rate, bool requireCapacity) const {
+    std::string bestName;
+    double bestRate = 1e30;
+    std::string fastestName;
+    double fastestRate = -1.0;
+    if (m_fluidPorts.contains("pumps") && m_fluidPorts["pumps"].is_object()) {
+        for (const auto& [name, val] : m_fluidPorts["pumps"].items()) {
+            if (!val.is_number() || name.find("ship-") == 0) continue;
+            if (!m_itemNames.empty() && !m_itemNames.count("item-" + name)) continue;
+            double r = val.get<double>();
+            if (r > fastestRate || (r == fastestRate && name < fastestName)) {
+                fastestRate = r;
+                fastestName = name;
+            }
+            if (r + 1e-6 >= rate && (r < bestRate || (r == bestRate && name < bestName))) {
+                bestRate = r;
+                bestName = name;
+            }
+        }
+    }
+    if (!bestName.empty()) return bestName;
+    if (requireCapacity && fastestRate >= 0.0 && rate > fastestRate + 1e-6) return "";
+    if (!fastestName.empty()) return fastestName;
+    return "pump";
+}
+
+std::string DataProcessor::loaderForBelt(const std::string& beltName) const {
+    if (m_fluidPorts.contains("belt_loaders") && m_fluidPorts["belt_loaders"].is_object()) {
+        const auto& bl = m_fluidPorts["belt_loaders"];
+        if (bl.contains(beltName) && bl[beltName].is_string()) {
+            std::string name = bl[beltName].get<std::string>();
+            if (m_itemNames.empty() || m_itemNames.count("item-" + name)) return name;
+        }
+    }
+    return "";
+}
+
 std::vector<std::string> DataProcessor::getAllRecipeIds() const {
     std::vector<std::string> result;
     for (const auto& pair : m_recipes) {

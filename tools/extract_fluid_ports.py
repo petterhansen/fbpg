@@ -103,10 +103,37 @@ for name, e in d.get("electric-pole", {}).items():
     size = max(1, round(cb[1][0] - cb[0][0] + 0.4))
     poles[name] = {"size": size, "supply": e["supply_area_distance"], "wire": e.get("maximum_wire_distance", 7.5)}
 
-electric = sorted(n for kind in ("assembling-machine", "furnace", "inserter", "loader-1x1", "mining-drill", "lab", "beacon", "rocket-silo")
+electric = sorted(n for kind in ("assembling-machine", "furnace", "inserter", "loader-1x1", "mining-drill", "lab", "beacon", "rocket-silo", "pump")
                   for n, e in d.get(kind, {}).items() if (e.get("energy_source") or {}).get("type") == "electric")
 
-out = {
+pumps = {n: round(e.get("pumping_speed", 0) * 60, 4)
+         for n, e in d.get("pump", {}).items() if e.get("pumping_speed", 0) > 0}
+
+belt_speeds = {n: round(e.get("speed", 0) * 480, 4)
+               for n, e in d.get("transport-belt", {}).items() if e.get("speed", 0) > 0}
+
+# Map each transport belt to a matching 1x1 loader by speed (preferring same prefix).
+loaders = [(n, round(e.get("speed", 0) * 480, 4))
+           for n, e in d.get("loader-1x1", {}).items()
+           if e.get("speed", 0) > 0 and "deep-space" not in n]
+belt_loaders = {}
+for bname, bspd in belt_speeds.items():
+    stem = bname.replace("transport-belt", "loader")
+    if any(ln == stem for ln, _ in loaders):
+        belt_loaders[bname] = stem
+        continue
+    matches = [ln for ln, lspd in loaders if abs(lspd - bspd) < 1e-6 and ("space" in bname) == ("se-" in ln or "space" in ln)]
+    if not matches:
+        matches = [ln for ln, lspd in loaders if abs(lspd - bspd) < 1e-6]
+    if matches:
+        # Prefer kr- prefix match over generic loader-1x1 if both exist.
+        kr_matches = [ln for ln in matches if ln.startswith("kr-")]
+        belt_loaders[bname] = sorted(kr_matches or matches)[0]
+
+import os
+existing = json.load(open(dst, encoding="utf-8")) if os.path.exists(dst) else {}
+out = dict(existing)
+out.update({
     "machines": machines,
     "recipes": recipes,
     "pipe": "pipe",
@@ -118,7 +145,10 @@ out = {
     "poles": poles,
     "electric": electric,
     "heat_powered": heat_powered,
+    "pumps": pumps,
+    "belt_speeds": belt_speeds,
+    "belt_loaders": belt_loaders,
     "underground_max": {n: e.get("max_distance", 5) for n, e in d.get("underground-belt", {}).items()},
-}
+})
 json.dump(out, open(dst, "w", encoding="utf-8"), separators=(",", ":"))
-print(f"{len(machines)} machines with fluid boxes, {len(recipes)} fluid recipes, pipe-to-ground max {ptg_max}")
+print(f"{len(machines)} machines with fluid boxes, {len(recipes)} fluid recipes, {len(pumps)} pumps, {len(belt_loaders)} belt loaders, pipe-to-ground max {ptg_max}")

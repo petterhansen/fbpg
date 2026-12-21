@@ -5191,9 +5191,8 @@ const char* DataProcessor::splitPipeNetworks(LayoutInfo& info, const std::vector
             }
             rate = exportSide < 0 ? std::max(use[0], use[1]) : use[1 - exportSide];
         }
-        const bool steel = m_itemNames.count("item-kr-steel-pump") > 0;
-        if (rate > (steel ? 2400.0 : 1200.0) + 1e-6) return "fluid_pump_rate";
-        const std::string pumpName = rate > 1200.0 ? "kr-steel-pump" : "pump";
+        const std::string pumpName = selectPumpForRate(rate, true);
+        if (pumpName.empty()) return "fluid_pump_rate";
         const bool across = c.dir == Direction::East || c.dir == Direction::West;
         const int ddx = dxOf(c.dir), ddy = dyOf(c.dir);
         int x0, y0;

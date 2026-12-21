@@ -394,6 +394,11 @@ public:
     bool getModuleInfo(const std::string& moduleId, ModuleInfo& outInfo) const;
     bool recipeAllowsProductivity(const std::string& recipeId) const;
     double getBeltSpeed(const std::string& beltName) const;
+    // Prototype-driven pump and loader lookups (from fluid-ports.json).
+    bool isPumpEntity(const std::string& entityName) const;
+    double pumpRateOf(const std::string& entityName) const;
+    std::string selectPumpForRate(double rate, bool requireCapacity = false) const;
+    std::string loaderForBelt(const std::string& beltName) const;
     void computeModuleBonuses(const std::string& machineId, const StageModules& mods,
                               double& outSpeedMult, double& outProdBonus,
                               const std::string& recipeId = "") const;

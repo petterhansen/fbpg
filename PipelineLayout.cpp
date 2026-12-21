@@ -481,20 +481,16 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // never steps up (it gets more machines); a long feed may take the long
     // inserter of the chosen tier, where one exists.
     std::vector<std::pair<std::string, double>> fasterNormal, fasterLong;
-    // K2 loader (1x1, electric) for outputs too fast for inserters: the tier
-    // of the default belt, as fast as that belt.
+    // Loader (1x1, electric) for outputs too fast for inserters: matched from prototype data.
     std::string outLoader;
     double outLoaderRate = 0.0;
     {
-        static const std::map<std::string, std::string> loaderFor = {
-            {"transport-belt", "kr-loader"}, {"fast-transport-belt", "kr-fast-loader"},
-            {"express-transport-belt", "kr-express-loader"}, {"kr-advanced-transport-belt", "kr-advanced-loader"},
-            {"kr-superior-transport-belt", "kr-superior-loader"}};
-        auto it = loaderFor.find(settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt);
-        if (it != loaderFor.end() && exists(it->second)) {
-            outLoader = it->second;
+        const std::string beltKey = settings.defaultBelt.empty() ? "transport-belt" : settings.defaultBelt;
+        std::string lName = loaderForBelt(beltKey);
+        if (!lName.empty() && exists(lName)) {
+            outLoader = lName;
             outLoaderRate = 15.0;
-            for (const auto& t : tiers) if (t.belt == it->first) outLoaderRate = t.speed;
+            for (const auto& t : tiers) if (t.belt == beltKey) outLoaderRate = t.speed;
         }
     }
     {
@@ -2692,7 +2688,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             pumpAt.insert(pick);
             last = pick + 1;
         }
-        const std::string pumpName = rate > 1200 && exists("kr-steel-pump") ? "kr-steel-pump" : "pump";
+        const std::string pumpName = selectPumpForRate(rate);
         for (int y = y0; y <= y1; ++y) {
             if (pumpAt.count(y)) {
                 add(pumpName, x + 0.5, y + 1.0, up ? Direction::North : Direction::South, x, y, 1, 2);
@@ -3103,7 +3099,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 for (int x = end - 2; x > last + 1 && x > end - 40; --x)
                     if (ok(x)) { pumpAt.insert(x); break; }
         }
-        const std::string pumpName = row.rate > 1200 && exists("kr-steel-pump") ? "kr-steel-pump" : "pump";
+        const std::string pumpName = selectPumpForRate(row.rate);
         int runStart = INT_MIN;
         for (int x = row.start + 1; x <= end; ++x) {
             if (pumpAt.count(x)) {
@@ -3571,7 +3567,8 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         if (m_fluidPorts.contains("electric"))
             for (const auto& n : m_fluidPorts["electric"]) electric.insert(n.get<std::string>());
         electric.insert("pump");
-        electric.insert("kr-steel-pump");
+        if (m_fluidPorts.contains("pumps") && m_fluidPorts["pumps"].is_object())
+            for (const auto& [pn, _] : m_fluidPorts["pumps"].items()) electric.insert(pn);
         for (const auto& bn : placedBeaconNames) electric.insert(bn);
         for (const auto& e : entities)
             if (e.name.find("beacon") != std::string::npos) electric.insert(e.name);

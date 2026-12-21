@@ -137,7 +137,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
     auto kindOf = [&](const std::string& n) {
         if (poles.contains(n)) return Pole;
         if (n == "display-panel") return Label;
-        if (n == "pump" || n == "kr-steel-pump") return Pump;
+        if (data.isPumpEntity(n)) return Pump;
         if (contains(n, "pipe-to-ground")) return Ptg;
         if (endsWith(n, "pipe")) return Pipe;
         if (contains(n, "underground-belt")) return Ug;
@@ -724,7 +724,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         le.x = kx(ents[idx].occ[0]);
         le.y = ky(ents[idx].occ[0]);
         le.fluid = true;
-        le.cap = pumpCapacity(ents[idx].e->name);
+        le.cap = data.pumpRateOf(ents[idx].e->name);
         networkLoad(uf.find(tnode(bt)), le);
         rep.pipes.push_back(std::move(le));
     }

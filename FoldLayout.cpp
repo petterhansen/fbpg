@@ -668,7 +668,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         auto place = [&](const Placed& p) {
             BlueprintEntity e{};
             e.name = p.name;
-            const bool pump = p.name == "pump" || p.name == "kr-steel-pump";
+            const bool pump = isPumpEntity(p.name);
             const bool across = p.dir == Direction::East || p.dir == Direction::West;
             const int w = pump && across ? 2 : 1, h = pump && !across ? 2 : 1;
             e.x = p.x + w / 2.0;
@@ -917,7 +917,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                     double rate = 0.0;
                     for (size_t t = s + 1; t < st.parts.size(); ++t)
                         for (const auto& ps : st.parts[t]) rate += stageConsumption(ps, ex.item);
-                    const std::string pumpName = rate > 1200 && m_itemNames.count("item-kr-steel-pump") ? "kr-steel-pump" : "pump";
+                    const std::string pumpName = selectPumpForRate(rate);
                     path = withPumps(path, pipe, pumpName, [&](int x, int y) { return B.in(x, y) && !(B.f(x, y) & Board::Occupied); }, complete);
                     if (!complete)
                         out.warnings.push_back("Square fold: the " + ex.item.substr(ex.item.find('-') + 1) +
