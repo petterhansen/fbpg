@@ -316,8 +316,26 @@ bool convertRawDump(const QString& rawDumpPath, const QString& outGameJsonDir,
             }
             ro["in"] = std::move(inMap);
             ro["out"] = std::move(outMap);
-            std::string cat = r.value("category", "crafting");
-            if (catToProducers.count(cat)) ro["producers"] = catToProducers[cat];
+            std::vector<std::string> cats;
+            if (r.contains("categories") && r["categories"].is_array()) {
+                for (const auto& c : r["categories"])
+                    if (c.is_string()) cats.push_back(c.get<std::string>());
+            }
+            if (cats.empty()) cats.push_back(r.value("category", "crafting"));
+            if (r.contains("additional_categories") && r["additional_categories"].is_array()) {
+                for (const auto& c : r["additional_categories"])
+                    if (c.is_string()) cats.push_back(c.get<std::string>());
+            }
+            json prods = json::array();
+            std::unordered_set<std::string> seenProds;
+            for (const auto& cat : cats) {
+                auto pit = catToProducers.find(cat);
+                if (pit == catToProducers.end()) continue;
+                for (const auto& pr : pit->second) {
+                    if (seenProds.insert(pr).second) prods.push_back(pr);
+                }
+            }
+            if (!prods.empty()) ro["producers"] = std::move(prods);
             if (!r.value("allow_productivity", false))
                 ro["disallowedEffects"] = json::array({"productivity"});
             recipesArr.push_back(std::move(ro));
