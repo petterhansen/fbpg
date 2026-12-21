@@ -103,6 +103,15 @@ bool cutLoops(std::vector<StepT>& rev, HopF isHop, IdxF tileId, std::vector<int>
         rev.erase(rev.begin() + i + 1, rev.begin() + j + 1);
     }
 }
+// True when a pipe path (states id * 5 + ds) visits a tile twice. The searches
+// leave that check out per step and search again with it when this is true.
+bool pathCrosses(const std::vector<int>& path) {
+    std::vector<int> ids;
+    ids.reserve(path.size());
+    for (int st : path) ids.push_back(st / 5);
+    std::sort(ids.begin(), ids.end());
+    return std::adjacent_find(ids.begin(), ids.end()) != ids.end();
+}
 template <class F> struct ScopeExit { // runs f when the scope ends, however it is left
     F f;
     ~ScopeExit() { f(); }
@@ -2766,6 +2775,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         std::vector<int> fluidOrder(fluidNets.size());
         for (size_t i = 0; i < fluidOrder.size(); ++i) fluidOrder[i] = static_cast<int>(i);
         std::vector<int> fluidHist(gridSize, 0);
+        // Pipe search buffers, reused: each search resets only the states it touched.
+        std::vector<int> fG(gridSize * 9, INT_MAX / 4), fPar(gridSize * 9, -1);
+        std::vector<int> fTouched;
         const auto snapOcc = pipeOcc;
         const auto snapTileFluid = tileFluid;
         const auto snapPtgDir = ptgDirAt;
@@ -2814,9 +2826,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     // a found path whose hops do overlap bans the later hop's span and searches again.
                     std::vector<char> banSpan[2] = {std::vector<char>(gridSize, 0), std::vector<char>(gridSize, 0)};
                     std::vector<int> path;
+                    int loopWin = 0; // 24 once a found path crossed itself (rare): checked per step then
                     for (int attempt = 0; ; ++attempt) {
-                    std::vector<int> gCost(gridSize * 9, INT_MAX / 4);
-                    std::vector<int> parent(gridSize * 9, -1);
+                    for (int t : fTouched) { fG[t] = INT_MAX / 4; fPar[t] = -1; }
+                    fTouched.clear();
+                    std::vector<int>& gCost = fG;
+                    std::vector<int>& parent = fPar;
                     using QItem = std::pair<int, int>;
                     std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
                     for (const auto& [tx, ty] : treeTiles) {
@@ -2824,6 +2839,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                         // Only branch from surface pipes (not ptg ends unless opening).
                         if (ptgDirAt[id] >= 0) continue;
                         int st = id * 9;
+                        fTouched.push_back(st);
                         gCost[st] = 0;
                         pq.push({10 * (std::abs(gx - tx) + std::abs(gy - ty)), st});
                     }
@@ -2846,10 +2862,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                             if (ds >= 1 && ds <= 4 && d != kDirs[ds - 1]) continue;
                             int nx = x + dxOf(d), ny = y + dyOf(d);
                             if (!pipeSafeAt(fn.id, nx, ny)) continue;
-                            {
+                            if (loopWin) {
                                 bool onPath = false;
                                 int p = st;
-                                for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
+                                for (int s = 0; s < loopWin && p >= 0; ++s, p = parent[p]) {
                                     int pid2 = p / 9;
                                     if (bx0 + (pid2 % bw) == nx && by0 + (pid2 / bw) == ny) { onPath = true; break; }
                                 }
@@ -2858,6 +2874,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                             int nst = idxB(nx, ny) * 9 + 5 + di;
                             int ng = gCost[st] + 10 + fluidHist[idxB(nx, ny)];
                             if (ng < gCost[nst]) {
+                                if (parent[nst] < 0) fTouched.push_back(nst);
                                 gCost[nst] = ng;
                                 parent[nst] = st;
                                 pq.push({ng + 10 * (std::abs(gx - nx) + std::abs(gy - ny)), nst});
@@ -2880,10 +2897,10 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                     if (treeTiles.count({ex, ey}) || banSpan[axis][idxB(ex, ey)]) continue; // a hop lands on a new tile
                                     if (!pipeSafeAt(fn.id, ex, ey)) continue;
                                     if (ptgTunnel[axis][idxB(ex, ey)] >= 0) continue;
-                                    {
+                                    if (loopWin) {
                                         bool onPath = false;
                                         int p = st;
-                                        for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
+                                        for (int s = 0; s < loopWin && p >= 0; ++s, p = parent[p]) {
                                             int pid2 = p / 9;
                                             if (bx0 + (pid2 % bw) == ex && by0 + (pid2 / bw) == ey) { onPath = true; break; }
                                         }
@@ -2892,6 +2909,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                     int est = idxB(ex, ey) * 9 + (dIdx + 1);
                                     int ng = gCost[st] + 10 * k + 18 + fluidHist[idxB(ex, ey)];
                                     if (ng < gCost[est]) {
+                                        if (parent[est] < 0) fTouched.push_back(est);
                                         gCost[est] = ng;
                                         parent[est] = st;
                                         pq.push({ng + 10 * (std::abs(gx - ex) + std::abs(gy - ey)), est});
@@ -2900,6 +2918,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                             }
                         }
                     }
+                    work += exp;
                     if (!found) {
                         if (synthDbg) {
                             int seen = 0; for (int v : gCost) seen += v < INT_MAX / 4;
@@ -2923,6 +2942,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     for (int cur = goalSt; cur >= 0; cur = parent[cur])
                         path.push_back(cur / 9 * 5 + (cur % 9 >= 1 && cur % 9 <= 4 ? cur % 9 : 0));
                     std::reverse(path.begin(), path.end());
+                    if (!loopWin && pathCrosses(path)) { loopWin = 24; continue; }
                     if (!banOverlappingHop(path, bx0, by0, bw, banSpan)) break;
                     if (attempt >= 8) { failedNet = fn.id; break; }
                     }
@@ -3797,6 +3817,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     // the tiles earlier routes took around the failed one cost more, so they
     // leave it room (rip-up and reroute with history costs).
     std::vector<int> hierHist(hierGridSize, 0);
+    // Pipe search buffers, reused: each search resets only the states it touched.
+    std::vector<int> hfG(hierGridSize * 9, INT_MAX / 4), hfPar(hierGridSize * 9, -1);
+    std::vector<int> hfTouched;
     // Belt search buffers, valid per state while its stamp is the current search's.
     std::vector<int> hbG(hierGridSize * 8), hbPar(hierGridSize * 8);
     std::vector<signed char> hbHop(hierGridSize * 8);
@@ -3942,9 +3965,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 if (!branched) {
                     // Fallback: try placing a 1x2 splitter directly on an existing straight surface belt
                     // at/near ep (e.g. when ii==0 went straight into an underground belt with 0 straight tiles).
-                    for (size_t ei = 0; ei < combined.entities.size() && !branched; ++ei) {
-                        const auto& ce = combined.entities[ei];
-                        const auto& cf = combined.footprints[ei];
+                    for (size_t ci2 = 0; ci2 < combined.entities.size() && !branched; ++ci2) {
+                        const auto& ce = combined.entities[ci2];
+                        const auto& cf = combined.footprints[ci2];
                         if (cf[2] != 1 || cf[3] != 1) continue;
                         if (cf[0] != ep.x || cf[1] != ep.y) continue;
                         if (!ce.undergroundType.empty() || ce.name.find("transport-belt") == std::string::npos) continue;
@@ -3959,12 +3982,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             std::string splName = ep.belt.empty() ? "splitter" : ep.belt;
                             size_t p = splName.find("transport-belt");
                             if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
-                            BlueprintEntity& se = combined.entities[ei];
+                            BlueprintEntity& se = combined.entities[ci2];
                             se.name = splName;
                             se.x = (ep.x + sx2) / 2.0 + 0.5;
                             se.y = (ep.y + sy2) / 2.0 + 0.5;
-                            combined.footprints[ei] = {std::min(ep.x, sx2), std::min(ep.y, sy2), 1, 2};
-                            board.addEntity(se, combined.footprints[ei]);
+                            combined.footprints[ci2] = {std::min(ep.x, sx2), std::min(ep.y, sy2), 1, 2};
+                            board.addEntity(se, combined.footprints[ci2]);
                             sx = outX; sy = outY; startDir = Direction::East;
                             startOccupied = false;
                             branched = true;
@@ -3996,11 +4019,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 // hops overlap bans the offending span and searches again (banOverlappingHop).
                 std::vector<char> banSpan[2] = {std::vector<char>(hierGridSize, 0), std::vector<char>(hierGridSize, 0)};
                 std::vector<int> path;
+                int loopWin = 0; // 24 once a found path crossed itself (rare): checked per step then
                 for (int attempt = 0; ; ++attempt) {
-                std::vector<int> gCost(hierGridSize * 9, INT_MAX / 4), parent(hierGridSize * 9, -1);
+                for (int t : hfTouched) { hfG[t] = INT_MAX / 4; hfPar[t] = -1; }
+                hfTouched.clear();
+                std::vector<int>& gCost = hfG;
+                std::vector<int>& parent = hfPar;
                 using QItem = std::pair<int, int>;
                 std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
                 int sSt = board.at(sx, sy) * 9;
+                hfTouched.push_back(sSt);
                 gCost[sSt] = 0;
                 pq.push({10 * (std::abs(gx - sx) + std::abs(gy - sy)), sSt});
                 // A further consumer branches off the nearest plain pipe this fluid
@@ -4016,6 +4044,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             const int tid = board.at(tx, ty);
                             if (seed[tid]) continue;
                             seed[tid] = 1;
+                            hfTouched.push_back(tid * 9);
                             gCost[tid * 9] = 0;
                             pq.push({10 * (std::abs(gx - tx) + std::abs(gy - ty)), tid * 9});
                         }
@@ -4071,10 +4100,10 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         if (ds >= 1 && ds <= 4 && d != fbpg::kDirs[ds - 1]) continue;
                         int nx = x + fbpg::dxOf(d), ny = y + fbpg::dyOf(d);
                         if (!okPipe(nx, ny)) continue;
-                        {
+                        if (loopWin) {
                             bool onPath = false;
                             int p = st;
-                            for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
+                            for (int s = 0; s < loopWin && p >= 0; ++s, p = parent[p]) {
                                 int pid2 = p / 9;
                                 if (board.x0 + (pid2 % board.w) == nx && board.y0 + (pid2 / board.w) == ny) { onPath = true; break; }
                             }
@@ -4083,6 +4112,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         int nst = board.at(nx, ny) * 9 + 5 + di;
                         int ng = gCost[st] + 10 + hierHist[board.at(nx, ny)];
                         if (ng < gCost[nst]) {
+                            if (parent[nst] < 0) hfTouched.push_back(nst);
                             gCost[nst] = ng; parent[nst] = st;
                             pq.push({ng + 10 * (std::abs(gx - nx) + std::abs(gy - ny)), nst});
                         }
@@ -4104,10 +4134,10 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             if (banSpan[axis][board.at(ex, ey)]) continue;
                             if (!okPipe(ex, ey)) continue;
                             if (hierPipeTunnel[axis][board.at(ex, ey)] >= 0) continue;
-                            {
+                            if (loopWin) {
                                 bool onPath = false;
                                 int p = st;
-                                for (int s = 0; s < 24 && p >= 0; ++s, p = parent[p]) {
+                                for (int s = 0; s < loopWin && p >= 0; ++s, p = parent[p]) {
                                     int pid2 = p / 9;
                                     if (board.x0 + (pid2 % board.w) == ex && board.y0 + (pid2 / board.w) == ey) { onPath = true; break; }
                                 }
@@ -4116,6 +4146,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             int est = board.at(ex, ey) * 9 + (dIdx + 1);
                             int ng = gCost[st] + 10 * k + 18 + hierHist[board.at(ex, ey)];
                             if (ng < gCost[est]) {
+                                if (parent[est] < 0) hfTouched.push_back(est);
                                 gCost[est] = ng; parent[est] = st;
                                 pq.push({ng + 10 * (std::abs(gx - ex) + std::abs(gy - ey)), est});
                             }
@@ -4157,6 +4188,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 for (int cur = goalSt; cur >= 0; cur = parent[cur])
                     path.push_back(cur / 9 * 5 + (cur % 9 >= 1 && cur % 9 <= 4 ? cur % 9 : 0));
                 std::reverse(path.begin(), path.end());
+                if (!loopWin && pathCrosses(path)) { loopWin = 24; continue; }
                 if (!banOverlappingHop(path, board.x0, board.y0, board.w, banSpan)) break;
                 if (attempt >= 8) return failAt(item, "inter_cluster_route_fail");
                 }

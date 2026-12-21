@@ -30,13 +30,15 @@ bool runSimplex(std::vector<std::vector<double>>& T, std::vector<int>& basis, in
     const int rhs = static_cast<int>(T[0].size()) - 1;
 
     for (int iter = 0; iter < maxIter; ++iter) {
-        // Bland's rule on ties / smallest reduced cost.
+        // Bland's rule: the lowest-index column with a negative reduced cost enters
+        // and (below) the lowest-index basic variable among tied ratios leaves, so a
+        // degenerate tableau (recycling, by-products) cannot cycle. Dantzig's most
+        // negative reduced cost, used before, can.
         int enter = -1;
-        double bestRc = -kEps;
         for (int j = 0; j < nVars; ++j) {
-            if (T[m][j] < bestRc) {
-                bestRc = T[m][j];
+            if (T[m][j] < -kEps) {
                 enter = j;
+                break;
             }
         }
         if (enter < 0) return true; // optimal
