@@ -90,6 +90,11 @@ int main(int argc, char** argv) {
     }
     if (std::getenv("FBPG_LP")) o.useLpSolver = true;
     if (const char* mode = std::getenv("FBPG_MODE")) g.layoutMode = std::atoi(mode); // 0 spacious, 1 compact, 2 dense
+    if (const char* opt = std::getenv("FBPG_SYNTH_OPT")) {
+        g.synthKeepBest = true;
+        g.synthTimeBudget = std::max(1.0, std::atof(opt));
+        g.synthMaxAttempts = 20000;
+    }
     g.squareFold = std::getenv("FBPG_FOLD") != nullptr;
     if (const char* r = std::getenv("FBPG_INSERTER_RESEARCH")) g.inserterResearch = std::atoi(r); // 0-7
     g.trainStations = std::getenv("FBPG_TRAINS") != nullptr; // train stations for inputs and product

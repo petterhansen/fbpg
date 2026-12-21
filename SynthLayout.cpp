@@ -13,15 +13,18 @@
 #include "LoadAnalysis.h"
 #include <optional>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <random>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -245,7 +248,7 @@ int adjacentDir(const Macro& a, const Macro& b, int gap, int& ov0, int& ov1) {
 LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& stages,
                                           const std::unordered_map<std::string, std::string>& machineSelections,
                                           const GlobalSettings& settings, const StripIO* io, bool finish, int attempt,
-                                          long long* workUsed) {
+                                          long long* workUsed, int targetBoxArea) {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     const auto startTime = std::chrono::steady_clock::now();
     const double maxSeconds = std::getenv("FBPG_SYNTH_BUDGET") ? std::atof(std::getenv("FBPG_SYNTH_BUDGET")) : settings.synthTimeBudget;
@@ -266,34 +269,87 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         double bestArea = 1e18;
         size_t bestEnts = SIZE_MAX;
         int bestAtt = -1;
-        for (int att = 0; att < maxAtt && work < workBudget * 9 / 10; ++att) {
-            GlobalSettings sub = settings;
-            sub.synthTimeBudget = std::max(1.0, static_cast<double>(workBudget - work) / kSearchStepsPerSecond);
-            long long used = 0;
-            LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &used);
-            work += used;
-            // Every belt route must arrive, as the game pairs underground belts.
-            if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback &&
-                analyzeLoad(res, stages, *this).unreached.empty()) {
-                int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
-                for (const auto& f : res.footprints) {
-                    x0 = std::min(x0, f[0]); y0 = std::min(y0, f[1]);
-                    x1 = std::max(x1, f[0] + f[2]); y1 = std::max(y1, f[1] + f[3]);
-                }
-                double area = (!res.footprints.empty()) ? static_cast<double>(x1 - x0) * (y1 - y0) : 1e18;
-                if (area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && res.entities.size() < bestEnts)) {
-                    bestArea = area;
-                    bestEnts = res.entities.size();
-                    bestRes = std::move(res);
-                    bestAtt = att;
-                }
-                if (!settings.synthKeepBest) return bestRes;
+        auto evalArea = [](const LayoutInfo& res) {
+            int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+            for (const auto& f : res.footprints) {
+                x0 = std::min(x0, f[0]); y0 = std::min(y0, f[1]);
+                x1 = std::max(x1, f[0] + f[2]); y1 = std::max(y1, f[1] + f[3]);
             }
-        }
-        if (bestAtt >= 0) {
-            if (settings.synthKeepBest)
-                bestRes.layoutBadge = "2D Optimized (best of " + std::to_string(maxAtt) + ", #" + std::to_string(bestAtt + 1) + ")";
-            return bestRes;
+            return (!res.footprints.empty()) ? static_cast<double>(x1 - x0) * (y1 - y0) : 1e18;
+        };
+        if (settings.synthKeepBest && maxAtt > 1) {
+            // Parallel shrinking-box multi-start optimization across CPU cores.
+            const int nThreads = std::min(maxAtt, std::min(8, std::max(1, static_cast<int>(std::thread::hardware_concurrency()))));
+            std::atomic<int> nextAtt{0};
+            std::atomic<int> doneAtt{0};
+            std::atomic<int> globalBestArea{INT_MAX};
+            std::atomic<long long> totalWork{0};
+            std::mutex bestMtx;
+            auto worker = [&]() {
+                while (true) {
+                    if (elapsed() >= maxSeconds) break;
+                    int att = nextAtt.fetch_add(1);
+                    if (att >= maxAtt) break;
+                    GlobalSettings sub = settings;
+                    double rem = std::max(0.5, maxSeconds - elapsed());
+                    sub.synthTimeBudget = std::min(rem, 4.0);
+                    int curBest = globalBestArea.load(std::memory_order_relaxed);
+                    // Once we have a valid layout, squeeze subsequent SA runs into a smaller box.
+                    int boxTarget = (curBest < INT_MAX && att >= 4)
+                                        ? static_cast<int>(std::round(curBest * (0.78 + 0.05 * (att % 4))))
+                                        : 0;
+                    long long used = 0;
+                    LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &used, boxTarget);
+                    totalWork.fetch_add(used, std::memory_order_relaxed);
+                    doneAtt.fetch_add(1, std::memory_order_relaxed);
+                    if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback &&
+                        analyzeLoad(res, stages, *this).unreached.empty()) {
+                        double area = evalArea(res);
+                        std::lock_guard<std::mutex> lk(bestMtx);
+                        if (area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && res.entities.size() < bestEnts)) {
+                            bestArea = area;
+                            bestEnts = res.entities.size();
+                            bestRes = std::move(res);
+                            bestAtt = att;
+                            globalBestArea.store(static_cast<int>(std::round(bestArea)), std::memory_order_relaxed);
+                        }
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(nThreads);
+            for (int t = 0; t < nThreads; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+            work = totalWork.load();
+            if (bestAtt >= 0) {
+                bestRes.layoutBadge = "2D Optimized (" + std::to_string(doneAtt.load()) + " trials, #" + std::to_string(bestAtt + 1) + ")";
+                return bestRes;
+            }
+        } else {
+            for (int att = 0; att < maxAtt && work < workBudget * 9 / 10; ++att) {
+                GlobalSettings sub = settings;
+                sub.synthTimeBudget = std::max(1.0, static_cast<double>(workBudget - work) / kSearchStepsPerSecond);
+                long long used = 0;
+                LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &used, 0);
+                work += used;
+                // Every belt route must arrive, as the game pairs underground belts.
+                if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback &&
+                    analyzeLoad(res, stages, *this).unreached.empty()) {
+                    double area = evalArea(res);
+                    if (area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && res.entities.size() < bestEnts)) {
+                        bestArea = area;
+                        bestEnts = res.entities.size();
+                        bestRes = std::move(res);
+                        bestAtt = att;
+                    }
+                    if (!settings.synthKeepBest) return bestRes;
+                }
+            }
+            if (bestAtt >= 0) {
+                if (settings.synthKeepBest)
+                    bestRes.layoutBadge = "2D Optimized (best of " + std::to_string(maxAtt) + ", #" + std::to_string(bestAtt + 1) + ")";
+                return bestRes;
+            }
         }
         if (!finish) return LayoutInfo{};
         GlobalSettings fb = settings;
@@ -857,7 +913,19 @@ expandStages:
     }
 
     // ---- 2b. 2D Simulated Annealing Placement ----------------------------------
-    // Initial compact grid placement with 2-tile routing channels (avoiding pinned beacons).
+    // Packing modes vary by attempt:
+    //   attempt == 0: reliable classic 2D (basePad=2, no tightBox) for instant GUI
+    //   padMode 1:    ultra-tight horizontal strips (basePad=1 for N<=50, cross-stage H touch, tightBox)
+    //   padMode 2:    ultra-tight vertical columns  (basePad=1 for N<=50, cross-stage V touch, tightBox)
+    //   padMode 3:    free-form zero-pad (non-fluid machines may touch on X or Y, pad=0, tightBox)
+    //   padMode 0 (att>=4): classic/spacious fallback (basePad=3 for N>40 else 2, margin=10)
+    const int padMode = attempt % 4;
+    const bool freeZeroPad = (padMode == 3 && !io);
+    const bool allowTouchH = (padMode == 1);
+    const bool allowTouchV = (padMode == 2);
+    const bool allowRowTouch = (freeZeroPad || allowTouchH || allowTouchV);
+    const bool tightBox = (!io && (padMode == 1 || padMode == 2 || padMode == 3));
+    const int basePad = ((padMode == 1 || padMode == 2 || padMode == 3) && N <= 50) ? 1 : ((padMode == 0 && attempt >= 4 && N > 40) ? 3 : 2);
     auto validPlacement = [&](int idx, int nx, int ny) {
         const Macro& a = macros[idx];
         for (const auto& pb : pinnedBeacons) {
@@ -866,9 +934,24 @@ expandStages:
         for (int j = 0; j < N; ++j) {
             if (j == idx || (cellOf[idx] >= 0 && cellOf[j] == cellOf[idx])) continue;
             const Macro& b = macros[j];
-            // Direct-insertion pairs may sit 1 tile apart; unrelated machines keep a 2-tile (or 3-tile for >40 machines) routing corridor.
-            int basePad = ((attempt % 4 == 2) || N > 40) ? 3 : 2;
-            int pad = ((attempt % 4 != 2) && pairedSet[idx].count(j)) ? 1 : basePad;
+            if (freeZeroPad && !a.hasFluids && !b.hasFluids && cellOf[idx] < 0 && cellOf[j] < 0) {
+                if (rectsOverlap(nx, ny, a.w, a.h, b.x, b.y, b.w, b.h, 0)) return false;
+                continue;
+            }
+            // Non-fluid machines may touch side-by-side in a horizontal row (padMode 3)
+            // or stacked in a vertical column (padMode 2), keeping perpendicular faces open.
+            if (allowTouchH && !a.hasFluids && !b.hasFluids &&
+                cellOf[idx] < 0 && cellOf[j] < 0 && ny == b.y && a.h == b.h &&
+                (nx + a.w == b.x || b.x + b.w == nx)) {
+                continue;
+            }
+            if (allowTouchV && !a.hasFluids && !b.hasFluids &&
+                cellOf[idx] < 0 && cellOf[j] < 0 && nx == b.x && a.w == b.w &&
+                (ny + a.h == b.y || b.y + b.h == ny)) {
+                continue;
+            }
+            // Direct-insertion pairs may sit 1 tile apart; unrelated machines keep basePad.
+            int pad = (!(padMode == 0 && attempt >= 4) && pairedSet[idx].count(j)) ? 1 : basePad;
             if (rectsOverlap(nx, ny, a.w, a.h, b.x, b.y, b.w, b.h, pad)) return false;
         }
         return true;
@@ -916,13 +999,38 @@ expandStages:
         }
     }
 
+    // Precompute same-stage sibling lists for tight row-packing moves.
+    std::vector<std::vector<int>> sameStageSiblings(N);
+    for (int i = 0; i < N; ++i) {
+        if (macros[i].hasFluids || cellOf[i] >= 0) continue;
+        for (int j = 0; j < N; ++j) {
+            if (i != j && !macros[j].hasFluids && cellOf[j] < 0 && macros[i].stage == macros[j].stage)
+                sameStageSiblings[i].push_back(j);
+        }
+    }
+    int targetW = 0, targetH = 0;
+    if (targetBoxArea > 0) {
+        static constexpr double kAspects[4] = {1.0, 1.18, 0.85, 1.32};
+        double asp = kAspects[(attempt / 4) % 4];
+        // Subtract ~3 tiles per side for perimeter belts/ports to get machine-box target.
+        double machArea = std::max(36.0, targetBoxArea * 0.68);
+        targetW = std::max(6, static_cast<int>(std::round(std::sqrt(machArea * asp))));
+        targetH = std::max(6, static_cast<int>(std::round(std::sqrt(machArea / asp))));
+    }
+
     auto evalEnergy = [&]() {
         int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
         for (const auto& m : macros) {
             x0 = std::min(x0, m.x); y0 = std::min(y0, m.y);
             x1 = std::max(x1, m.x + m.w); y1 = std::max(y1, m.y + m.h);
         }
-        double area = static_cast<double>(x1 - x0) * (y1 - y0);
+        const int bw = x1 - x0, bh = y1 - y0;
+        double area = static_cast<double>(bw) * bh;
+        double boxPen = 0.0;
+        if (targetW > 0 && targetH > 0) {
+            if (bw > targetW) boxPen += 12.0 * (bw - targetW) * bh;
+            if (bh > targetH) boxPen += 12.0 * (bh - targetH) * bw;
+        }
         double hpwl = 0.0;
         for (const auto& net : saNets) {
             int nx0 = INT_MAX, ny0 = INT_MAX, nx1 = INT_MIN, ny1 = INT_MIN;
@@ -946,6 +1054,39 @@ expandStages:
                 if (adjacentDir(macros[p], macros[c], 1, o0, o1) >= 0) ++directPairs;
             }
         }
+        // Bonus for same-stage touching pairs (shared straight belt, zero turns).
+        int rowTouchPairs = 0;
+        if (allowRowTouch) {
+            for (int i = 0; i < N; ++i) {
+                for (int j : sameStageSiblings[i]) {
+                    if (j <= i) continue;
+                    if ((freeZeroPad || allowTouchH) && macros[i].y == macros[j].y &&
+                        (macros[i].x + macros[i].w == macros[j].x || macros[j].x + macros[j].w == macros[i].x))
+                        ++rowTouchPairs;
+                    else if ((freeZeroPad || allowTouchV) && macros[i].x == macros[j].x &&
+                        (macros[i].y + macros[i].h == macros[j].y || macros[j].y + macros[j].h == macros[i].y))
+                        ++rowTouchPairs;
+                }
+            }
+        }
+        // In freeZeroPad mode, ensure every machine keeps enough open perimeter tiles for its inserters.
+        double pinAccessPen = 0.0;
+        if (freeZeroPad) {
+            for (int i = 0; i < N; ++i) {
+                const Macro& m = macros[i];
+                int openTiles = 2 * (m.w + m.h);
+                for (int j = 0; j < N; ++j) {
+                    if (j == i) continue;
+                    const Macro& b = macros[j];
+                    if (b.x + b.w == m.x || m.x + m.w == b.x)
+                        openTiles -= std::max(0, std::min(m.y + m.h, b.y + b.h) - std::max(m.y, b.y));
+                    if (b.y + b.h == m.y || m.y + m.h == b.y)
+                        openTiles -= std::max(0, std::min(m.x + m.w, b.x + b.w) - std::max(m.x, b.x));
+                }
+                int reqPins = static_cast<int>(m.inRate.size()) + 2;
+                if (openTiles < reqPins) pinAccessPen += 250.0 * (reqPins - openTiles);
+            }
+        }
         // Beacon-first coverage energy (Milestone C).
         double beaconPen = 0.0;
         if (!pinnedBeacons.empty()) {
@@ -964,7 +1105,7 @@ expandStages:
                 else if (hits > 1 && pinnedBeacons[0].singleOnly) beaconPen += 400.0 * (hits - 1);
             }
         }
-        return 1.2 * area + 2.5 * hpwl - 45.0 * directPairs + beaconPen;
+        return 1.35 * area + boxPen + pinAccessPen + 2.2 * hpwl - 45.0 * directPairs - 22.0 * rowTouchPairs + beaconPen;
     };
 
     {
@@ -1000,6 +1141,29 @@ expandStages:
                 } else {
                     std::swap(macros[a].x, macros[b].x);
                     std::swap(macros[a].y, macros[b].y);
+                }
+            } else if (allowRowTouch && moveType == 2) {
+                // Pull-row-touch move: snap a non-fluid machine cheek-to-cheek with a same-stage sibling.
+                int i = static_cast<int>(rng() % N);
+                if (sameStageSiblings[i].empty()) continue;
+                int j = sameStageSiblings[i][rng() % sameStageSiblings[i].size()];
+                int nx = macros[j].x, ny = macros[j].y;
+                bool horiz = freeZeroPad ? ((rng() & 1) != 0) : allowTouchH;
+                if (horiz) nx = (rng() & 1) ? (macros[j].x + macros[j].w) : (macros[j].x - macros[i].w);
+                else ny = (rng() & 1) ? (macros[j].y + macros[j].h) : (macros[j].y - macros[i].h);
+                if (!validPlacement(i, nx, ny)) continue;
+                int ox = macros[i].x, oy = macros[i].y;
+                macros[i].x = nx; macros[i].y = ny;
+                double nE = evalEnergy();
+                double dE = nE - curE;
+                if (dE <= 0.0 || std::uniform_real_distribution<double>(0.0, 1.0)(rng) < std::exp(-dE / T)) {
+                    curE = nE;
+                    if (curE < bestE) {
+                        bestE = curE;
+                        for (int k = 0; k < N; ++k) bestPos[k] = {macros[k].x, macros[k].y};
+                    }
+                } else {
+                    macros[i].x = ox; macros[i].y = oy;
                 }
             } else if (moveType < 5) {
                 // Pull-adjacent move: snap a producer 1 tile next to one of its consumers.
@@ -1196,7 +1360,7 @@ expandStages:
     }
 
     // ---- 3. Build Grid, Direct Insertion, and Perimeter Pins -------------------
-    const int margin = 10;
+    const int margin = tightBox ? 4 : 10;
     const int bx0 = -margin, by0 = -margin, bx1 = maxX + margin, by1 = maxY + margin;
     const int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
     auto inB = [&](int x, int y) { return x >= bx0 && y >= by0 && x <= bx1 && y <= by1; };
@@ -1584,7 +1748,16 @@ expandStages:
                 else if (md == 1) selfBonus = -500;
                 else if (md == 2) selfBonus = -150;
             }
-            int score = (reach > 1 ? 60 : 0) + (owner == netId ? -50 : 0) + selfBonus + (openN < 2 ? 400 : 0) - openN * 12 - freeN * 4;
+            int outPen = 0;
+            if (tightBox) {
+                auto distOut = [&](int x, int y) {
+                    int ox = x < 0 ? -x : (x >= maxX ? x - maxX + 1 : 0);
+                    int oy = y < 0 ? -y : (y >= maxY ? y - maxY + 1 : 0);
+                    return ox + oy;
+                };
+                outPen = (distOut(ix, iy) + distOut(bx, by)) * 18;
+            }
+            int score = (reach > 1 ? 60 : 0) + (owner == netId ? -50 : 0) + selfBonus + outPen + (openN < 2 ? 400 : 0) - openN * 12 - freeN * 4;
             int idir = isOutput ? opposite(outDir) : outDir; // inserter points at pickup
             cands.push_back({score, ix, iy, idir, bx, by, reach > 1});
         };
@@ -1795,7 +1968,7 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = -3;
+            int ex = io ? -3 : -2;
             int ey = std::max(by0 + 3, std::min(by1 - 3, avgY));
             auto slotFree = [&](int y) {
                 for (int dy = -1; dy <= 1; ++dy) {
@@ -1824,10 +1997,30 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = -3;
+            int ex = io ? -3 : -2;
             int ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
+            // For standalone tight layouts, prefer tucking the port into an open West edge (x=0 or x=-1).
+            bool placedTight = false;
+            if (!io && tightBox) {
+                for (int tryX : {0, -1}) {
+                    for (int dy = 0; dy <= 4 && !placedTight; ++dy) {
+                        for (int sgn : {0, 1, -1}) {
+                            if (dy == 0 && sgn != 0) continue;
+                            if (dy > 0 && sgn == 0) continue;
+                            int ty = avgY + dy * sgn;
+                            if (ty < 0 || ty >= maxY) continue;
+                            if (inB(tryX, ty) && inB(tryX - 1, ty) &&
+                                staticOcc[idxB(tryX, ty)] == 0 && pinOwner[idxB(tryX, ty)] < 0 &&
+                                staticOcc[idxB(tryX - 1, ty)] == 0 && pinOwner[idxB(tryX - 1, ty)] < 0) {
+                                ex = tryX; ey = ty; placedTight = true; break;
+                            }
+                        }
+                    }
+                    if (placedTight) break;
+                }
+            }
             int guard = 0;
-            while (guard++ < bh && inB(ex, ey) && (staticOcc[idxB(ex, ey)] != 0 || pinOwner[idxB(ex, ey)] >= 0 ||
+            while (!placedTight && guard++ < bh && inB(ex, ey) && (staticOcc[idxB(ex, ey)] != 0 || pinOwner[idxB(ex, ey)] >= 0 ||
                                                    staticOcc[idxB(ex - 1, ey)] != 0 || pinOwner[idxB(ex - 1, ey)] >= 0)) {
                 ey = (ey + 2 <= by1 - 2) ? ey + 2 : by0 + 2 + (extYCursor++ % std::max(1, bh - 4));
             }
@@ -2183,6 +2376,9 @@ expandStages:
         auto stepCost = [&](int x, int y) {
             int id = idxB(x, y);
             int c = 10 + histCost[id] * 16 + occCount[id] * (50 + iter * 80);
+            int ox = x < 0 ? -x : (x >= maxX ? x - maxX + 1 : 0);
+            int oy = y < 0 ? -y : (y >= maxY ? y - maxY + 1 : 0);
+            if (ox > 0 || oy > 0) c += (ox + oy) * (tightBox ? 120 : 25);
             if (fedByNet[id] != -1 && fedByNet[id] != ni) c += 80 + iter * 60;
             if (!(x == gx && y == gy)) {
                 // Pins next to this tile, the segment's own two ends not counted.
@@ -3376,7 +3572,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         totalMachines += stageCounts[i];
     }
     if (totalMachines > kMaxLayoutMachines) return fallbackDense();
-    if (totalMachines <= 36) return synthLayoutCore(stages, machineSelections, settings, nullptr, true);
+    if (totalMachines <= 60) {
+        LayoutInfo single = synthLayoutCore(stages, machineSelections, settings, nullptr, true);
+        if (!single.layoutFallback && single.error.empty() && !single.entities.empty()) return single;
+        if (totalMachines <= 36) return single;
+    }
 
     // ---- Hierarchical 2D Cluster Synthesis (for 37..2000 machine chains) -----
     constexpr int kMaxClusterMach = 28;
@@ -3512,8 +3712,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
     double totalArea = 0.0;
     int maxBlockW = 0;
+    GlobalSettings clusterSettings = settings;
+    if (clusterSettings.synthKeepBest && nClust > 1)
+        clusterSettings.synthTimeBudget = std::max(2.0, settings.synthTimeBudget / static_cast<double>(nClust));
     for (int ci = 0; ci < nClust; ++ci) {
-        LayoutInfo li = denseClusters ? LayoutInfo{} : synthLayoutCore(clusters[ci], machineSelections, settings, &ios[ci], false);
+        LayoutInfo li = denseClusters ? LayoutInfo{} : synthLayoutCore(clusters[ci], machineSelections, clusterSettings, &ios[ci], false);
         if (denseClusters) li.error = "dense";
         if (!li.error.empty() || li.entities.empty() || li.overlaps > 0) {
             li = layoutBest(clusters[ci], machineSelections, denseCluster, &ios[ci], false);
