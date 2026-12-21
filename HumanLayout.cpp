@@ -5,11 +5,15 @@
 // See docs/human-mode-plan.md for Phase A / B / C roadmap.
 
 #include "DataProcessor.h"
+#include "GridRouter.h"
 #include "LoadAnalysis.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -97,9 +101,9 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
     hs.maxBelt = chosenBelt;
     hs.squareFold = false;
 
-    LayoutInfo info = generateLayout(stages, machineSelections, hs, /*useChains=*/true, /*busPitch=*/2, /*finish=*/true, nullptr);
-    if (!info.error.empty() || info.overlaps > 0) {
-        // Fallback cleanly to Mode 2 (fast, readable) if pitch-2 single-tier hit an overlap/error.
+    LayoutInfo info = generateLayout(stages, machineSelections, hs, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, nullptr);
+    if (!info.error.empty() || info.overlaps > 0 || !analyzeLoad(info, stages, *this).unreached.empty()) {
+        // Fallback cleanly to Mode 2 (fast, readable) if pitch-2 single-tier hit an overlap/unreached belt.
         GlobalSettings fb = settings;
         fb.layoutMode = 2;
         info = layoutBest(stages, machineSelections, fb, nullptr, true);
@@ -108,7 +112,54 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
         return info;
     }
 
-    // 4. Label badge clearly with belt tier and tile pitch.
+    // 4. Add readable OUT: display-panel labels at final product exits (if free).
+    {
+        std::unordered_set<std::string> prodSet(info.products.begin(), info.products.end());
+        std::set<std::pair<int, int>> occupied, labeled;
+        for (size_t i = 0; i < info.footprints.size(); ++i) {
+            const auto& fp = info.footprints[i];
+            for (int dx = 0; dx < fp[2]; ++dx)
+                for (int dy = 0; dy < fp[3]; ++dy) occupied.insert({fp[0] + dx, fp[1] + dy});
+            if (i < info.entities.size() && info.entities[i].name == "display-panel")
+                labeled.insert({fp[0], fp[1]});
+        }
+        std::set<std::pair<int, int>> handled;
+        for (const auto& c : info.connections) {
+            if (c.external || !prodSet.count(c.itemId) || c.to.empty()) continue;
+            int tx = c.to.back().first, ty = c.to.back().second;
+            if (!handled.insert({tx, ty}).second) continue;
+            bool already = false;
+            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West})
+                if (labeled.count({tx + fbpg::dxOf(d), ty + fbpg::dyOf(d)})) already = true;
+            if (already) continue;
+            double prodRate = 0.0;
+            for (const auto& st : stages)
+                if (st.itemId == c.itemId) prodRate += st.targetRate;
+            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
+                int lx = tx + fbpg::dxOf(d), ly = ty + fbpg::dyOf(d);
+                if (occupied.count({lx, ly})) continue;
+                BlueprintEntity lbl;
+                lbl.entity_number = static_cast<int>(info.entities.size()) + 1;
+                lbl.name = "display-panel";
+                lbl.x = lx + 0.5;
+                lbl.y = ly + 0.5;
+                lbl.direction = Direction::North;
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(c.itemId).c_str(), prodRate);
+                lbl.text = buf;
+                lbl.iconName = stripPrefix(c.itemId);
+                lbl.iconType = isSolidItemId(c.itemId) ? "item" : "fluid";
+                info.entities.push_back(std::move(lbl));
+                info.footprints.push_back({lx, ly, 1, 1});
+                occupied.insert({lx, ly});
+                labeled.insert({lx, ly});
+                break;
+            }
+        }
+    }
+
+    // 5. Finalize (poles, blueprint string) and stamp badge clearly with belt tier and tile pitch.
+    finishLayout(info, hs);
     info.layoutFallback = false;
     info.layoutBadge = "Human · " + chosenBelt + " · pitch 2";
     return info;

@@ -843,7 +843,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
             struct F { double need, per; };
             std::vector<F> left, right;
-            if (needs.size() >= 1) left.push_back({needs[0], bestLong}); // worst case: the busiest belt on A
+            if (needs.size() >= 1) left.push_back({needs[0], std::min(bestNormal, bestLong)}); // near normal may be slower than long
             if (needs.size() >= 2) left.push_back({needs[1], bestNormal});
             if (needs.size() >= 3) right.push_back({needs[2], bestNormal});
             if (b.solidOutput) {
@@ -858,7 +858,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             };
             const int slotsL = b.h - b.portsOn(-1), slotsR = b.h - b.portsOn(1);
             int m = b.count;
-            while (m < 4 * b.count && !(fits(left, slotsL, m) && fits(right, slotsR, m))) ++m;
+            while (m < 8 * b.count && !(fits(left, slotsL, m) && fits(right, slotsR, m))) ++m;
             if (m > b.count && fits(left, slotsL, m) && fits(right, slotsR, m)) {
                 warnOnce(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " + std::to_string(b.count) +
                          ", so their inserters keep up");

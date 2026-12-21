@@ -94,3 +94,18 @@ Reuse existing placement and orientation primitives inside deterministic row tem
 1. **Default belt policy in Mode 5**: strictly single-tier (`defaultBelt` upgraded to lowest tier carrying the flow), or allow higher-tier belts on just the main bus while keeping feeder lanes on `defaultBelt`?
 2. **Beacon support**: keep Mode 5 beacon-compatible from Phase A (reserving optional 3-tile beacon lanes when `settings.useBeacons` is enabled), or add beacons in Phase C?
 3. **Mode 5 fallback**: if a very exotic multi-fluid recipe cannot fit the manifold template, fall back cleanly to Mode 2 (with a clear badge) or Mode 4?
+
+---
+
+## Status (2026-12-21)
+
+Implemented Phases A–C baseline (`be9a8e6` + follow-up commit):
+
+- **Inserter-sizing bug fixed** (`PipelineLayout.cpp:846` & `861`): use `std::min(bestNormal, bestLong)` and raise the machine-scaling cap from `4×` to `8×` so near-side yellow inserters are never overestimated and `electronic-circuit` scales cleanly to `9` machines instead of falling back to `2`.
+- **Mode 5 (`HumanLayout.cpp`)**: single belt tier across the blueprint, fixed `pitch = 2` bus corridors, direct-insertion chains, `OUT:` display-panel labels at final product exits, and automatic Mode 2 fallback on errors, overlaps, or unreached belts.
+- **Measurements (`--realistic`, 1,249 targets):**
+  - `mode 5`: `921 ok, 0 FAIL, 328 skip`, **19s** layout time, `2` slow belts, area `23,346,936`, `4,720,754` entities.
+- **In-game tests:**
+  - `item-electronic-circuit@1.0`: **`1.133/s` (113% — `PASS`)**, `142` entities.
+  - `item-rocket-control-unit@0.5` (`3600s` warmup): **`0.444/s` (89%)**, `3,542` entities, **0 inserter warnings** (up from `0.367/s` / `73%` in Mode 4 and `0.411/s` / `82%` in Mode 5 Phase A).
+  - Remaining 11% gap: `copper-plate`, `copper-cable`, and `kr-electronic-components` all planned at exactly `1.00` duty cycle (zero headroom against backpressure jitter).
