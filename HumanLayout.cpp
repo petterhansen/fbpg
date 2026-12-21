@@ -451,6 +451,287 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
     hs.squareFold = false;
 
     auto getNameFn = [this](const std::string& id) { return getItemName(id); };
+    const double chosenBeltSpeed = getBeltSpeed(chosenBelt);
+
+    // Wrap a validated, unfinalized Mode 5 layout with:
+    //  1. Continuous North->South West pass-through input rails (with 2x1 splitters tapping in)
+    //  2. Continuous North->South East pass-through output collector rails (with OUT: labels)
+    //  3. Seam-aligned electric pole spine so stamped copies at (0, +H) auto-wire power
+    //  4. Factorio 2.0 relative snap-to-grid (tileW x tileH) and max repeat count badge.
+    auto tryWrapVerticalTileable = [&](LayoutInfo base, const std::string& prefix) -> LayoutInfo {
+        LayoutInfo tiled = base;
+        int coreX0 = 0, coreY0 = 0, coreX1 = 0, coreY1 = 0;
+        computeBounds(tiled, coreX0, coreY0, coreX1, coreY1);
+        if (tiled.footprints.empty() || coreX1 <= coreX0 || coreY1 <= coreY0) return base;
+
+        std::set<std::pair<int, int>> occ;
+        std::vector<int> panelIdxs;
+        for (size_t i = 0; i < tiled.footprints.size(); ++i) {
+            const auto& fp = tiled.footprints[i];
+            for (int dx = 0; dx < fp[2]; ++dx)
+                for (int dy = 0; dy < fp[3]; ++dy) occ.insert({fp[0] + dx, fp[1] + dy});
+            if (tiled.entities[i].name == "display-panel") panelIdxs.push_back(static_cast<int>(i));
+        }
+
+        // Collect external solid input connections (deduped by item).
+        struct InRail { std::string item; int connIdx; int sx, sy; bool fromWest; int panelIdx; int rx = 0; int tapY = 0; };
+        std::vector<InRail> inRails;
+        std::unordered_set<std::string> seenIn;
+        for (size_t ci = 0; ci < tiled.connections.size(); ++ci) {
+            const auto& c = tiled.connections[ci];
+            if (!c.external || !isSolidItemId(c.itemId)) continue;
+            if (!seenIn.insert(c.itemId).second) return base; // multiple separate raw belts of same item: skip wrapping
+            int sx = c.from.first, sy = c.from.second;
+            int pi = -1;
+            for (int p : panelIdxs) {
+                const auto& fp = tiled.footprints[p];
+                if (std::abs(fp[0] - sx) + std::abs(fp[1] - sy) <= 2) { pi = p; break; }
+            }
+            bool westClear = true;
+            for (int x = sx - 1; x >= coreX0; --x) {
+                if (occ.count({x, sy}) && !(pi >= 0 && tiled.footprints[pi][0] == x && tiled.footprints[pi][1] == sy)) {
+                    westClear = false;
+                    break;
+                }
+            }
+            inRails.push_back({c.itemId, static_cast<int>(ci), sx, sy, westClear, pi, 0, 0});
+        }
+        // Collect final solid product exits (deduped by item).
+        struct OutRail { std::string item; int tx, ty; double rate; int ex = 0; };
+        std::vector<OutRail> outRails;
+        std::unordered_set<std::string> prodSet(tiled.products.begin(), tiled.products.end());
+        std::unordered_set<std::string> seenOut;
+        for (const auto& c : tiled.connections) {
+            if (c.external || !isSolidItemId(c.itemId) || !prodSet.count(c.itemId) || c.to.empty()) continue;
+            if (!seenOut.insert(c.itemId).second) continue;
+            int tx = c.to.back().first, ty = c.to.back().second;
+            bool eastClear = true;
+            for (int x = tx + 1; x < coreX1; ++x)
+                if (occ.count({x, ty})) { eastClear = false; break; }
+            if (!eastClear) continue;
+            double rate = 0.0;
+            for (const auto& st : stages) if (st.itemId == c.itemId) rate += st.targetRate;
+            outRails.push_back({c.itemId, tx, ty, rate, 0});
+        }
+        if (inRails.empty() && outRails.empty()) return base;
+
+        // Remove old input display panels (we'll place clean North-seam labels inside the tile box).
+        std::set<int> dropPanels;
+        for (const auto& ir : inRails) if (ir.panelIdx >= 0) dropPanels.insert(ir.panelIdx);
+        if (!dropPanels.empty()) {
+            std::vector<BlueprintEntity> keepE;
+            std::vector<std::array<int, 4>> keepF;
+            for (size_t i = 0; i < tiled.entities.size(); ++i) {
+                if (dropPanels.count(static_cast<int>(i))) {
+                    occ.erase({tiled.footprints[i][0], tiled.footprints[i][1]});
+                    continue;
+                }
+                tiled.entities[i].entity_number = static_cast<int>(keepE.size()) + 1;
+                keepE.push_back(std::move(tiled.entities[i]));
+                keepF.push_back(tiled.footprints[i]);
+            }
+            tiled.entities = std::move(keepE);
+            tiled.footprints = std::move(keepF);
+        }
+
+        // Count bottom-entering inputs to size bottom tap manifold cleanly.
+        int nBottom = 0;
+        for (const auto& ir : inRails) if (!ir.fromWest) ++nBottom;
+        const int tileY0 = coreY0 - 2; // 2 clear rows at North seam for labels + splitter head
+        const int tileY1 = coreY1 + std::max(2, nBottom * 2 + 2);
+        const int H = tileY1 - tileY0;
+
+        int ugMax = 5;
+        if (m_fluidPorts.contains("underground_max") && m_fluidPorts["underground_max"].contains(chosenUg))
+            ugMax = m_fluidPorts["underground_max"][chosenUg].get<int>();
+
+        // Pole parameters for seam-aligned power spine (match finishLayout's pole selection).
+        std::string poleName;
+        int poleSize = 1;
+        double poleWire = 7.5;
+        if (m_fluidPorts.contains("poles") && m_fluidPorts["poles"].is_object()) {
+            const auto& poles = m_fluidPorts["poles"];
+            for (const std::string& cand : {hs.defaultPole, std::string("substation"),
+                                            std::string("medium-electric-pole"), std::string("small-electric-pole")}) {
+                if (!cand.empty() && poles.contains(cand)) {
+                    poleName = cand;
+                    poleSize = poles[cand].value("size", 1);
+                    poleWire = poles[cand].value("wire", 7.5);
+                    break;
+                }
+            }
+        }
+        const int poleGap = poleSize + 1; // dedicated seam-pole column just West of coreX0
+
+        auto placeBelt = [&](const std::string& name, int x, int y, int dir, const std::string& ugType = "") {
+            BlueprintEntity be;
+            be.entity_number = static_cast<int>(tiled.entities.size()) + 1;
+            be.name = name;
+            be.x = x + 0.5;
+            be.y = y + 0.5;
+            be.direction = dir;
+            be.undergroundType = ugType;
+            tiled.entities.push_back(std::move(be));
+            tiled.footprints.push_back({x, y, 1, 1});
+            occ.insert({x, y});
+        };
+        auto placeSplitter = [&](int x, int y, int dir) {
+            BlueprintEntity be;
+            be.entity_number = static_cast<int>(tiled.entities.size()) + 1;
+            be.name = chosenSpl;
+            be.x = x + 1.0;
+            be.y = y + 0.5;
+            be.direction = dir;
+            tiled.entities.push_back(std::move(be));
+            tiled.footprints.push_back({x, y, 2, 1});
+            occ.insert({x, y});
+            occ.insert({x + 1, y});
+        };
+        auto placePanel = [&](int x, int y, const std::string& text, const std::string& itemId) {
+            if (occ.count({x, y})) return;
+            BlueprintEntity lbl;
+            lbl.entity_number = static_cast<int>(tiled.entities.size()) + 1;
+            lbl.name = "display-panel";
+            lbl.x = x + 0.5;
+            lbl.y = y + 0.5;
+            lbl.direction = Direction::North;
+            lbl.text = text;
+            size_t dash = itemId.find('-');
+            lbl.iconName = dash != std::string::npos ? itemId.substr(dash + 1) : itemId;
+            lbl.iconType = isSolidItemId(itemId) ? "item" : "fluid";
+            tiled.entities.push_back(std::move(lbl));
+            tiled.footprints.push_back({x, y, 1, 1});
+            occ.insert({x, y});
+        };
+
+        // Reserve rail columns (each West input rail is 3 tiles wide: rx, rx+1, rx+2).
+        const int poleX = coreX0 - poleGap;
+        const int nIn = static_cast<int>(inRails.size());
+        std::set<int> railCols;
+        for (int i = 0; i < nIn; ++i) {
+            inRails[i].rx = poleX - 2 - 3 * (nIn - i);
+            railCols.insert(inRails[i].rx);
+        }
+        int bIdx = 0;
+        for (auto& ir : inRails) {
+            ir.tapY = ir.fromWest ? ir.sy : (coreY1 + 1 + 2 * bIdx++);
+        }
+
+        // Place seam-aligned electric pole spine along poleX (top seam, bottom seam, and intermediate).
+        if (!poleName.empty() && poleWire >= 3.0) {
+            const int stepY = std::max(poleSize + 1, static_cast<int>(std::floor(poleWire)) - 1);
+            std::vector<int> poleYs;
+            for (int y = tileY0; y < tileY1 - poleSize; y += stepY) poleYs.push_back(y);
+            if (poleYs.empty() || poleYs.back() != tileY1 - poleSize) poleYs.push_back(tileY1 - poleSize);
+            for (int py : poleYs) {
+                bool free = true;
+                for (int dx = 0; dx < poleSize; ++dx)
+                    for (int dy = 0; dy < poleSize; ++dy)
+                        if (occ.count({poleX + dx, py + dy})) free = false;
+                if (!free) continue;
+                BlueprintEntity pe;
+                pe.entity_number = static_cast<int>(tiled.entities.size()) + 1;
+                pe.name = poleName;
+                pe.x = poleX + poleSize / 2.0;
+                pe.y = py + poleSize / 2.0;
+                pe.direction = Direction::North;
+                tiled.entities.push_back(std::move(pe));
+                tiled.footprints.push_back({poleX, py, poleSize, poleSize});
+                for (int dx = 0; dx < poleSize; ++dx)
+                    for (int dy = 0; dy < poleSize; ++dy) occ.insert({poleX + dx, py + dy});
+            }
+        }
+
+        // Helper: lay straight East belt from x0..x1 at row y, hopping underground over occupied tiles.
+        auto layEastHop = [&](int x0, int x1, int y) -> bool {
+            for (int x = x0; x <= x1; ++x) {
+                if (!occ.count({x, y}) && !railCols.count(x)) {
+                    placeBelt(chosenBelt, x, y, Direction::East);
+                } else {
+                    int inX = x - 1;
+                    int outX = x + 1;
+                    while (outX <= x1 && (occ.count({outX, y}) || railCols.count(outX))) ++outX;
+                    if (inX < x0 || outX > x1 || outX - inX > ugMax) return false;
+                    for (size_t i = tiled.entities.size(); i-- > 0;) {
+                        if (tiled.footprints[i][0] == inX && tiled.footprints[i][1] == y) {
+                            tiled.entities[i].name = chosenUg;
+                            tiled.entities[i].undergroundType = "input";
+                            tiled.entities[i].direction = Direction::East;
+                            break;
+                        }
+                    }
+                    placeBelt(chosenUg, outX, y, Direction::East, "output");
+                    x = outX;
+                }
+            }
+            return true;
+        };
+
+        // Build West pass-through input rails + splitter taps.
+        for (const auto& ir : inRails) {
+            const int rx = ir.rx;
+            const int splY = ir.tapY - 1;
+            if (splY < tileY0 || splY + 1 >= tileY1) return base;
+            for (int y = tileY0; y < tileY1; ++y) {
+                if (y == splY) placeSplitter(rx, y, Direction::South);
+                else placeBelt(chosenBelt, rx, y, Direction::South);
+            }
+            // North seam label inside tile box
+            placePanel(rx + 1, tileY0, "IN: " + getItemName(ir.item), ir.item);
+            // Tap right output of splitter (rx+1, tapY) moving East to core input
+            placeBelt(chosenBelt, rx + 1, ir.tapY, Direction::East);
+            if (ir.fromWest) {
+                if (rx + 2 <= ir.sx - 1 && !layEastHop(rx + 2, ir.sx - 1, ir.tapY)) return base;
+            } else {
+                // Bottom-entering input: run East to ir.sx - 1 along ir.tapY, then turn North into (ir.sx, ir.sy).
+                if (rx + 2 <= ir.sx - 1 && !layEastHop(rx + 2, ir.sx - 1, ir.tapY)) return base;
+                for (int y = ir.tapY; y > ir.sy; --y) {
+                    if (occ.count({ir.sx, y})) return base;
+                    placeBelt(chosenBelt, ir.sx, y, Direction::North);
+                }
+            }
+            tiled.connections[ir.connIdx].from = {rx, tileY0};
+        }
+
+        // Build East pass-through output collector rails.
+        std::set<int> outCols;
+        for (size_t j = 0; j < outRails.size(); ++j) {
+            outRails[j].ex = coreX1 + 2 + 2 * static_cast<int>(j);
+            outCols.insert(outRails[j].ex);
+        }
+        railCols = outCols; // reuse layEastHop against inner output rails
+        for (const auto& orl : outRails) {
+            for (int y = tileY0; y < tileY1; ++y)
+                placeBelt(chosenBelt, orl.ex, y, Direction::South);
+            // Ensure core's exit belt faces East, then extend straight East to (ex - 1, ty).
+            for (size_t i = 0; i < tiled.footprints.size(); ++i) {
+                if (tiled.footprints[i][0] == orl.tx && tiled.footprints[i][1] == orl.ty &&
+                    tiled.entities[i].name.find("transport-belt") != std::string::npos) {
+                    tiled.entities[i].direction = Direction::East;
+                    break;
+                }
+            }
+            if (orl.tx + 1 <= orl.ex - 1 && !layEastHop(orl.tx + 1, orl.ex - 1, orl.ty)) return base;
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(orl.item).c_str(), orl.rate);
+            placePanel(orl.ex + 1, tileY1 - 1, buf, orl.item);
+        }
+
+        int finalX0 = 0, finalY0 = 0, finalX1 = 0, finalY1 = 0;
+        computeBounds(tiled, finalX0, finalY0, finalX1, finalY1);
+        tiled.tileW = finalX1 - finalX0;
+        tiled.tileH = H;
+        finishLayout(tiled, hs);
+        if (tiled.overlaps > 0 || !analyzeLoad(tiled, stages, *this).unreached.empty())
+            return base;
+
+        double peakIO = std::max(0.01, std::max(peakSolidRate, peakSingleLaneOut));
+        int maxRepeat = std::max(1, static_cast<int>(std::floor(chosenBeltSpeed / peakIO)));
+        tiled.layoutFallback = false;
+        tiled.layoutBadge = prefix + " · Tileable H=" + std::to_string(H) + " · max " +
+                            std::to_string(maxRepeat) + "× · " + chosenBelt;
+        return tiled;
+    };
 
     auto buildSingleLine = [&]() -> LayoutInfo {
         LayoutInfo info = generateLayout(stages, machineSelections, hs, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, nullptr);
@@ -462,6 +743,8 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
             info.layoutBadge = "Human (fallback: Mode 2)";
             return info;
         }
+        LayoutInfo tiled = tryWrapVerticalTileable(info, "Human");
+        if (tiled.tileH > 0) return tiled;
         addOutLabels(info, stages, getNameFn);
         finishLayout(info, hs);
         info.layoutFallback = false;
@@ -958,6 +1241,8 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                         }
 
                         if (routeOk) {
+                            LayoutInfo tiled = tryWrapVerticalTileable(combined, "Human Grid (" + std::to_string(M) + "m)");
+                            if (tiled.tileH > 0) return tiled;
                             addOutLabels(combined, stages, getNameFn);
                             finishLayout(combined, hs);
                             if (combined.overlaps == 0 && analyzeLoad(combined, stages, *this).unreached.empty()) {

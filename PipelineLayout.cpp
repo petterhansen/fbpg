@@ -3701,6 +3701,18 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             if (unpowered > 0)
                 info.warnings.push_back("Power: no room for a " + poleName + " near " + std::to_string(unpowered) + " entities");
 
+            // Include any pre-placed poles (e.g. Mode 5 tileable seam spine) in the spanning tree.
+            {
+                std::unordered_set<int> knownPoles(poleIdx.begin(), poleIdx.end());
+                for (size_t ei = 0; ei < entities.size(); ++ei) {
+                    if (knownPoles.count(static_cast<int>(ei))) continue;
+                    if (m_fluidPorts.contains("poles") && m_fluidPorts["poles"].contains(entities[ei].name)) {
+                        poleIdx.push_back(static_cast<int>(ei));
+                        poleReach.push_back(m_fluidPorts["poles"][entities[ei].name].value("wire", reach));
+                    }
+                }
+            }
+
             // Join the poles into one network.
             auto centre = [&](int e) { return std::make_pair(entities[e].x, entities[e].y); };
             auto dist = [&](int a, int b) {
@@ -3900,6 +3912,10 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
     bp["blueprint"]["item"] = "blueprint";
     bp["blueprint"]["label"] = "Production line";
     bp["blueprint"]["version"] = kBlueprintVersion;
+    if (info.tileW > 0 && info.tileH > 0) {
+        bp["blueprint"]["snap-to-grid"] = {{"x", info.tileW}, {"y", info.tileH}};
+        bp["blueprint"]["absolute-snapping"] = false;
+    }
     bp["blueprint"]["entities"] = json::array();
     for (const auto& ent : entities) {
         json e;

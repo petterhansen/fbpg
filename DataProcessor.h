@@ -286,6 +286,7 @@ struct LayoutInfo {
     std::string layoutBadge; // optional status badge (e.g. Mode 4 "2D Synthesized" vs "Dense fallback")
     bool layoutFallback = false;
     double estimatedPowerMW = 0.0; // estimated total electric demand (or output for power plants) in MW
+    int tileW = 0, tileH = 0;      // when > 0, emit Factorio 2.0 relative snap-to-grid for tileable blueprints
 };
 
 enum class PowerPlantType {
