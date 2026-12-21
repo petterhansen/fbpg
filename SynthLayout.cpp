@@ -4719,10 +4719,173 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             return steps;
         };
 
-        // 1. Final product exits: extend along the shortest clear cardinal ray (preferring East on ties).
+        auto escapeBeltToPerimeter = [&](int startX, int startY, int startDir, bool forward,
+                                         const std::string& beltName, int ignorePanelIdx,
+                                         int& outEndX, int& outEndY, int& outEndDir) -> bool {
+            std::string ugName = beltName;
+            size_t upos = ugName.find("transport-belt");
+            if (upos != std::string::npos) ugName.replace(upos, std::string("transport-belt").size(), "underground-belt");
+            int ugMax = ugMaxMap.count(ugName) ? ugMaxMap[ugName] : 5;
+            int ugId = board.nameId(ugName);
+            const int bw = board.w, bh = board.h;
+            const int nStates = bw * bh * 8;
+            auto sid = [&](int x, int y, int di, int h) { return (((y - board.y0) * bw + (x - board.x0)) * 4 + di) * 2 + h; };
+            auto minPerimDist = [&](int x, int y) {
+                int dW = std::max(0, x - (minEntX - 1));
+                int dE = std::max(0, maxEntX - x);
+                int dN = std::max(0, y - (minEntY - 1));
+                int dS = std::max(0, maxEntY - y);
+                return std::min({dW, dE, dN, dS});
+            };
+            auto tileOk = [&](int x, int y) {
+                if (!board.in(x, y)) return false;
+                if (board.f(x, y) & (fbpg::RouterBoard::Occupied | fbpg::RouterBoard::FedInto | fbpg::RouterBoard::Grabbed))
+                    return false;
+                return fpFree(x, y, ignorePanelIdx);
+            };
+            std::vector<int> gCost(nStates, INT_MAX / 4), parent(nStates, -1);
+            using QItem = std::pair<int, int>;
+            std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
+            int initDi = fbpg::dirIndex(forward ? startDir : fbpg::opposite(startDir));
+            int s0 = sid(startX, startY, initDi, 0);
+            gCost[s0] = 0;
+            pq.push({10 * minPerimDist(startX, startY), s0});
+            int bestGoal = -1;
+            int exp = 0;
+            constexpr int kMaxEscExp = 15000;
+            while (!pq.empty() && exp < kMaxEscExp) {
+                auto [f, s] = pq.top(); pq.pop();
+                int isH = s & 1, di = (s >> 1) & 3, cell = s >> 3;
+                int x = board.x0 + (cell % bw), y = board.y0 + (cell / bw);
+                if (!isH && !(x == startX && y == startY) &&
+                    (x <= minEntX - 1 || x >= maxEntX || y <= minEntY - 1 || y >= maxEntY)) {
+                    bestGoal = s;
+                    break;
+                }
+                if (f - 10 * minPerimDist(x, y) > gCost[s]) continue;
+                ++exp;
+                int curD = fbpg::kDirs[di];
+                for (int ndi = 0; ndi < 4; ++ndi) {
+                    int nd = fbpg::kDirs[ndi];
+                    if (isH && nd != curD) continue;
+                    if (x == startX && y == startY && !forward && nd != curD) continue;
+                    if (nd == fbpg::opposite(curD)) continue;
+                    int nx = x + fbpg::dxOf(nd), ny = y + fbpg::dyOf(nd);
+                    if (!tileOk(nx, ny)) continue;
+                    int ng = gCost[s] + 10 + (nd != curD ? 4 : 0);
+                    int ns = sid(nx, ny, ndi, 0);
+                    if (ng < gCost[ns]) {
+                        gCost[ns] = ng; parent[ns] = s;
+                        pq.push({ng + 10 * minPerimDist(nx, ny), ns});
+                    }
+                }
+                if (!isH && !(x == startX && y == startY)) {
+                    int axis = (curD == Direction::East || curD == Direction::West) ? 0 : 1;
+                    if (hierTunnelUg[axis][board.at(x, y)] != ugId) {
+                        for (int k = 2; k <= ugMax; ++k) {
+                            int ex = x + k * fbpg::dxOf(curD), ey = y + k * fbpg::dyOf(curD);
+                            if (!board.in(ex, ey)) break;
+                            int mx = x + (k - 1) * fbpg::dxOf(curD), my = y + (k - 1) * fbpg::dyOf(curD);
+                            int mid = board.at(mx, my);
+                            if (hierTunnelUg[axis][mid] == ugId ||
+                                (board.ugName[mid] == ugId && (board.ugDir[mid] == curD || board.ugDir[mid] == fbpg::opposite(curD))))
+                                break;
+                            if (!tileOk(ex, ey)) continue;
+                            if (hierTunnelUg[axis][board.at(ex, ey)] == ugId) continue;
+                            int ng = gCost[s] + 10 * k + 18;
+                            int ns = sid(ex, ey, di, 1);
+                            if (ng < gCost[ns]) {
+                                gCost[ns] = ng; parent[ns] = s;
+                                pq.push({ng + 10 * minPerimDist(ex, ey), ns});
+                            }
+                        }
+                    }
+                }
+            }
+            if (bestGoal < 0) return false;
+            struct EscStep { int x, y, dir, h; };
+            std::vector<EscStep> steps;
+            for (int cur = bestGoal; cur >= 0; cur = parent[cur]) {
+                int isH = cur & 1, di = (cur >> 1) & 3, cell = cur >> 3;
+                steps.push_back({board.x0 + (cell % bw), board.y0 + (cell / bw), fbpg::kDirs[di], isH});
+            }
+            std::reverse(steps.begin(), steps.end());
+            // Reject any self-revisited tile.
+            std::set<std::pair<int, int>> seen;
+            for (const auto& st : steps) if (!seen.insert({st.x, st.y}).second) return false;
+            if (steps.size() < 2) return false;
+
+            if (forward) {
+                for (size_t k = 1; k < steps.size(); ++k) {
+                    bool isEnd = (k + 1 == steps.size());
+                    int d = isEnd ? steps[k].dir : steps[k + 1].dir;
+                    BlueprintEntity be;
+                    be.x = steps[k].x + 0.5;
+                    be.y = steps[k].y + 0.5;
+                    be.direction = d;
+                    if (!isEnd && steps[k + 1].h) {
+                        be.name = ugName; be.undergroundType = "input"; be.direction = steps[k + 1].dir;
+                    } else if (steps[k].h) {
+                        be.name = ugName; be.undergroundType = "output"; be.direction = steps[k].dir;
+                        int axis = (steps[k].dir == Direction::East || steps[k].dir == Direction::West) ? 0 : 1;
+                        int x0 = steps[k - 1].x, y0 = steps[k - 1].y, x1 = steps[k].x, y1 = steps[k].y;
+                        int sdx = (x1 > x0) ? 1 : (x1 < x0 ? -1 : 0);
+                        int sdy = (y1 > y0) ? 1 : (y1 < y0 ? -1 : 0);
+                        for (int tx2 = x0, ty2 = y0; ; tx2 += sdx, ty2 += sdy) {
+                            hierTunnelUg[axis][board.at(tx2, ty2)] = ugId;
+                            if (tx2 == x1 && ty2 == y1) break;
+                        }
+                    } else {
+                        be.name = beltName;
+                    }
+                    combined.entities.push_back(be);
+                    combined.footprints.push_back({steps[k].x, steps[k].y, 1, 1});
+                    board.addEntity(be, {steps[k].x, steps[k].y, 1, 1});
+                }
+                outEndX = steps.back().x;
+                outEndY = steps.back().y;
+                outEndDir = steps.back().dir;
+            } else {
+                // Backward search: flow goes from steps.back() -> steps[0].
+                for (size_t k = steps.size() - 1; k >= 1; --k) {
+                    int flowD = fbpg::opposite(steps[k].dir);
+                    BlueprintEntity be;
+                    be.x = steps[k].x + 0.5;
+                    be.y = steps[k].y + 0.5;
+                    be.direction = flowD;
+                    if (steps[k].h) {
+                        be.name = ugName; be.undergroundType = "input"; be.direction = flowD;
+                    } else if (k + 1 < steps.size() && steps[k + 1].h) {
+                        be.name = ugName; be.undergroundType = "output"; be.direction = fbpg::opposite(steps[k + 1].dir);
+                        int axis = (steps[k + 1].dir == Direction::East || steps[k + 1].dir == Direction::West) ? 0 : 1;
+                        int x0 = steps[k + 1].x, y0 = steps[k + 1].y, x1 = steps[k].x, y1 = steps[k].y;
+                        int sdx = (x1 > x0) ? 1 : (x1 < x0 ? -1 : 0);
+                        int sdy = (y1 > y0) ? 1 : (y1 < y0 ? -1 : 0);
+                        for (int tx2 = x0, ty2 = y0; ; tx2 += sdx, ty2 += sdy) {
+                            hierTunnelUg[axis][board.at(tx2, ty2)] = ugId;
+                            if (tx2 == x1 && ty2 == y1) break;
+                        }
+                    } else {
+                        be.name = beltName;
+                    }
+                    combined.entities.push_back(be);
+                    combined.footprints.push_back({steps[k].x, steps[k].y, 1, 1});
+                    board.addEntity(be, {steps[k].x, steps[k].y, 1, 1});
+                }
+                outEndX = steps.back().x;
+                outEndY = steps.back().y;
+                outEndDir = fbpg::opposite(steps.back().dir);
+            }
+            return true;
+        };
+
+        // 1. Final product exits: extend along the shortest clear cardinal ray (preferring East on ties),
+        //    or fall back to a best-effort A* escape with underground belts if landlocked.
+        std::set<std::pair<int, int>> handledEnds;
         for (const auto& c : combined.connections) {
             if (c.external || !prodSet.count(c.itemId) || c.to.empty()) continue;
             int tx = c.to.back().first, ty = c.to.back().second;
+            if (!handledEnds.insert({tx, ty}).second) continue;
             int bi = findBeltAt(tx, ty);
             bool already = false;
             for (int d : {Direction::East, Direction::South, Direction::North, Direction::West})
@@ -4752,9 +4915,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         be.direction = bestDir;
                         combined.entities.push_back(be);
                         combined.footprints.push_back({x, y, 1, 1});
+                        board.addEntity(be, {x, y, 1, 1});
                         if (x == bestEx && y == bestEy) break;
                     }
                     tx = bestEx; ty = bestEy; lblPref = bestDir;
+                } else {
+                    int escX = tx, escY = ty, escD = combined.entities[bi].direction;
+                    if (escapeBeltToPerimeter(tx, ty, combined.entities[bi].direction, true,
+                                              combined.entities[bi].name, -1, escX, escY, escD)) {
+                        tx = escX; ty = escY; lblPref = escD;
+                    }
                 }
             }
             double prodRate = 0.0;
@@ -4781,7 +4951,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
         }
 
-        // 2. External raw belt inputs: if buried inside the bounding box, pull straight out along the shortest clear ray.
+        // 2. External raw belt inputs: if buried inside the bounding box, pull straight out along the shortest clear ray,
+        //    or fall back to a best-effort A* escape with underground belts if landlocked.
         for (auto& c : combined.connections) {
             if (!c.external || isFluid(c.itemId)) continue;
             int sx = c.from.first, sy = c.from.second;
@@ -4791,11 +4962,10 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             // Already on the outer perimeter?
             int dummyX = 0, dummyY = 0;
             if (clearRay(sx, sy, Direction::West, pi, dummyX, dummyY) == 1) continue;
-            // Pick shortest clear cardinal ray (preferring West, then same axis).
+            // Pick shortest clear cardinal ray along the belt's axis (no side-loading lane limits).
             int bestDir = -1, bestSteps = INT_MAX, bestEx = sx, bestEy = sy;
             const int inDir = combined.entities[bi].direction;
             for (int d : {Direction::West, Direction::North, Direction::South, Direction::East}) {
-                // Only extend straight into the back of the input belt to avoid accidental side-loading lane limits.
                 if (d != fbpg::opposite(inDir)) continue;
                 int ex = sx, ey = sy;
                 int st = clearRay(sx, sy, d, pi, ex, ey);
@@ -4803,26 +4973,40 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     bestSteps = st; bestDir = d; bestEx = ex; bestEy = ey;
                 }
             }
-            if (bestDir < 0) continue;
-            const std::string beltName = combined.entities[bi].name;
-            const int feedDir = fbpg::opposite(bestDir);
-            int dx = fbpg::dxOf(bestDir), dy = fbpg::dyOf(bestDir);
-            for (int x = sx + dx, y = sy + dy; ; x += dx, y += dy) {
-                BlueprintEntity be;
-                be.name = beltName;
-                be.x = x + 0.5;
-                be.y = y + 0.5;
-                be.direction = feedDir;
-                combined.entities.push_back(be);
-                combined.footprints.push_back({x, y, 1, 1});
-                if (x == bestEx && y == bestEy) break;
-            }
-            c.from = {bestEx, bestEy};
-            if (pi >= 0) {
-                int lx = bestEx + dx, ly = bestEy + dy;
-                combined.entities[pi].x = lx + 0.5;
-                combined.entities[pi].y = ly + 0.5;
-                combined.footprints[pi] = {lx, ly, 1, 1};
+            if (bestDir >= 0) {
+                const std::string beltName = combined.entities[bi].name;
+                const int feedDir = fbpg::opposite(bestDir);
+                int dx = fbpg::dxOf(bestDir), dy = fbpg::dyOf(bestDir);
+                for (int x = sx + dx, y = sy + dy; ; x += dx, y += dy) {
+                    BlueprintEntity be;
+                    be.name = beltName;
+                    be.x = x + 0.5;
+                    be.y = y + 0.5;
+                    be.direction = feedDir;
+                    combined.entities.push_back(be);
+                    combined.footprints.push_back({x, y, 1, 1});
+                    board.addEntity(be, {x, y, 1, 1});
+                    if (x == bestEx && y == bestEy) break;
+                }
+                c.from = {bestEx, bestEy};
+                if (pi >= 0) {
+                    int lx = bestEx + dx, ly = bestEy + dy;
+                    combined.entities[pi].x = lx + 0.5;
+                    combined.entities[pi].y = ly + 0.5;
+                    combined.footprints[pi] = {lx, ly, 1, 1};
+                }
+            } else if (sx > minEntX && sx < maxEntX - 1 && sy > minEntY && sy < maxEntY - 1) {
+                int escX = sx, escY = sy, escD = inDir;
+                if (escapeBeltToPerimeter(sx, sy, inDir, false, combined.entities[bi].name, pi, escX, escY, escD)) {
+                    c.from = {escX, escY};
+                    if (pi >= 0) {
+                        int opp = fbpg::opposite(escD);
+                        int lx = escX + fbpg::dxOf(opp), ly = escY + fbpg::dyOf(opp);
+                        combined.entities[pi].x = lx + 0.5;
+                        combined.entities[pi].y = ly + 0.5;
+                        combined.footprints[pi] = {lx, ly, 1, 1};
+                    }
+                }
             }
         }
     }
