@@ -525,6 +525,7 @@ int DataProcessor::computeStageMachines(const ProductionStage& stage, const nloh
     double prodMult = 1.0 + std::max(0.0, stage.productivityBonus);
     double speedMult = stage.speedMultiplier > 0.0 ? stage.speedMultiplier : 1.0;
     double raw = stage.targetRate / ((recipeYield * prodMult / recipeTime) * outMachine.speed * speedMult);
+    if (settings.dutyCap > 0.0 && settings.dutyCap < 1.0) raw /= settings.dutyCap;
     if (!std::isfinite(raw) || raw > 1e9) return INT32_MAX;
     return static_cast<int>(std::ceil(raw));
 }

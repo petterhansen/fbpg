@@ -304,6 +304,7 @@ struct GlobalSettings {
     std::string defaultPole; // electric pole placed for power coverage
     int inserterResearch = 0; // inserter capacity bonus research done (0-7): items per swing
     int layoutMode = 1;      // 0 spacious, 1 compact, 2 dense (mirrored pairs), 3 dual-sided, 4 synthesizer (2D place & route), 5 human (tileable)
+    double dutyCap = 1.0;    // max planned machine duty cycle (e.g. 0.96 in Mode 5 for backpressure headroom)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
     bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block
     bool trainStations = false; // add an unloading station for the inputs and a loading one for the product
