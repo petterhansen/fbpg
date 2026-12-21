@@ -3727,6 +3727,18 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         reservedApproach.try_emplace({gp.port.x - 1, gp.port.y}, gp.port.item);
         portInner[{gp.port.x, gp.port.y}] = {gp.port.x + 1, gp.port.y};
     }
+    // A branch's first belt (after its splitter) needs a free tile to go on to:
+    // one already taken on every side kills the route on its first step.
+    auto beltCanLeave = [&](int x, int y, int fromX, int fromY, const std::string& item) {
+        for (int d : fbpg::kDirs) {
+            const int nx = x + fbpg::dxOf(d), ny = y + fbpg::dyOf(d);
+            if ((nx == fromX && ny == fromY) || !board.in(nx, ny) || board.f(nx, ny) != 0 || allPortTiles.count({nx, ny})) continue;
+            auto rit = reservedApproach.find({nx, ny});
+            if (rit != reservedApproach.end() && rit->second != item) continue;
+            return true;
+        }
+        return false;
+    };
     // The same as flat tables for the belt search's inner loop.
     std::vector<char> portAt(static_cast<size_t>(board.w) * board.h, 0);
     std::vector<const std::string*> resvAt(static_cast<size_t>(board.w) * board.h, nullptr);
@@ -3783,6 +3795,44 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 }
             }
         }
+    }
+    // The clusters' pipe networks, one id per tile (-1 elsewhere): pipes join every
+    // pipe-like beside them, a pipe-to-ground its open side and its underground
+    // partner. A port's route may then touch, on any side, cluster pipes of the
+    // network its inner side joins (the same fluid), not only the inner tile.
+    std::vector<int> clusterNet(hierGridSize, -1);
+    {
+        const int ptgId = board.nameId(pipes.toGround);
+        std::vector<int> uf(hierGridSize);
+        std::iota(uf.begin(), uf.end(), 0);
+        std::function<int(int)> find = [&](int a) { while (uf[a] != a) a = uf[a] = uf[uf[a]]; return a; };
+        auto opensTo = [&](int id, int dir) { // the pipe-like at id joins its neighbour in direction dir
+            return board.ugName[id] != ptgId || board.ugDir[id] == dir;
+        };
+        for (int y = board.y0; y < board.y0 + board.h; ++y)
+            for (int x = board.x0; x < board.x0 + board.w; ++x) {
+                const int id = board.at(x, y);
+                if (hierPipeFluid[id] != 999999) continue;
+                for (int d : {Direction::East, Direction::South}) {
+                    const int nx = x + fbpg::dxOf(d), ny = y + fbpg::dyOf(d);
+                    if (!board.in(nx, ny)) continue;
+                    const int nid = board.at(nx, ny);
+                    if (hierPipeFluid[nid] == 999999 && opensTo(id, d) && opensTo(nid, fbpg::opposite(d))) uf[find(id)] = find(nid);
+                }
+                if (board.ugName[id] == ptgId) { // its underground partner, behind it
+                    const int bd = fbpg::opposite(board.ugDir[id]);
+                    for (int k = 1; k <= pipes.toGroundMax; ++k) {
+                        const int tx = x + k * fbpg::dxOf(bd), ty = y + k * fbpg::dyOf(bd);
+                        if (!board.in(tx, ty)) break;
+                        const int tid = board.at(tx, ty);
+                        if (board.ugName[tid] != ptgId) continue;
+                        if (board.ugDir[tid] == bd) uf[find(id)] = find(tid);
+                        if (board.ugDir[tid] == bd || board.ugDir[tid] == board.ugDir[id]) break;
+                    }
+                }
+            }
+        for (size_t id = 0; id < hierGridSize; ++id)
+            if (hierPipeFluid[id] == 999999) clusterNet[id] = find(static_cast<int>(id));
     }
     // Same for the clusters' underground belt tunnels: a same-tier underground end
     // placed inside one would pair with the tunnel's entrance in the game and
@@ -3942,6 +3992,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         if (board.f(sx2, sy2) != 0 || board.f(outX, outY) != 0) continue;
                         if (allPortTiles.count({sx2, sy2}) || allPortTiles.count({outX, outY})) continue;
                         if (reservedApproach.count({sx2, sy2}) || reservedApproach.count({outX, outY})) continue;
+                        if (!beltCanLeave(outX, outY, sx2, sy2, item)) continue;
                         // Replace belt at bn.entIdx with a 1x2 splitter.
                         const LayoutPort& trunk = exps[bn.src].port; // the splitter sits on that export's belt
                         std::string splName = trunk.belt.empty() ? "splitter" : trunk.belt;
@@ -3979,6 +4030,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             if (board.f(sx2, sy2) != 0 || board.f(outX, outY) != 0) continue;
                             if (allPortTiles.count({sx2, sy2}) || allPortTiles.count({outX, outY})) continue;
                             if (reservedApproach.count({sx2, sy2}) || reservedApproach.count({outX, outY})) continue;
+                            if (!beltCanLeave(outX, outY, sx2, sy2, item)) continue;
                             std::string splName = ep.belt.empty() ? "splitter" : ep.belt;
                             size_t p = splName.find("transport-belt");
                             if (p != std::string::npos) splName.replace(p, std::string("transport-belt").size(), "splitter");
@@ -4010,6 +4062,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
             const int gx = !extraExp ? ip.x : ep.fluid ? ep.x : mergeGx, gy = !extraExp ? ip.y : ep.fluid ? ep.y : mergeGy;
             failSx = sx; failSy = sy; failGx = gx; failGy = gy;
+            int routeNet[2] = {-1, -1}; // the cluster pipe networks the two ends' ports join
+            for (int e = 0; e < 2; ++e) {
+                auto pit = portInner.find(e ? std::make_pair(gx, gy) : std::make_pair(sx, sy));
+                if (pit != portInner.end() && board.in(pit->second.first, pit->second.second))
+                    routeNet[e] = clusterNet[board.at(pit->second.first, pit->second.second)];
+            }
             if (!extraExp) sourceOfImport[{ip.x, ip.y}] = {exps[curSrc].port.x, exps[curSrc].port.y};
 
             if (ep.fluid) {
@@ -4082,6 +4140,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                 // An end joins its own cluster's pipe, on the port's inner side only:
                                 // another side may hold a different fluid's pipe.
                                 if (hierPipeFluid[nid] == 999999) {
+                                    // The pipe networks its own two ports join carry this fluid:
+                                    // touching them anywhere is the same network.
+                                    if (clusterNet[nid] >= 0 && (clusterNet[nid] == routeNet[0] || clusterNet[nid] == routeNet[1])) continue;
                                     if (isEnd) {
                                         auto pit = portInner.find({px, py});
                                         if (pit != portInner.end() && pit->second == std::make_pair(nx, ny)) continue;
@@ -4164,14 +4225,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         std::cerr << "\n";
                         auto dumpWin = [&](const char* lbl, int cx, int cy) {
                             std::cerr << "  " << lbl << " (" << cx << "," << cy << "):\n";
-                            for (int dy = -4; dy <= 4; ++dy) {
+                            for (int dy = -8; dy <= 8; ++dy) {
                                 std::cerr << "    ";
-                                for (int dx = -4; dx <= 4; ++dx) {
+                                for (int dx = -10; dx <= 10; ++dx) {
                                     int px = cx + dx, py = cy + dy;
                                     if (dx == 0 && dy == 0) std::cerr << (lbl[0] == 'S' ? 'S' : 'G');
                                     else if (!board.in(px, py)) std::cerr << '#';
                                     else if (allPortTiles.count({px, py})) std::cerr << 'P';
                                     else if (reservedApproach.count({px, py})) std::cerr << 'R';
+                                    else if (hierPipeFluid[board.at(px, py)] == 999999) std::cerr << 'c'; // a cluster's own pipe
+                                    else if (hierPipeFluid[board.at(px, py)] >= 0 && hierPipeFluid[board.at(px, py)] == myFluidId) std::cerr << 'o';
+                                    else if (hierPipeFluid[board.at(px, py)] >= 0) std::cerr << 'p'; // another fluid's route
                                     else if (board.f(px, py) & fbpg::RouterBoard::Occupied) std::cerr << 'X';
                                     else if (board.f(px, py) != 0) std::cerr << '?';
                                     else std::cerr << '.';
@@ -4371,14 +4435,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                                   << " pqEmpty=" << pq.empty() << "\n";
                         auto dumpWin = [&](const char* lbl, int cx, int cy) {
                             std::cerr << "  " << lbl << " (" << cx << "," << cy << "):\n";
-                            for (int dy = -4; dy <= 4; ++dy) {
+                            for (int dy = -8; dy <= 8; ++dy) {
                                 std::cerr << "    ";
-                                for (int dx = -4; dx <= 4; ++dx) {
+                                for (int dx = -10; dx <= 10; ++dx) {
                                     int px = cx + dx, py = cy + dy;
                                     if (dx == 0 && dy == 0) std::cerr << (lbl[0] == 'S' ? 'S' : 'G');
                                     else if (!board.in(px, py)) std::cerr << '#';
                                     else if (allPortTiles.count({px, py})) std::cerr << 'P';
                                     else if (reservedApproach.count({px, py})) std::cerr << 'R';
+                                    else if (hierPipeFluid[board.at(px, py)] == 999999) std::cerr << 'c'; // a cluster's own pipe
+                                    else if (hierPipeFluid[board.at(px, py)] >= 0 && hierPipeFluid[board.at(px, py)] == myFluidId) std::cerr << 'o';
+                                    else if (hierPipeFluid[board.at(px, py)] >= 0) std::cerr << 'p'; // another fluid's route
                                     else if (board.f(px, py) & fbpg::RouterBoard::Occupied) std::cerr << 'X';
                                     else if (board.f(px, py) != 0) std::cerr << '?';
                                     else std::cerr << '.';
