@@ -3609,6 +3609,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         int nW = std::max(maxX, cx + bw);
                         int nH = std::max(maxY, cy + bh);
                         double nArea = static_cast<double>(nW) * nH;
+                        if (nW > 0 && nH > 3 * nW)
+                            nArea *= 1.0 + 0.25 * (static_cast<double>(nH) / nW - 3.0);
                         for (const auto& l : links) {
                             if (l.a == ci && isPlaced[l.b]) nArea += kWireWeight * linkCost(l, {cx, cy}, pos[l.b]);
                             else if (l.b == ci && isPlaced[l.a]) nArea += kWireWeight * linkCost(l, pos[l.a], {cx, cy});
@@ -3626,6 +3628,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 maxY = std::max(maxY, by + bh);
             }
             double area = static_cast<double>(maxX) * maxY;
+            if (maxX > 0 && maxY > 3 * maxX)
+                area *= 1.0 + 0.25 * (static_cast<double>(maxY) / maxX - 3.0);
             for (const auto& l : links) area += kWireWeight * linkCost(l, pos[l.a], pos[l.b]);
             if (area < bestScore) {
                 bestScore = area;
