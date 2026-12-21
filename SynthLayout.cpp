@@ -385,6 +385,11 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     };
 
     // ---- 1. Expand stages into individual 2D Macro instances -------------------
+    // Producers a stage gets on top, so a cell (1c) leaves enough on belts; the
+    // expansion runs again once when the cells ask for them.
+    std::map<std::string, int> cellExtra;
+    std::set<std::string> cellExtraAsked;
+expandStages:
     std::vector<Macro> macros;
     std::vector<std::string> machineWarnings;
     std::unordered_set<std::string> producedItems;
@@ -413,6 +418,11 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                                    std::to_string(count) + ", so their inserters keep up");
                 count = m;
             }
+        }
+        if (auto ce = cellExtra.find(stage.recipeId); ce != cellExtra.end()) {
+            machineWarnings.push_back(getItemName(stage.itemId) + ": " + std::to_string(ce->second) +
+                                      " more machines, so the ones on belts keep up beside the direct feeds");
+            count += ce->second;
         }
         if (static_cast<int>(macros.size()) + count > kMaxSynthMachines) return fallbackDense("max_machines");
 
@@ -756,7 +766,19 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (cellOf[conss[k]] < 0 && std::find(fp.begin(), fp.end(), conss[k]) == fp.end()) fc.push_back(conss[k]);
                 if (static_cast<int>(fp.size()) < needP || static_cast<int>(fc.size()) < needC) break;
                 // The machines left on belts must still cover the rest.
-                if (restOut - best.a * pMax + 1e-6 < restIn - best.b * cr) break;
+                if (restOut - best.a * pMax + 1e-6 < restIn - best.b * cr) {
+                    if (synthDbg) std::cerr << "CELL_STOP " << item << " cells=" << cells.size() << " restOut=" << restOut << " pMax=" << pMax
+                                            << " a=" << best.a << " restIn=" << restIn << " b=" << best.b << "\n";
+                    // A cell is worth a producer more on the belts (its direct feeds
+                    // save their belts); asked once per item.
+                    const std::string& rid = macros[prods[0]].stage->recipeId;
+                    if (cellExtraAsked.insert(rid).second) {
+                        const double deficit = (restIn - best.b * cr) - (restOut - best.a * pMax);
+                        cellExtra[rid] += static_cast<int>(std::ceil(deficit / pMax - 1e-9));
+                        goto expandStages;
+                    }
+                    break;
+                }
                 // The chain in order, the attached machine at its end.
                 std::vector<int> chain;
                 size_t kp = 0, kc = 0;
