@@ -4731,7 +4731,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         };
 
         auto escapeBeltToPerimeter = [&](int startX, int startY, int startDir, bool forward,
-                                         const std::string& beltName, int ignorePanelIdx,
+                                         std::string beltName, int ignorePanelIdx,
                                          int& outEndX, int& outEndY, int& outEndDir) -> bool {
             std::string ugName = beltName;
             size_t upos = ugName.find("transport-belt");
@@ -4792,17 +4792,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 }
                 if (!isH && !(x == startX && y == startY)) {
                     int axis = (curD == Direction::East || curD == Direction::West) ? 0 : 1;
-                    if (hierTunnelUg[axis][board.at(x, y)] != ugId) {
+                    if (!(hierTunnelUg[axis][board.at(x, y)] & ugBit(ugId))) {
                         for (int k = 2; k <= ugMax; ++k) {
                             int ex = x + k * fbpg::dxOf(curD), ey = y + k * fbpg::dyOf(curD);
                             if (!board.in(ex, ey)) break;
                             int mx = x + (k - 1) * fbpg::dxOf(curD), my = y + (k - 1) * fbpg::dyOf(curD);
                             int mid = board.at(mx, my);
-                            if (hierTunnelUg[axis][mid] == ugId ||
+                            if ((hierTunnelUg[axis][mid] & ugBit(ugId)) ||
                                 (board.ugName[mid] == ugId && (board.ugDir[mid] == curD || board.ugDir[mid] == fbpg::opposite(curD))))
                                 break;
                             if (!tileOk(ex, ey)) continue;
-                            if (hierTunnelUg[axis][board.at(ex, ey)] == ugId) continue;
+                            if (hierTunnelUg[axis][board.at(ex, ey)] & ugBit(ugId)) continue;
                             int ng = gCost[s] + 10 * k + 18;
                             int ns = sid(ex, ey, di, 1);
                             if (ng < gCost[ns]) {
@@ -4843,7 +4843,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         int sdx = (x1 > x0) ? 1 : (x1 < x0 ? -1 : 0);
                         int sdy = (y1 > y0) ? 1 : (y1 < y0 ? -1 : 0);
                         for (int tx2 = x0, ty2 = y0; ; tx2 += sdx, ty2 += sdy) {
-                            hierTunnelUg[axis][board.at(tx2, ty2)] = ugId;
+                            hierTunnelUg[axis][board.at(tx2, ty2)] |= ugBit(ugId);
                             if (tx2 == x1 && ty2 == y1) break;
                         }
                     } else {
@@ -4873,7 +4873,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         int sdx = (x1 > x0) ? 1 : (x1 < x0 ? -1 : 0);
                         int sdy = (y1 > y0) ? 1 : (y1 < y0 ? -1 : 0);
                         for (int tx2 = x0, ty2 = y0; ; tx2 += sdx, ty2 += sdy) {
-                            hierTunnelUg[axis][board.at(tx2, ty2)] = ugId;
+                            hierTunnelUg[axis][board.at(tx2, ty2)] |= ugBit(ugId);
                             if (tx2 == x1 && ty2 == y1) break;
                         }
                     } else {
