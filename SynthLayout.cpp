@@ -398,7 +398,8 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         if (count <= 0) continue;
         {
             // One inserter per item and machine: when it cannot move a machine's
-            // share, add machines (each then runs slower), at most 4x as many.
+            // share, add machines (each then runs slower) until it can. A cap here
+            // left stages short in game (rocket fuel: 10 solid fuel a craft).
             const double yield0 = netYield(recipe, stage.itemId);
             const double crafts = yield0 > 0 ? stage.targetRate / (yield0 * (1.0 + std::max(0.0, stage.productivityBonus))) : 0.0;
             double busiest = isFluid(stage.itemId) ? 0.0 : stage.targetRate;
@@ -407,7 +408,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (!isFluid(el.key())) busiest = std::max(busiest, crafts * std::max(0.0, -netYield(recipe, el.key())));
             const int need = static_cast<int>(std::ceil(busiest / baseInsRate - 1e-9));
             if (need > count) {
-                const int m = std::min(need, 4 * count);
+                const int m = need;
                 machineWarnings.push_back(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " +
                                    std::to_string(count) + ", so their inserters keep up");
                 count = m;
@@ -620,8 +621,13 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // Most a producer can put on a belt: its machine at full speed, through one inserter.
     auto producerMax = [&](int i) {
         const ProductionStage& st = *macros[i].stage;
-        const double cap = st.machinesExact > 1e-9 ? st.targetRate / st.machinesExact : macros[i].outRate;
-        return std::max(macros[i].outRate, std::min(cap, baseInsRate));
+        double cap = st.machinesExact > 1e-9 ? st.targetRate / st.machinesExact : macros[i].outRate;
+        cap = std::min(cap, baseInsRate);
+        // Each input arrives through one inserter too: a furnace's ore inserter
+        // (20 ore a 15 plates) limits it before its plate inserter does.
+        for (const auto& [in, r] : macros[i].inRate)
+            if (r > 1e-9) cap = std::min(cap, baseInsRate * macros[i].outRate / r);
+        return std::max(macros[i].outRate, cap);
     };
     // ---- 1c. Cells: producers and consumers of an item chained in a row ---------
     // P C P C ...: neighbours sit one tile apart and inserters hand the item

@@ -3,7 +3,7 @@
     python tools/ingame_test.py item-electronic-circuit
     python tools/ingame_test.py item-plastic-bar --mode 2 --fold
     python tools/ingame_test.py --sample            # 10 targets from tools/quick_targets.txt
-    python tools/ingame_test.py T --warmup 120 --measure 180 --json out.json
+    python tools/ingame_test.py T --warmup 600 --measure 180 --json out.json
 
 Steps: layout_check.exe makes the blueprint; a headless game (own write-data
 dir tools/ingame/run, own config.ini, own mod folder with only Space
@@ -339,7 +339,9 @@ def main():
     ap.add_argument("--mode", type=int, default=1)
     ap.add_argument("--fold", action="store_true")
     ap.add_argument("--sample", action="store_true", help="10 targets from tools/quick_targets.txt")
-    ap.add_argument("--warmup", type=float, default=120, help="game seconds before measuring")
+    # Long belt nets fill before their far machines see an item: at 120 s rocket
+    # fuel and processing units (mode 4) measured 0.7 and 0 of plan, at 600 s both pass.
+    ap.add_argument("--warmup", type=float, default=600, help="game seconds before measuring")
     ap.add_argument("--measure", type=float, default=180, help="game seconds measured")
     ap.add_argument("--extra-mod", action="append", default=[], help="also load this mod (and its dependencies)")
     ap.add_argument("--inserter-bonus", type=int, default=0,
