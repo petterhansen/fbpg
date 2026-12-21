@@ -17,10 +17,12 @@ bool SpriteLoader::init(const QString& manifestPath, const QString& factorioData
     m_ready = false;
     m_factorioDataDir = factorioDataDir;
     m_manifest.clear();
+    m_icons.clear();
     m_unpackedModDirs.clear();
     m_zipIndices.clear();
     m_rawSheets.clear();
     m_layerCache.clear();
+    m_iconCache.clear();
 
     if (factorioDataDir.isEmpty() || !QFileInfo::exists(manifestPath)) return false;
 
@@ -56,6 +58,17 @@ bool SpriteLoader::init(const QString& manifestPath, const QString& factorioData
         }
     }
 
+    if (doc.contains("icons") && doc["icons"].is_object()) {
+        for (auto it = doc["icons"].begin(); it != doc["icons"].end(); ++it) {
+            if (!it.value().is_object() || !it.value().contains("file")) continue;
+            IconSpec is;
+            is.file = QString::fromStdString(it.value()["file"].get<std::string>());
+            is.size = it.value().value("size", 64);
+            if (!is.file.isEmpty() && is.size > 0)
+                m_icons.insert(QString::fromStdString(it.key()), std::move(is));
+        }
+    }
+
     if (!modsDir.isEmpty() && QDir(modsDir).exists()) indexModsDir(modsDir);
     m_ready = !m_manifest.isEmpty();
     return m_ready;
@@ -64,6 +77,7 @@ bool SpriteLoader::init(const QString& manifestPath, const QString& factorioData
 void SpriteLoader::clearCache() {
     m_rawSheets.clear();
     m_layerCache.clear();
+    m_iconCache.clear();
 }
 
 bool SpriteLoader::hasEntity(const std::string& name) const {
@@ -238,5 +252,34 @@ std::vector<SpriteLayer> SpriteLoader::layersFor(const std::string& name, const 
         out.push_back({std::move(pix), s.shiftX, s.shiftY, wTiles, hTiles});
     }
     m_layerCache.insert(cacheKey, out);
+    return out;
+}
+
+QPixmap SpriteLoader::iconFor(const std::string& id, int targetPx) {
+    if (!m_ready || id.empty() || targetPx <= 0) return {};
+    const QString key = QString("%1|%2").arg(QString::fromStdString(id)).arg(targetPx);
+    auto cit = m_iconCache.find(key);
+    if (cit != m_iconCache.end()) return *cit;
+
+    QString qid = QString::fromStdString(id);
+    auto it = m_icons.find(qid);
+    if (it == m_icons.end()) {
+        // Try stripped prefix or adding item-/fluid-
+        int dash = qid.indexOf('-');
+        QString bare = (qid.startsWith("item-") || qid.startsWith("fluid-")) ? qid.mid(dash + 1) : qid;
+        it = m_icons.find(bare);
+        if (it == m_icons.end()) it = m_icons.find("item-" + bare);
+        if (it == m_icons.end()) it = m_icons.find("fluid-" + bare);
+    }
+    QPixmap out;
+    if (it != m_icons.end()) {
+        QPixmap sheet = loadSheet(it->file);
+        if (!sheet.isNull()) {
+            const int sz = qMin(it->size, qMin(sheet.width(), sheet.height()));
+            if (sz > 0)
+                out = sheet.copy(0, 0, sz, sz).scaled(targetPx, targetPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+    }
+    m_iconCache.insert(key, out);
     return out;
 }

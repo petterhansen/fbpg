@@ -292,9 +292,38 @@ def main():
             if spec:
                 entities[name] = spec
 
+    def extract_icon(e):
+        if isinstance(e.get("icon"), str):
+            return {"file": e["icon"], "size": int(e.get("icon_size", 64))}
+        icons_list = e.get("icons")
+        if isinstance(icons_list, list) and icons_list and isinstance(icons_list[0], dict):
+            fn = icons_list[0].get("icon")
+            if isinstance(fn, str):
+                sz = int(icons_list[0].get("icon_size", e.get("icon_size", 64)))
+                return {"file": fn, "size": sz}
+        return None
+
+    icons = {}
+    for kind in (
+        "item", "tool", "ammo", "capsule", "gun", "armor", "module",
+        "rail-planner", "item-with-entity-data", "repair-tool", "spidertron-remote",
+    ):
+        for name, e in d.get(kind, {}).items():
+            ic = extract_icon(e)
+            if ic:
+                icons["item-" + name] = ic
+    for name, e in d.get("fluid", {}).items():
+        ic = extract_icon(e)
+        if ic:
+            icons["fluid-" + name] = ic
+    for name, e in d.get("recipe", {}).items():
+        ic = extract_icon(e)
+        if ic:
+            icons[name] = ic
+
     with open(dst, "w", encoding="utf-8") as f:
-        json.dump({"entities": entities}, f, separators=(",", ":"))
-    print(f"Wrote {len(entities)} entity sprite specs to {dst}")
+        json.dump({"entities": entities, "icons": icons}, f, separators=(",", ":"))
+    print(f"Wrote {len(entities)} entity sprite specs and {len(icons)} icon specs to {dst}")
 
 
 if __name__ == "__main__":

@@ -2,11 +2,11 @@
 .SYNOPSIS
     Packages a lean, self-contained portable Windows release of FBPG into dist/FBPG-Portable.zip.
 .PARAMETER IncludeIcons
-    Include game-json/icons.png (~28.9 MB) inside the portable archive (default: $true).
-    Pass -IncludeIcons:$false for a ~11 MB metadata-only build.
+    Include legacy game-json/icons.png (~28.9 MB) inside the portable archive (default: $false).
+    Icons are loaded locally from your Factorio install via sprite-manifest.json.
 #>
 param(
-    [switch]$IncludeIcons = $true
+    [switch]$IncludeIcons = $false
 )
 
 $ErrorActionPreference = "Stop"

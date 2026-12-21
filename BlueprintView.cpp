@@ -501,15 +501,20 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             auto* panel = addRect(ent.x - 0.5, ent.y - 0.5, 1, 1, QPen(QColor("#6FA8DC")), QBrush(QColor("#1F3A5A")), 2);
             panel->setToolTip(QString::fromStdString(ent.text));
             IconCoords c;
-            if (m_iconLookup && !ent.iconName.empty() && m_iconLookup(ent.iconType + "-" + ent.iconName, c)) {
-                QPixmap p = icon(c.x, c.y, tileSize * 3 / 4);
-                if (!p.isNull()) {
-                    auto* item = m_scene->addPixmap(p);
-                    item->setPos((ent.x - 0.375) * tileSize, (ent.y - 0.375) * tileSize);
-                    item->setZValue(3);
-                    item->setTransformationMode(Qt::SmoothTransformation);
-                    item->setToolTip(QString::fromStdString(ent.text));
-                }
+            QPixmap p;
+            if (!ent.iconName.empty()) {
+                const std::string fullId = ent.iconType + "-" + ent.iconName;
+                if (!m_spriteSheet.isNull() && m_iconLookup && m_iconLookup(fullId, c))
+                    p = icon(c.x, c.y, tileSize * 3 / 4);
+                else if (ensureSpriteLoader())
+                    p = m_spriteLoader.iconFor(fullId, tileSize * 3 / 4);
+            }
+            if (!p.isNull()) {
+                auto* item = m_scene->addPixmap(p);
+                item->setPos((ent.x - 0.375) * tileSize, (ent.y - 0.375) * tileSize);
+                item->setZValue(3);
+                item->setTransformationMode(Qt::SmoothTransformation);
+                item->setToolTip(QString::fromStdString(ent.text));
             }
         } else if (n == "straight-rail" || n == "train-stop") { // 2x2
             grow(ent.x - 1, ent.y - 1, 2, 2);
@@ -545,7 +550,8 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             if (!addEntityLayers(ent, "default", 1.5, tip)) {
                 QPixmap pix;
                 IconCoords c;
-                if (m_iconLookup && m_iconLookup("item-" + n, c)) pix = icon(c.x, c.y, 64);
+                if (!m_spriteSheet.isNull() && m_iconLookup && m_iconLookup("item-" + n, c)) pix = icon(c.x, c.y, 64);
+                if (pix.isNull() && ensureSpriteLoader()) pix = m_spriteLoader.iconFor("item-" + n, 64);
                 auto* item = new MachineGraphicsItem(r, QColor("#2D6B73"), pix);
                 item->setToolTip(tip);
                 m_scene->addItem(item);
@@ -565,8 +571,12 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             if (!addEntityLayers(ent, dName, 1.5, tip)) {
                 QPixmap pix;
                 IconCoords c;
-                if (!ent.recipe.empty() && m_iconLookup && m_iconLookup(ent.recipe, c)) pix = icon(c.x, c.y, 64);
-                if (pix.isNull()) pix = icon(m.iconCoords.x, m.iconCoords.y, 64);
+                if (!m_spriteSheet.isNull() && !ent.recipe.empty() && m_iconLookup && m_iconLookup(ent.recipe, c)) pix = icon(c.x, c.y, 64);
+                if (pix.isNull() && !m_spriteSheet.isNull()) pix = icon(m.iconCoords.x, m.iconCoords.y, 64);
+                if (pix.isNull() && ensureSpriteLoader()) {
+                    if (!ent.recipe.empty()) pix = m_spriteLoader.iconFor(ent.recipe, 64);
+                    if (pix.isNull()) pix = m_spriteLoader.iconFor(m.id, 64);
+                }
                 auto* item = new MachineGraphicsItem(r, machineColor(m.category), pix);
                 item->setToolTip(tip);
                 item->setData(0, tip); // tooltip without the load line

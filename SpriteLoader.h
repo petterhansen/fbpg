@@ -32,6 +32,8 @@ public:
     bool hasEntity(const std::string& name) const;
     // Returns draw-ordered multi-layer sprites scaled to tileSize pixels per Factorio tile.
     std::vector<SpriteLayer> layersFor(const std::string& name, const std::string& variant, int tileSize);
+    // Returns an item/fluid/recipe icon loaded directly from Factorio data/ or mod zips.
+    QPixmap iconFor(const std::string& id, int targetPx);
     void clearCache();
 
 private:
@@ -53,7 +55,13 @@ private:
     QString m_factorioDataDir;
     QHash<QString, QString> m_unpackedModDirs;              // modName -> directory path
     QHash<QString, QHash<QString, ZipEntry>> m_zipIndices;  // modName -> (internal path -> ZipEntry)
+    struct IconSpec {
+        QString file;
+        int size = 64;
+    };
     QHash<QString, QHash<QString, std::vector<ManifestLayerSpec>>> m_manifest; // entity -> variant -> layers
+    QHash<QString, IconSpec> m_icons;                                          // item-/fluid-/recipe -> icon file
     QHash<QString, QPixmap> m_rawSheets;
     QHash<QString, std::vector<SpriteLayer>> m_layerCache;
+    QHash<QString, QPixmap> m_iconCache;
 };
