@@ -77,12 +77,12 @@ int pipeBit(int dx, int dy) {
     return 0;
 }
 
-// Belt tiers by name: yellow, red, blue (vanilla), green, purple (Krastorio 2).
+// Belt tiers by tier keyword: yellow, red, blue, green, purple.
 QColor tierColor(const std::string& name) {
-    if (name.rfind("kr-superior", 0) == 0) return QColor("#B57BE8");
-    if (name.rfind("kr-advanced", 0) == 0) return QColor("#5FC46A");
-    if (name.rfind("express", 0) == 0) return QColor("#4FA3E8");
-    if (name.rfind("fast", 0) == 0) return QColor("#E2574C");
+    if (name.find("superior") != std::string::npos || name.find("deep-space") != std::string::npos) return QColor("#B57BE8");
+    if (name.find("advanced") != std::string::npos || name.find("turbo") != std::string::npos) return QColor("#5FC46A");
+    if (name.find("express") != std::string::npos) return QColor("#4FA3E8");
+    if (name.find("fast") != std::string::npos) return QColor("#E2574C");
     return QColor("#E0B43A");
 }
 
@@ -515,7 +515,7 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             grow(ent.x - 1, ent.y - 1, 2, 2);
             bool stop = n == "train-stop";
             addRect(ent.x - 1, ent.y - (stop ? 1 : 0.4), 2, stop ? 2 : 0.8, QPen(kBorder), QBrush(QColor(stop ? "#8A3B3B" : "#77736B")), 1);
-        } else if (n == "pump" || n == "kr-steel-pump") {
+        } else if (n.find("pump") != std::string::npos && n.find("offshore") == std::string::npos && n.find("pumpjack") == std::string::npos) {
             // 1 x 2 along the flow
             bool horizontal = (ent.direction == Direction::East || ent.direction == Direction::West);
             double w = horizontal ? 2.0 : 1.0, h = horizontal ? 1.0 : 2.0;
@@ -656,7 +656,7 @@ void BlueprintView::applyLoadOverlay() {
         const bool horizontal = ent.direction == Direction::East || ent.direction == Direction::West;
         double w = 1, h = 1, inset = 0.06;
         if (n.find("splitter") != std::string::npos) (horizontal ? h : w) = 2;
-        else if (n == "pump" || n == "kr-steel-pump") (horizontal ? w : h) = 2;
+        else if (n.find("pump") != std::string::npos && n.find("offshore") == std::string::npos && n.find("pumpjack") == std::string::npos) (horizontal ? w : h) = 2;
         else if (le.fluid) inset = 0.16; // pipes: round, to tell them from belts
         const QRectF r((ent.x - w / 2 + inset) * kTile, (ent.y - h / 2 + inset) * kTile, (w - 2 * inset) * kTile,
                        (h - 2 * inset) * kTile);

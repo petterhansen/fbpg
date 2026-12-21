@@ -274,7 +274,7 @@ std::string DataProcessor::spaceScaffoldName() const {
 bool DataProcessor::isPumpEntity(const std::string& entityName) const {
     if (m_fluidPorts.contains("pumps") && m_fluidPorts["pumps"].is_object())
         return m_fluidPorts["pumps"].contains(entityName);
-    return entityName == "pump" || entityName == "kr-steel-pump";
+    return entityName == "pump";
 }
 
 double DataProcessor::pumpRateOf(const std::string& entityName) const {
@@ -283,7 +283,7 @@ double DataProcessor::pumpRateOf(const std::string& entityName) const {
         if (p.contains(entityName) && p[entityName].is_number())
             return p[entityName].get<double>();
     }
-    return entityName == "kr-steel-pump" ? 2400.0 : 1200.0;
+    return 1200.0;
 }
 
 std::string DataProcessor::selectPumpForRate(double rate, bool requireCapacity) const {

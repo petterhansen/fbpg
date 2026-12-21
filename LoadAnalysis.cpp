@@ -11,8 +11,8 @@
 
 using json = nlohmann::json;
 
-double pumpCapacity(const std::string& name) {
-    return name == "kr-steel-pump" ? 2400 : 1200; // vanilla pump: 1200/s
+double pumpCapacity(const std::string&) {
+    return 1200; // vanilla pump: 1200/s (use DataProcessor::pumpRateOf for prototype speed)
 }
 
 std::vector<LoadEntry> LoadReport::bottlenecks(double minRatio, int max) const {

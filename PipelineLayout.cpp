@@ -495,8 +495,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
     {
-        if (inserterName == "kr-superior-inserter" && exists("kr-superior-long-inserter"))
-            fasterLong.push_back({"kr-superior-long-inserter", inserterRate("kr-superior-long-inserter")});
+        size_t pos = inserterName.find("inserter");
+        if (pos != std::string::npos && inserterName.find("long") == std::string::npos) {
+            std::string pairedLong = inserterName;
+            pairedLong.replace(pos, 8, "long-inserter");
+            if (pairedLong != longInserterName && exists(pairedLong))
+                fasterLong.push_back({pairedLong, inserterRate(pairedLong)});
+        }
         auto bySpeed = [](const auto& a, const auto& b) { return a.second < b.second; };
         std::stable_sort(fasterNormal.begin(), fasterNormal.end(), bySpeed);
     }
@@ -2946,15 +2951,34 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     // underground, so they do not join.
     struct Flares { int n = 0; int start = 0; double perFlare = 0; };
     std::map<int, Flares> flares; // row -> its flare segment
-    const std::string flareName = "kr-flare-stack";
-    if (exists(flareName)) {
+    // Find a furnace that can void a single fluid (e.g. a flare stack).
+    std::string flareName;
+    std::unordered_map<std::string, const json*> voidRecipes;
+    for (const auto& [rid, r] : m_recipes) {
+        if (!r.contains("in") || !r["in"].is_object() || r["in"].size() != 1) continue;
+        if (r.contains("out") && r["out"].is_object() && !r["out"].empty()) continue;
+        const std::string& fid = r["in"].begin().key();
+        if (fid.rfind("fluid-", 0) != 0 || !r.contains("producers") || !r["producers"].is_array()) continue;
+        for (const auto& prod : r["producers"]) {
+            if (!prod.is_string()) continue;
+            std::string pid = prod.get<std::string>();
+            auto mit = m_machines.find(pid);
+            if (mit == m_machines.end() || mit->second.entityType != "furnace") continue;
+            std::string pName = stripPrefix(pid);
+            if (!exists(pName)) continue;
+            if (flareName.empty()) flareName = pName;
+            if (pName == flareName) voidRecipes[fid] = &r;
+            break;
+        }
+    }
+    if (!flareName.empty()) {
         auto plan = [&](int r) {
             const Row& row = rows[r];
-            auto it = m_recipes.find("kr-burn-" + stripPrefix(row.item));
-            if (it == m_recipes.end() || !it->second.contains("in")) return false;
+            auto it = voidRecipes.find(row.item);
+            if (it == voidRecipes.end() || !it->second->contains("in")) return false;
             auto num = [](const json& j, double d) { return j.is_number() ? j.get<double>() : d; };
-            double t = num(it->second.value("time", json(2.0)), 2.0);
-            double per = num(it->second["in"].value(row.item, json(0.0)), 0.0) / (t > 0 ? t : 2.0);
+            double t = num(it->second->value("time", json(2.0)), 2.0);
+            double per = num((*it->second)["in"].value(row.item, json(0.0)), 0.0) / (t > 0 ? t : 2.0);
             if (per <= 0) return false;
             Flares f;
             f.perFlare = per;

@@ -774,18 +774,6 @@ ImportResult fromDecoded(const std::string& s, int depth) {
 // Mapping onto data.json
 // ---------------------------------------------------------------------------
 
-// Belt speeds (items/s) from game-json/data.json, plus vanilla turbo.
-double beltSpeed(const std::string& belt) {
-    static const std::unordered_map<std::string, double> speeds = {
-        {"transport-belt", 15}, {"fast-transport-belt", 30}, {"express-transport-belt", 45},
-        {"turbo-transport-belt", 60}, {"kr-advanced-transport-belt", 60}, {"kr-superior-transport-belt", 90},
-        {"se-space-transport-belt", 45}};
-    auto it = speeds.find(belt);
-    if (it != speeds.end()) return it->second;
-    if (startsWith(belt, "se-deep-space-transport-belt")) return 90;
-    return 0;
-}
-
 std::string targetId(const ImportedTarget& t) { return (t.fluid ? "fluid-" : "item-") + t.name; }
 
 std::string joined(const std::vector<std::string>& v, size_t max = 12) {
@@ -938,7 +926,7 @@ PlannerSetup applyImportedPlan(const ImportedPlan& plan, const DataProcessor& da
 
     // ---- rate ----
     if (target && target->rate <= 0 && target->belts > 0) {
-        double speed = beltSpeed(target->beltName);
+        double speed = data.getBeltSpeed(target->beltName);
         if (speed <= 0) {
             speed = 15;
             s.notes.push_back("Unknown belt " + target->beltName + "; counting it as 15 /s.");
