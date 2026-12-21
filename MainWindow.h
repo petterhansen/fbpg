@@ -60,6 +60,7 @@ private:
     void updateBomTab(const LayoutInfo& info);
     void onGeneratePowerPlant();
     void onOptimize2DClicked();
+    void onSyncFactorio();
 
     QString itemLabel(const std::string& itemId) const;
     static QString formatRate(double rate);

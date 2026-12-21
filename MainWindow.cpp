@@ -1,5 +1,9 @@
 #include "MainWindow.h"
 #include "CrashHandler.h"
+#include "FactorioSync.h"
+#include <QFileDialog>
+#include <QMessageBox>
+#include <QProgressDialog>
 #include <QDockWidget>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -400,6 +404,11 @@ void MainWindow::setupUi() {
     m_settingsRotationCombo->addItem("270° CW (North)", 3);
     connect(m_settingsRotationCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsRotationCombo);
+
+    auto* syncBtn = new QPushButton("Sync with Factorio…");
+    syncBtn->setToolTip("Run Factorio --dump-data against your installed game & mods and regenerate data.json, fluid-ports.json, and sprite-manifest.json");
+    connect(syncBtn, &QPushButton::clicked, this, &MainWindow::onSyncFactorio);
+    settingsLayout->addWidget(syncBtn);
 
     settingsLayout->addStretch();
     m_tabWidget->addTab(settingsTab, "Settings");
@@ -1197,4 +1206,53 @@ void MainWindow::loadSettings() {
     setComboText(m_settingsAssemblerCombo, s.value("defaultAssembler").toString());
     setComboIdx(m_settingsSurfaceCombo, s.value("surface", 0).toInt());
     setComboIdx(m_settingsRotationCombo, s.value("rotation", 0).toInt());
+}
+
+void MainWindow::onSyncFactorio() {
+    QString exe = FactorioSync::findFactorioExe();
+    if (exe.isEmpty()) {
+        exe = QFileDialog::getOpenFileName(this, "Locate factorio.exe", {}, "Factorio (factorio.exe)");
+        if (exe.isEmpty()) return;
+    }
+    const QString mods = FactorioSync::findFactorioModsDir();
+    auto choice = QMessageBox::question(
+        this, "Sync with Factorio",
+        QString("Factorio found:\n%1\n\nMods folder:\n%2\n\nSync with your installed mods?\n"
+                "(Choose 'No' to sync pure Vanilla Factorio instead.)")
+            .arg(exe, mods.isEmpty() ? "(none found — vanilla only)" : mods),
+        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
+    if (choice == QMessageBox::Cancel) return;
+    const QString useMods = (choice == QMessageBox::Yes) ? mods : QString();
+
+    const QString outDir = QCoreApplication::applicationDirPath() + "/game-json";
+    CrashHandler::setAction("syncFactorio");
+
+    auto* prog = new QProgressDialog("Running Factorio --dump-data and converting prototypes…", QString(), 0, 0, this);
+    prog->setWindowTitle("Syncing with Factorio");
+    prog->setWindowModality(Qt::WindowModal);
+    prog->setCancelButton(nullptr);
+    prog->show();
+
+    auto* thread = QThread::create([this, exe, useMods, outDir, prog] {
+        QString err, summary;
+        bool ok = FactorioSync::syncFromFactorio(exe, useMods, outDir, err, summary);
+        QMetaObject::invokeMethod(this, [this, ok, err, summary, outDir, prog] {
+            prog->close();
+            prog->deleteLater();
+            CrashHandler::setAction("idle");
+            if (!ok) {
+                QMessageBox::warning(this, "Sync failed", err);
+                return;
+            }
+            if (m_processor.loadData((outDir + "/data.json").toStdString())) {
+                populateSettings();
+                populateTargets();
+                replan();
+            }
+            QMessageBox::information(this, "Sync complete",
+                                     summary + "\n\nWritten to:\n" + outDir);
+        }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
 }

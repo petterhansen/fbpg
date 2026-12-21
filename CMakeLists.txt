@@ -33,6 +33,8 @@ add_executable(FactorioBlueprintGenerator
     main.cpp
     CrashHandler.cpp
     CrashHandler.h
+    FactorioSync.cpp
+    FactorioSync.h
     MainWindow.cpp
     MainWindow.h
     BlueprintView.cpp
