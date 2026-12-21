@@ -4,6 +4,64 @@ A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 produc
 
 ---
 
+## Layout Comparison
+
+Generated directly by `overlay_shot.exe item-advanced-circuit 1` with the live load overlay enabled:
+
+| Mode 2 — Dense Bus | Mode 4 — 2D Synthesizer |
+| :---: | :---: |
+| ![Mode 2 dense bus layout for Advanced Circuits with load overlay](docs/images/load-overlay-mode2.png) | ![Mode 4 2D synthesized layout for Advanced Circuits with load overlay](docs/images/load-overlay-mode4.png) |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Data["Game Data"]
+        D["data.json & fluid-ports.json"]
+        M["sprite-manifest.json (metadata)"]
+        G["Local Factorio data/ & mods/*.zip"]
+    end
+
+    subgraph Core["Planning & Solving"]
+        P["ProductionPlanner.cpp"]
+        LP["LpSolver.cpp (Two-Phase Simplex)"]
+        IMP["PlannerImport.cpp (FP / Helmod / YAFC)"]
+    end
+
+    subgraph Layout["Layout Engines"]
+        BUS["Mode 0–3: Pipeline / Fold / TrainStation"]
+        SYN["Mode 4: SynthLayout + GridRouter"]
+        PWR["PowerPlant.cpp"]
+    end
+
+    subgraph Output["Validation & UI"]
+        LA["LoadAnalysis.cpp"]
+        BP["0eN... Blueprint / Book String"]
+        GUI["Qt6 BlueprintView + SpriteLoader"]
+        CLI["layout_check.exe + validate_layout.py"]
+    end
+
+    D --> P
+    IMP --> P
+    P --> LP
+    LP --> BUS
+    LP --> SYN
+    P --> PWR
+    BUS --> LA
+    SYN --> LA
+    BUS --> BP
+    SYN --> BP
+    PWR --> BP
+    LA --> GUI
+    M --> GUI
+    G --> GUI
+    BP --> CLI
+```
+
+---
+
 ## Key Features
 
 ### Production Planning
@@ -25,12 +83,36 @@ A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 produc
   - Column-based machine blocks, half-belt lane sharing, automatic inserter tiering & doubling, square folding, and optional train unloading/loading stations ([TrainStation.cpp](TrainStation.cpp)).
   - **Dual-Sided Bus** placement (North & South of a central bus) and electric pole coverage.
 - **Mode 4: 2D Synthesizer ([SynthLayout.cpp](SynthLayout.cpp), [GridRouter.h](GridRouter.h))**:
-  - Simulated Annealing 2D macro placement with direct-insertion detection.
+  - Simulated Annealing 2D macro placement with direct-insertion detection and free-slot inserter headroom checks to prevent oscillation at target throughput.
   - **Machine orientation**: fluid machines are rotated and mirrored (every machine accepts the blueprint `mirror` flag, measured in game) so their fluid connections face the pipes they need; any connection of a fluid box can be used, and the others stay closed to other fluids.
   - Negotiated-congestion A* Steiner belt routing with rip-up and retry, multi-tier underground belt weaving (capped at **Max Researched Belt**), 1x2 splitter branching, and self-loop belt sharing.
   - 4-neighbor A* fluid routing with pipe-to-ground hops, tunnel collision prevention and a reserved free tile in front of every machine fluid port.
   - **Pipeline extent**: Factorio 2.x carries no fluid in a pipe network whose bounding box is more than 320 tiles on either axis (measured; length and throughput do not matter). Networks that are too large are split with pumps (K2 steel pump above 1200/s).
-  - **Hierarchical 2D** clustering for large multi-stage chains, with negotiated inter-cluster routing (several passes with history costs and rip-up), plus an interactive **Optimize 2D…** time-budgeted seed search.
+  - **Hierarchical 2D** clustering for large multi-stage chains with a skyline tower-guard penalty, negotiated inter-cluster routing (several passes with history costs and rip-up), and an interactive **Optimize 2D…** time-budgeted seed search.
+  - **Perimeter I/O escape**: final product exits are labeled, buried raw inputs and final outputs are extended along the shortest clear ray, and landlocked cluster I/O runs a best-effort A* escape to the outer perimeter.
+
+```mermaid
+flowchart TD
+    A["Production Plan"] --> B{"Single cluster?"}
+    B -- Yes --> C["SA Macro Placement\n(rotate / mirror / direct insert)"]
+    B -- No --> D["Cluster Decomposition\n+ Skyline Packer (tower guard)"]
+    D --> C
+    C --> E["Negotiated A* Belt & Fluid Routing\n(ripping up congested nets)"]
+    E --> F["Pipeline Extent Check\n(split > 320-tile networks with pumps)"]
+    F --> G["Inter-Cluster Routing\n(multi-pass history costs)"]
+    G --> H["Perimeter I/O Labeling,\nClear-Ray Extension & A* Escape"]
+    H --> I["0eN... Blueprint String"]
+```
+
+### Interactive Canvas & Local Game Sprites
+- **Load & Bottleneck Overlay ([BlueprintView.cpp](BlueprintView.cpp), [LoadAnalysis.cpp](LoadAnalysis.cpp))**:
+  - Live belt/pipe load-to-capacity coloring (`0% → 75% → 100%`), flashing hatched markers for overloaded segments, machine utilization bars, and a clickable bottleneck list (`L` hotkey).
+  - Clean full-viewport background grid rendering (`FullViewportUpdate` + `CacheNone`, non-antialiased grid lines) to prevent pixel-blitting drift when panning at fractional zoom or DPI scaling.
+- **Manifest-Driven Factorio Sprites ([SpriteLoader.cpp](SpriteLoader.cpp), [tools/extract_sprites.py](tools/extract_sprites.py))**:
+  - Toggle **Game sprites** (`G` hotkey) to render multi-layer entity sprites loaded locally from your Factorio install (`base/graphics/entity`) and installed mod `.zip` archives (`%APPDATA%\Factorio\mods`) via a built-in ZIP + zlib reader—no copyrighted PNGs are committed to this repository.
+  - Supports 16-mask pipe auto-tiling, pipe-to-ground surface masking, belt curves, underground belt hoods + base belt layers, and rotated inserter hands.
+  - Override search locations with `FBPG_FACTORIO_DATA` and `FBPG_FACTORIO_MODS`.
+  - Controls: scroll wheel to zoom, left-drag or middle-drag to pan, `F` / `Home` / double-click to fit.
 
 ### Modules, Beacons, Power & Export
 - **Machine Modules & Beacons**:
@@ -39,7 +121,7 @@ A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 produc
 - **Power Plant Generator ([PowerPlant.cpp](PowerPlant.cpp))**:
   - Standalone blueprints for **Steam** (Boiler + 2x Steam Engine), **Nuclear** (2xN Reactor arrays), **Solar + Accumulators**, **Gas Power Station (K2)**, and **Biomethanol Loop** (self-sustaining Water + Air -> Biomethanol), with one-click **Match factory draw**.
 - **BOM & Power Tab + Blueprint Book Export**:
-  - Live Bill of Materials, estimated power draw (MW), load/bottleneck overlay ([LoadAnalysis.cpp](LoadAnalysis.cpp)), and 0°/90°/180°/270° blueprint rotation.
+  - Live Bill of Materials, estimated power draw (MW), and 0°/90°/180°/270° blueprint rotation.
   - Bundle multiple production lines, power plants, and variants into a Factorio 2.0 **Blueprint Book** string.
 
 ---
@@ -55,14 +137,22 @@ A C++/Qt6 desktop application and CLI validator for planning Factorio 2.0 produc
 ### Configure & Build (Windows / Release)
 ```powershell
 cmake -B build
-cmake --build build --config Release --target FactorioBlueprintGenerator layout_check
+cmake --build build --config Release --target FactorioBlueprintGenerator layout_check overlay_shot
 ```
 
-The GUI executable is written to `build/Release/FactorioBlueprintGenerator.exe` and the headless validator CLI to `build/Release/layout_check.exe`.
+Executables are written to `build/Release/`:
+- `FactorioBlueprintGenerator.exe` — Qt6 desktop GUI.
+- `layout_check.exe` — headless layout generator & validator CLI.
+- `overlay_shot.exe` — renders a schematic preview with the load overlay directly to a PNG.
 
-Both programs look for the game data (`data.json`, `fluid-ports.json`, `icons.png`) in the
-folder named by `FBPG_DATA_DIR`, else in a `game-json` folder next to the executable or in one
-of its parent folders (so the build folder finds the repository's), else in the working directory.
+Both `FactorioBlueprintGenerator` and `layout_check` look for game data (`data.json`, `fluid-ports.json`, `icons.png`) in `FBPG_DATA_DIR`, then in a `game-json` folder next to the executable or in a parent folder, then in the working directory.
+
+### Regenerating the Sprite Manifest
+If your installed mod set changes, regenerate the metadata-only manifest (`game-json/sprite-manifest.json`, 215 entities across vanilla + K2 + SE) from a Factorio `data-raw-dump.json`:
+
+```powershell
+python tools/extract_sprites.py path\to\data-raw-dump.json game-json/sprite-manifest.json
+```
 
 ---
 
@@ -85,6 +175,9 @@ python tools/run_checks.py --realistic --modes "0 1 2 4"
 # Single target inspection (e.g., Electric Furnace or LP-balanced Biomatter)
 $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-electric-furnace | python tools/validate_layout.py game-json/data.json --stats
 $env:FBPG_LP="1"; $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-kr-biomass | python tools/validate_layout.py game-json/data.json --stats
+
+# Render a load-overlay preview PNG
+.\build\Release\overlay_shot.exe item-advanced-circuit 1 docs\images\load-overlay-mode4.png 4
 ```
 
 ### In-game tests
@@ -107,8 +200,11 @@ Test-only switches read by `layout_check` (and so by `ingame_test.py`):
 
 ## Project Structure
 - `main.cpp`, `MainWindow.*`, `BlueprintView.*`, `MachineGraphicsItem.*` — Qt6 GUI, interactive blueprint canvas, load overlay, Settings, Power Plant, and BOM/Blueprint Book tabs.
-- `DataProcessor.*`, `ProductionPlanner.cpp`, `LpSolver.*` — Recipe/entity index (`game-json/data.json`, `game-json/fluid-ports.json`), tree planner, Two-Phase Simplex LP solver, and Blueprint/Book compression.
+- `SpriteLoader.*` — Local Factorio `data/` and mod `.zip` PNG loader driven by `game-json/sprite-manifest.json`.
+- `DataProcessor.*`, `ProductionPlanner.cpp`, `LpSolver.*`, `PlannerImport.*` — Recipe/entity index (`game-json/data.json`, `game-json/fluid-ports.json`), tree planner, Two-Phase Simplex LP solver, external plan import, and Blueprint/Book compression.
+- `LoadAnalysis.*` — Belt, pipe, and machine utilization estimator feeding the load overlay and bottleneck list.
 - `PipelineLayout.cpp`, `FoldLayout.cpp`, `TrainStation.cpp` — Bus/pipeline/folded layout generators and train station builders.
-- `SynthLayout.cpp`, `GridRouter.h` — Mode 4 2D Simulated Annealing + negotiated-congestion A* belt/pipe synthesizer and hierarchical cluster router.
+- `SynthLayout.cpp`, `GridRouter.h` — Mode 4 2D Simulated Annealing + negotiated-congestion A* belt/pipe synthesizer, hierarchical cluster router, and perimeter I/O escape.
 - `PowerPlant.cpp` — Steam, Nuclear, Solar, Gas, and Biomethanol power plant generators.
-- `tools/` — Headless `layout_check`, `validate_layout.py`, `run_checks.py`, and in-game probe scripts.
+- `docs/routing-plan.md` — Routing overhaul design notes, measurements, and follow-up status.
+- `tools/` — `layout_check`, `overlay_shot`, `validate_layout.py`, `run_checks.py`, `extract_sprites.py`, `extract_fluid_ports.py`, and in-game probe scripts.

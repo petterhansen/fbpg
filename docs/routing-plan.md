@@ -106,3 +106,10 @@ Fixes found while measuring:
 
 Open: large hierarchical layouts (hundreds of machines) stay far below plan
 in game, as they did before this work.
+
+## Follow-up improvements (since 2026-12-12)
+
+- **Inserter headroom (`d28f166`)**: keep inserter headroom in free machine slots to prevent oscillation (`item-cargo-wagon` mode 2 research 2, 600s warmup: `0.922/s FAIL -> 0.994/s PASS`).
+- **Skyline tower guard (`f386d19`)**: penalize tall aspect ratios (`nH > 3 * nW`) in the cluster skyline packer (Mode 4 quick suite: 15/15 ok, 0 FAIL, 0 slow belts, 0 fallbacks).
+- **Perimeter I/O ergonomics (`3dff49e`, `a5d7e59`, `d732aac`)**: label Mode 4 final product exits, extend final outputs and buried raw inputs along the shortest clear ray, and run best-effort A* perimeter escape for landlocked cluster I/O.
+
