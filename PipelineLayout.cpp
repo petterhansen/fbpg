@@ -2778,7 +2778,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 int used = static_cast<int>(feeds.size());
                 while (used < slots) {
                     int worst = -1;
-                    double worstRatio = 1.0;
+                    double worstRatio = 0.55; // keep headroom in free slots to avoid full_output/shortage oscillation
                     for (size_t i = 0; i < feeds.size(); ++i) {
                         double ratio = feeds[i].rate / (n[i] * (atFastest ? fastest(feeds[i]) : feeds[i].perInserter));
                         if (ratio > worstRatio) { worstRatio = ratio; worst = static_cast<int>(i); }
