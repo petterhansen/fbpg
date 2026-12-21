@@ -65,6 +65,8 @@ struct Macro {
     int chosenVar = 0;
     int ox = 0, oy = 0;
     double bary = 0.0;
+    bool isPassThrough = false;
+    std::string passItem;
 };
 
 void computeBounds(const LayoutInfo& l, int& minX, int& minY, int& maxX, int& maxY) {
@@ -128,7 +130,8 @@ void addOutLabels(LayoutInfo& info, const std::vector<ProductionStage>& stages,
 
 // Seal a macro's import/export pins strictly onto its West (x = minX) and East (x = maxX-1) walls.
 bool sealMacroVariant(MacroVariant& v, const std::vector<ProductionStage>& modStages,
-                      const std::unordered_map<std::string, int>& modOfItem, int myModIdx,
+                      const std::unordered_map<std::string, int>& modOfItem,
+                      const std::unordered_set<std::string>& needExport, int myModIdx,
                       const std::string& beltName) {
     computeBounds(v.layout, v.minX, v.minY, v.maxX, v.maxY);
     std::set<std::pair<int, int>> occ;
@@ -156,7 +159,7 @@ bool sealMacroVariant(MacroVariant& v, const std::vector<ProductionStage>& modSt
         if (c.external && modOfItem.count(c.itemId) && modOfItem.at(c.itemId) != myModIdx) {
             int pi = findPanelNear(c.from.first, c.from.second);
             v.imports.push_back({c.itemId, c.from.first, c.from.second, pi});
-        } else if (!c.external && modProds.count(c.itemId) && !c.to.empty()) {
+        } else if (!c.external && modProds.count(c.itemId) && needExport.count(c.itemId) && !c.to.empty()) {
             auto endPt = c.to.back();
             if (seenExp.insert(endPt).second) {
                 v.exports.push_back({c.itemId, endPt.first, endPt.second, -1});
@@ -166,7 +169,7 @@ bool sealMacroVariant(MacroVariant& v, const std::vector<ProductionStage>& modSt
     }
     // Single-stage modules: pick the rightmost output belt tile for any unexported product.
     for (const auto& st : modStages) {
-        if (exportedItems.count(st.itemId) || !isSolidItemId(st.itemId)) continue;
+        if (exportedItems.count(st.itemId) || !needExport.count(st.itemId) || !isSolidItemId(st.itemId)) continue;
         int bestX = INT_MIN, bestY = 0;
         bool found = false;
         for (size_t ei = 0; ei < v.layout.entities.size(); ++ei) {
@@ -204,22 +207,58 @@ bool sealMacroVariant(MacroVariant& v, const std::vector<ProductionStage>& modSt
         for (auto& imp : v.imports) imp.panelIdx = -1;
     }
 
-    // Extend every import pin straight West to x = minX (if clear) and every export pin
-    // straight East to x = maxX - 1 (if clear), enforcing strict boundary pin contracts.
+    // Extend every import pin to the West wall (x = minX). If the direct West ray
+    // is blocked (e.g. a bottom-entering raw input in PipelineLayout), drop cleanly
+    // below the macro to a fresh clear row ry = maxY, enter from West, and turn North.
     for (auto& imp : v.imports) {
+        bool straightOk = true;
         for (int x = imp.x - 1; x >= v.minX; --x) {
-            if (occ.count({x, imp.y})) return false; // buried import cannot reach West wall cleanly
-            BlueprintEntity be;
-            be.entity_number = static_cast<int>(v.layout.entities.size()) + 1;
-            be.name = beltName;
-            be.x = x + 0.5;
-            be.y = imp.y + 0.5;
-            be.direction = Direction::East;
-            v.layout.entities.push_back(std::move(be));
-            v.layout.footprints.push_back({x, imp.y, 1, 1});
-            occ.insert({x, imp.y});
+            if (occ.count({x, imp.y})) { straightOk = false; break; }
         }
-        imp.x = v.minX;
+        if (straightOk) {
+            for (int x = imp.x - 1; x >= v.minX; --x) {
+                BlueprintEntity be;
+                be.entity_number = static_cast<int>(v.layout.entities.size()) + 1;
+                be.name = beltName;
+                be.x = x + 0.5;
+                be.y = imp.y + 0.5;
+                be.direction = Direction::East;
+                v.layout.entities.push_back(std::move(be));
+                v.layout.footprints.push_back({x, imp.y, 1, 1});
+                occ.insert({x, imp.y});
+            }
+            imp.x = v.minX;
+        } else {
+            // Check clear vertical drop from imp.y + 1 down to v.maxY
+            int ry = v.maxY;
+            for (int y = imp.y + 1; y <= ry; ++y)
+                if (occ.count({imp.x, y})) return false;
+            for (int x = v.minX; x < imp.x; ++x) {
+                BlueprintEntity be;
+                be.entity_number = static_cast<int>(v.layout.entities.size()) + 1;
+                be.name = beltName;
+                be.x = x + 0.5;
+                be.y = ry + 0.5;
+                be.direction = Direction::East;
+                v.layout.entities.push_back(std::move(be));
+                v.layout.footprints.push_back({x, ry, 1, 1});
+                occ.insert({x, ry});
+            }
+            for (int y = ry; y > imp.y; --y) {
+                BlueprintEntity be;
+                be.entity_number = static_cast<int>(v.layout.entities.size()) + 1;
+                be.name = beltName;
+                be.x = imp.x + 0.5;
+                be.y = y + 0.5;
+                be.direction = Direction::North;
+                v.layout.entities.push_back(std::move(be));
+                v.layout.footprints.push_back({imp.x, y, 1, 1});
+                occ.insert({imp.x, y});
+            }
+            imp.x = v.minX;
+            imp.y = ry;
+            v.maxY = ry + 1;
+        }
     }
     for (auto& exp : v.exports) {
         // Ensure the export belt itself faces East before extending.
@@ -497,6 +536,21 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                 macros.push_back(std::move(m));
             }
 
+            // Which items actually need to be exported out of their macro?
+            std::unordered_set<std::string> needExport;
+            for (const auto& fp : lineProducts(stages)) needExport.insert(fp);
+            for (size_t mi = 0; mi < macros.size(); ++mi) {
+                for (const auto& st : macros[mi].stages) {
+                    auto rit = m_recipes.find(st.recipeId);
+                    if (rit == m_recipes.end() || !rit->second.contains("in")) continue;
+                    for (auto el = rit->second["in"].begin(); el != rit->second["in"].end(); ++el) {
+                        auto it = modOfItem.find(el.key());
+                        if (it != modOfItem.end() && it->second != static_cast<int>(mi))
+                            needExport.insert(el.key());
+                    }
+                }
+            }
+
             // Stage 3: Synthesize sealed parametric macros + Pareto shape curves.
             bool macrosOk = true;
             for (size_t mi = 0; mi < macros.size(); ++mi) {
@@ -507,7 +561,7 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                     MacroVariant mv;
                     mv.layout = generateLayout(macros[mi].stages, machineSelections, ms, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, nullptr);
                     if (!mv.layout.error.empty() || mv.layout.overlaps > 0) continue;
-                    if (!sealMacroVariant(mv, macros[mi].stages, modOfItem, static_cast<int>(mi), chosenBelt)) continue;
+                    if (!sealMacroVariant(mv, macros[mi].stages, modOfItem, needExport, static_cast<int>(mi), chosenBelt)) continue;
                     vars.push_back(std::move(mv));
                 }
                 if (vars.empty()) { macrosOk = false; break; }
@@ -545,14 +599,53 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                         }
                     }
                 }
-                // Only route strictly adjacent-layer DAGs cleanly in Left-Edge channels for now.
-                bool allAdjacent = true;
-                for (const auto& [u, v] : macroEdges)
-                    if (macros[v].layer != macros[u].layer + 1) allAdjacent = false;
+                // Insert 1-tile-tall pass-through dummy macros on intermediate layers
+                // for any multi-layer skip edge (u -> v with L(v) > L(u) + 1),
+                // turning every DAG into a strictly adjacent-layer graph.
+                std::map<std::pair<int, std::string>, int> passMacroAt; // (layer, item) -> macro idx
+                auto getPassMacro = [&](int l, const std::string& item) -> int {
+                    auto key = std::make_pair(l, item);
+                    auto it = passMacroAt.find(key);
+                    if (it != passMacroAt.end()) return it->second;
+                    int idx = static_cast<int>(macros.size());
+                    Macro dm;
+                    dm.layer = l;
+                    dm.isPassThrough = true;
+                    dm.passItem = item;
+                    MacroVariant dv;
+                    dv.minX = 0; dv.minY = 0; dv.maxX = 1; dv.maxY = 1;
+                    dv.imports.push_back({item, 0, 0, -1});
+                    dv.exports.push_back({item, 0, 0, -1});
+                    dm.variants.push_back(std::move(dv));
+                    macros.push_back(std::move(dm));
+                    preds.emplace_back();
+                    succs.emplace_back();
+                    passMacroAt[key] = idx;
+                    return idx;
+                };
+                // Rebuild adjacent-layer preds/succs using pass-through nodes where needed.
+                for (int mi = 0; mi < M; ++mi) {
+                    for (const auto& imp : macros[mi].variants[0].imports) {
+                        auto it = modOfItem.find(imp.item);
+                        if (it == modOfItem.end() || it->second == mi) continue;
+                        int u = it->second;
+                        if (macros[mi].layer <= macros[u].layer + 1) continue;
+                        int prev = u;
+                        for (int l = macros[u].layer + 1; l < macros[mi].layer; ++l) {
+                            int pm = getPassMacro(l, imp.item);
+                            preds[pm].push_back(prev);
+                            succs[prev].push_back(pm);
+                            prev = pm;
+                        }
+                        preds[mi].push_back(prev);
+                        succs[prev].push_back(mi);
+                    }
+                }
+                const int totalM = static_cast<int>(macros.size());
 
-                if (allAdjacent && maxLayer >= 1) {
+                if (maxLayer >= 1) {
                     std::vector<std::vector<int>> layers(maxLayer + 1);
-                    for (int mi = 0; mi < M; ++mi) layers[macros[mi].layer].push_back(mi);
+                    for (int mi = 0; mi < totalM; ++mi) layers[macros[mi].layer].push_back(mi);
 
                     // Stage 4b: 4-sweep barycenter crossing minimization.
                     for (int sweep = 0; sweep < 4; ++sweep) {
@@ -668,8 +761,8 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                             channels[l].push_back(std::move(cn));
                         }
                         int nTracks = assignLeftEdgeTracks(channels[l]);
-                        // 2 tiles per track (1 belt + 1 UG landing clearance) + 2 boundary tiles.
-                        chanW[l] = std::max(4, 2 + nTracks * 2);
+                        // 3 tiles per track (trunk + 2x1 splitter/landing clearance) + 2 boundary tiles.
+                        chanW[l] = std::max(5, 2 + nTracks * 3);
                     }
 
                     if (channelsOk) {
@@ -701,7 +794,15 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                             occ.insert({x, y});
                         };
 
-                        for (int mi = 0; mi < M; ++mi) {
+                        for (int mi = 0; mi < totalM; ++mi) {
+                            if (macros[mi].isPassThrough) {
+                                // Emit straight East-facing belt spanning the full width of this layer.
+                                const int l = macros[mi].layer;
+                                const int py = macros[mi].oy;
+                                for (int x = layerX[l]; x < layerX[l] + layerW[l]; ++x)
+                                    placeEnt(chosenBelt, x, py, Direction::East);
+                                continue;
+                            }
                             const auto& mv = macros[mi].variants[macros[mi].chosenVar];
                             for (size_t ei = 0; ei < mv.layout.entities.size(); ++ei) {
                                 BlueprintEntity e = mv.layout.entities[ei];
@@ -721,6 +822,11 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                                     c.external = false;
                                 combined.connections.push_back(std::move(c));
                             }
+                            for (auto mg : mv.layout.merges) {
+                                mg.tile.first += macros[mi].ox;
+                                mg.tile.second += macros[mi].oy;
+                                combined.merges.push_back(std::move(mg));
+                            }
                         }
 
                         // Emit clean orthogonal channel belts (horizontal stubs + vertical Left-Edge tracks).
@@ -732,26 +838,48 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                         for (int l = 0; l < maxLayer && routeOk; ++l) {
                             const int chX0 = layerX[l] + layerW[l];
                             const int chX1 = layerX[l + 1] - 1;
-                            // First reserve vertical track trunks so horizontal stubs hop cleanly underneath them.
+                            // Reserve vertical track columns so horizontal stubs hop cleanly underneath them.
                             std::set<std::pair<int, int>> trackTiles;
-                            for (const auto& cn : channels[l]) {
-                                if (cn.dstYs.size() != 1) { routeOk = false; break; } // fan-out splitter next pass
-                                int tx = chX0 + 1 + cn.track * 2;
-                                for (int y = cn.yMin; y <= cn.yMax; ++y) trackTiles.insert({tx, y});
+                            for (auto& cn : channels[l]) {
+                                std::sort(cn.dstYs.begin(), cn.dstYs.end());
+                                cn.dstYs.erase(std::unique(cn.dstYs.begin(), cn.dstYs.end()), cn.dstYs.end());
+                                int tx = chX0 + 1 + cn.track * 3;
+                                for (int y = cn.yMin; y <= cn.yMax; ++y) {
+                                    trackTiles.insert({tx, y});
+                                    if (cn.dstYs.size() > 1) trackTiles.insert({tx + 1, y});
+                                }
                             }
                             if (!routeOk) break;
 
-                            auto layHoriz = [&](int xStart, int xEnd, int y) -> bool {
+                            auto placeSplitter = [&](int x, int y, int dir) {
+                                bool horiz = (dir == Direction::East || dir == Direction::West);
+                                int sw = horiz ? 1 : 2, sh = horiz ? 2 : 1;
+                                BlueprintEntity be;
+                                be.entity_number = static_cast<int>(combined.entities.size()) + 1;
+                                be.name = chosenSpl;
+                                be.x = x + sw / 2.0;
+                                be.y = y + sh / 2.0;
+                                be.direction = dir;
+                                combined.entities.push_back(std::move(be));
+                                combined.footprints.push_back({x, y, sw, sh});
+                                for (int dx = 0; dx < sw; ++dx)
+                                    for (int dy = 0; dy < sh; ++dy) occ.insert({x + dx, y + dy});
+                            };
+
+                            auto layHoriz = [&](int xStart, int xEnd, int y, int ownTx) -> bool {
+                                auto blocked = [&](int x) {
+                                    if (occ.count({x, y})) return true;
+                                    if (x == ownTx || x == ownTx + 1) return false;
+                                    return trackTiles.count({x, y}) > 0;
+                                };
                                 for (int x = xStart; x <= xEnd; ++x) {
-                                    if (!occ.count({x, y}) && !trackTiles.count({x, y})) {
+                                    if (!blocked(x)) {
                                         placeEnt(chosenBelt, x, y, Direction::East);
                                     } else {
-                                        // Hop underground over occupied/track tiles (need x-1 free to turn into UG input).
                                         int inX = x - 1;
                                         int outX = x + 1;
-                                        while (outX <= xEnd && (occ.count({outX, y}) || trackTiles.count({outX, y}))) ++outX;
+                                        while (outX <= xEnd && blocked(outX)) ++outX;
                                         if (inX < xStart || outX > xEnd || outX - inX > ugMax) return false;
-                                        // Convert belt at (inX, y) into UG input, place UG output at (outX, y).
                                         for (size_t i = combined.entities.size(); i-- > 0;) {
                                             if (combined.footprints[i][0] == inX && combined.footprints[i][1] == y) {
                                                 combined.entities[i].name = chosenUg;
@@ -768,29 +896,64 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                             };
 
                             for (const auto& cn : channels[l]) {
-                                int tx = chX0 + 1 + cn.track * 2;
-                                int dstY = cn.dstYs[0];
+                                int tx = chX0 + 1 + cn.track * 3;
                                 // Find actual macro East edge for this export item in layer l.
                                 int srcX = chX0 - 1;
                                 for (int mi : layers[l]) {
+                                    if (macros[mi].isPassThrough && macros[mi].passItem == cn.item) {
+                                        srcX = chX0 - 1;
+                                        break;
+                                    }
                                     const auto& mv = macros[mi].variants[macros[mi].chosenVar];
                                     for (const auto& ep : mv.exports)
                                         if (ep.item == cn.item) srcX = ep.x + macros[mi].ox;
                                 }
                                 // Stub from srcX+1 to tx-1
-                                if (srcX + 1 <= tx - 1 && !layHoriz(srcX + 1, tx - 1, cn.srcY)) { routeOk = false; break; }
-                                // Vertical trunk on tx from srcY to dstY
-                                if (cn.srcY == dstY) {
-                                    placeEnt(chosenBelt, tx, cn.srcY, Direction::East);
+                                if (srcX + 1 <= tx - 1 && !layHoriz(srcX + 1, tx - 1, cn.srcY, tx)) { routeOk = false; break; }
+
+                                if (cn.dstYs.size() == 1) {
+                                    int dstY = cn.dstYs[0];
+                                    if (cn.srcY == dstY) {
+                                        placeEnt(chosenBelt, tx, cn.srcY, Direction::East);
+                                    } else {
+                                        int vDir = (dstY > cn.srcY) ? Direction::South : Direction::North;
+                                        int step = (dstY > cn.srcY) ? 1 : -1;
+                                        for (int y = cn.srcY; y != dstY; y += step)
+                                            placeEnt(chosenBelt, tx, y, vDir);
+                                        placeEnt(chosenBelt, tx, dstY, Direction::East);
+                                    }
+                                    if (tx + 1 <= chX1 && !layHoriz(tx + 1, chX1, dstY, tx)) { routeOk = false; break; }
                                 } else {
-                                    int vDir = (dstY > cn.srcY) ? Direction::South : Direction::North;
-                                    int step = (dstY > cn.srcY) ? 1 : -1;
-                                    for (int y = cn.srcY; y != dstY; y += step)
-                                        placeEnt(chosenBelt, tx, y, vDir);
-                                    placeEnt(chosenBelt, tx, dstY, Direction::East);
+                                    // Multi-consumer fan-out using inline 2x1 vertical splitters on (tx, tx+1).
+                                    // Require monotonic downward or upward trunk from srcY (covers standard layered flow).
+                                    bool allDown = (cn.dstYs.front() > cn.srcY);
+                                    bool allUp = (cn.dstYs.back() < cn.srcY);
+                                    if (!allDown && !allUp) { routeOk = false; break; }
+                                    int vDir = allDown ? Direction::South : Direction::North;
+                                    int step = allDown ? 1 : -1;
+                                    int endY = allDown ? cn.dstYs.back() : cn.dstYs.front();
+                                    std::set<int> splYs;
+                                    for (int dy : cn.dstYs) {
+                                        if (dy == endY) continue;
+                                        int sy = dy - step;
+                                        if (occ.count({tx, sy}) || occ.count({tx + 1, sy})) { routeOk = false; break; }
+                                        splYs.insert(sy);
+                                    }
+                                    if (!routeOk) break;
+                                    for (int y = cn.srcY; y != endY; y += step) {
+                                        if (splYs.count(y)) placeSplitter(tx, y, vDir);
+                                        else placeEnt(chosenBelt, tx, y, vDir);
+                                    }
+                                    placeEnt(chosenBelt, tx, endY, Direction::East);
+                                    for (int dy : cn.dstYs) {
+                                        int startX = tx + 1;
+                                        if (dy != endY) {
+                                            placeEnt(chosenBelt, tx + 1, dy, Direction::East);
+                                            startX = tx + 2;
+                                        }
+                                        if (startX <= chX1 && !layHoriz(startX, chX1, dy, tx)) { routeOk = false; break; }
+                                    }
                                 }
-                                // Stub from tx+1 to chX1 (feeding import at chX1+1 = layerX[l+1])
-                                if (tx + 1 <= chX1 && !layHoriz(tx + 1, chX1, dstY)) { routeOk = false; break; }
                             }
                         }
 
