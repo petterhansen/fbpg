@@ -4666,7 +4666,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         }
     }
 
-    // Label final product exits and extend straight east when the corridor to the blueprint edge is clear.
+    // Label final product exits and extend final outputs / buried raw inputs along the shortest clear cardinal ray to the perimeter.
     {
         std::set<std::string> prodSet(combined.products.begin(), combined.products.end());
         std::set<std::pair<int, int>> labeledEnds;
@@ -4674,9 +4674,12 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (combined.entities[i].name == "display-panel" && combined.entities[i].text.rfind("OUT:", 0) == 0)
                 labeledEnds.insert({combined.footprints[i][0], combined.footprints[i][1]});
         }
-        auto fpFree = [&](int x, int y) {
-            for (const auto& f : combined.footprints)
+        auto fpFree = [&](int x, int y, int ignoreIdx = -1) {
+            for (size_t i = 0; i < combined.footprints.size(); ++i) {
+                if (static_cast<int>(i) == ignoreIdx) continue;
+                const auto& f = combined.footprints[i];
                 if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]) return false;
+            }
             return true;
         };
         auto findBeltAt = [&](int x, int y) -> int {
@@ -4688,42 +4691,77 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
             return -1;
         };
-        int maxEntX = INT_MIN;
-        for (const auto& f : combined.footprints) maxEntX = std::max(maxEntX, f[0] + f[2]);
+        auto findPanelFor = [&](int x, int y) -> int {
+            for (size_t i = 0; i < combined.entities.size(); ++i) {
+                if (combined.entities[i].name != "display-panel") continue;
+                const auto& f = combined.footprints[i];
+                if (std::abs(f[0] - x) + std::abs(f[1] - y) == 1) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        int minEntX = INT_MAX, minEntY = INT_MAX, maxEntX = INT_MIN, maxEntY = INT_MIN;
+        for (const auto& f : combined.footprints) {
+            minEntX = std::min(minEntX, f[0]);
+            minEntY = std::min(minEntY, f[1]);
+            maxEntX = std::max(maxEntX, f[0] + f[2]);
+            maxEntY = std::max(maxEntY, f[1] + f[3]);
+        }
+        auto clearRay = [&](int x, int y, int d, int ignoreIdx, int& outEndX, int& outEndY) -> int {
+            int dx = fbpg::dxOf(d), dy = fbpg::dyOf(d);
+            int steps = 0;
+            int cx = x, cy = y;
+            while (cx >= minEntX && cx < maxEntX && cy >= minEntY && cy < maxEntY) {
+                cx += dx; cy += dy;
+                if (!fpFree(cx, cy, ignoreIdx)) return -1;
+                ++steps;
+            }
+            outEndX = cx; outEndY = cy;
+            return steps;
+        };
+
+        // 1. Final product exits: extend along the shortest clear cardinal ray (preferring East on ties).
         for (const auto& c : combined.connections) {
             if (c.external || !prodSet.count(c.itemId) || c.to.empty()) continue;
             int tx = c.to.back().first, ty = c.to.back().second;
             int bi = findBeltAt(tx, ty);
-            // Already labeled adjacent to this terminal?
             bool already = false;
             for (int d : {Direction::East, Direction::South, Direction::North, Direction::West})
                 if (labeledEnds.count({tx + fbpg::dxOf(d), ty + fbpg::dyOf(d)})) already = true;
             if (already) continue;
 
-            // If this is a solid belt with a clear straight row to the East edge, extend it out East.
-            if (bi >= 0 && !isFluid(c.itemId) && combined.entities[bi].undergroundType.empty() && tx + 1 < maxEntX) {
-                bool rowClear = true;
-                for (int x = tx + 1; x <= maxEntX; ++x)
-                    if (!fpFree(x, ty)) { rowClear = false; break; }
-                if (rowClear) {
+            int lblPref = Direction::East;
+            if (bi >= 0 && !isFluid(c.itemId) && combined.entities[bi].undergroundType.empty()) {
+                int bestDir = -1, bestSteps = INT_MAX, bestEx = tx, bestEy = ty;
+                for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
+                    if (d == fbpg::opposite(combined.entities[bi].direction)) continue;
+                    int ex = tx, ey = ty;
+                    int st = clearRay(tx, ty, d, -1, ex, ey);
+                    if (st > 0 && st < bestSteps) {
+                        bestSteps = st; bestDir = d; bestEx = ex; bestEy = ey;
+                    }
+                }
+                if (bestDir >= 0) {
                     const std::string beltName = combined.entities[bi].name;
-                    combined.entities[bi].direction = Direction::East;
-                    for (int x = tx + 1; x <= maxEntX; ++x) {
+                    combined.entities[bi].direction = bestDir;
+                    int dx = fbpg::dxOf(bestDir), dy = fbpg::dyOf(bestDir);
+                    for (int x = tx + dx, y = ty + dy; ; x += dx, y += dy) {
                         BlueprintEntity be;
                         be.name = beltName;
                         be.x = x + 0.5;
-                        be.y = ty + 0.5;
-                        be.direction = Direction::East;
+                        be.y = y + 0.5;
+                        be.direction = bestDir;
                         combined.entities.push_back(be);
-                        combined.footprints.push_back({x, ty, 1, 1});
+                        combined.footprints.push_back({x, y, 1, 1});
+                        if (x == bestEx && y == bestEy) break;
                     }
-                    tx = maxEntX;
+                    tx = bestEx; ty = bestEy; lblPref = bestDir;
                 }
             }
             double prodRate = 0.0;
             for (const auto& st : stages)
                 if (st.itemId == c.itemId) prodRate += st.targetRate;
-            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
+            int dirs[4] = {lblPref, Direction::East, Direction::South, Direction::North};
+            for (int d : {dirs[0], dirs[1], dirs[2], dirs[3], Direction::West}) {
                 int lx = tx + fbpg::dxOf(d), ly = ty + fbpg::dyOf(d);
                 if (!fpFree(lx, ly)) continue;
                 BlueprintEntity lbl;
@@ -4740,6 +4778,51 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 combined.footprints.push_back({lx, ly, 1, 1});
                 labeledEnds.insert({lx, ly});
                 break;
+            }
+        }
+
+        // 2. External raw belt inputs: if buried inside the bounding box, pull straight out along the shortest clear ray.
+        for (auto& c : combined.connections) {
+            if (!c.external || isFluid(c.itemId)) continue;
+            int sx = c.from.first, sy = c.from.second;
+            int bi = findBeltAt(sx, sy);
+            if (bi < 0 || !combined.entities[bi].undergroundType.empty()) continue;
+            int pi = findPanelFor(sx, sy);
+            // Already on the outer perimeter?
+            int dummyX = 0, dummyY = 0;
+            if (clearRay(sx, sy, Direction::West, pi, dummyX, dummyY) == 1) continue;
+            // Pick shortest clear cardinal ray (preferring West, then same axis).
+            int bestDir = -1, bestSteps = INT_MAX, bestEx = sx, bestEy = sy;
+            const int inDir = combined.entities[bi].direction;
+            for (int d : {Direction::West, Direction::North, Direction::South, Direction::East}) {
+                // Only extend straight into the back of the input belt to avoid accidental side-loading lane limits.
+                if (d != fbpg::opposite(inDir)) continue;
+                int ex = sx, ey = sy;
+                int st = clearRay(sx, sy, d, pi, ex, ey);
+                if (st > 1 && st < bestSteps) {
+                    bestSteps = st; bestDir = d; bestEx = ex; bestEy = ey;
+                }
+            }
+            if (bestDir < 0) continue;
+            const std::string beltName = combined.entities[bi].name;
+            const int feedDir = fbpg::opposite(bestDir);
+            int dx = fbpg::dxOf(bestDir), dy = fbpg::dyOf(bestDir);
+            for (int x = sx + dx, y = sy + dy; ; x += dx, y += dy) {
+                BlueprintEntity be;
+                be.name = beltName;
+                be.x = x + 0.5;
+                be.y = y + 0.5;
+                be.direction = feedDir;
+                combined.entities.push_back(be);
+                combined.footprints.push_back({x, y, 1, 1});
+                if (x == bestEx && y == bestEy) break;
+            }
+            c.from = {bestEx, bestEy};
+            if (pi >= 0) {
+                int lx = bestEx + dx, ly = bestEy + dy;
+                combined.entities[pi].x = lx + 0.5;
+                combined.entities[pi].y = ly + 0.5;
+                combined.footprints[pi] = {lx, ly, 1, 1};
             }
         }
     }
