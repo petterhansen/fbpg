@@ -399,6 +399,8 @@ public:
     double pumpRateOf(const std::string& entityName) const;
     std::string selectPumpForRate(double rate, bool requireCapacity = false) const;
     std::string loaderForBelt(const std::string& beltName) const;
+    std::string spaceBeltName() const;
+    std::string spaceScaffoldName() const;
     void computeModuleBonuses(const std::string& machineId, const StageModules& mods,
                               double& outSpeedMult, double& outProdBonus,
                               const std::string& recipeId = "") const;
@@ -458,6 +460,8 @@ private:
     std::unordered_map<std::string, std::string> m_itemNames;
     std::unordered_set<std::string> m_rawItems;
     std::unordered_set<std::string> m_offworldItems;
+    std::unordered_set<std::string> m_spaceOnly;
+    std::unordered_set<std::string> m_spaceBlocked;
     std::unordered_map<std::string, MachineInfo> m_machines;
     std::unordered_map<std::string, ModuleInfo> m_modules;
     std::unordered_map<std::string, BeaconInfo> m_beacons;

@@ -130,6 +130,42 @@ for bname, bspd in belt_speeds.items():
         kr_matches = [ln for ln in matches if ln.startswith("kr-")]
         belt_loaders[bname] = sorted(kr_matches or matches)[0]
 
+# Surface placement rules from collision_mask.layers (Factorio 2.0 / SE):
+# - ground_tile in mask => cannot be placed on planets (space_only)
+# - space_tile in mask  => cannot be placed in space (space_blocked)
+SURFACE_KINDS = ("assembling-machine", "furnace", "lab", "beacon", "offshore-pump",
+                 "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1",
+                 "pipe", "pipe-to-ground", "storage-tank", "pump", "inserter",
+                 "mining-drill", "rocket-silo", "generator", "boiler")
+space_only = set()
+space_blocked = set()
+for kind in SURFACE_KINDS:
+    for n, e in d.get(kind, {}).items():
+        if n.endswith("-grounded") or n.endswith("-spaced") or "-_-" in n:
+            continue
+        layers = (e.get("collision_mask") or {}).get("layers") or {}
+        if "ground_tile" in layers:
+            space_only.add(n)
+        if "space_tile" in layers:
+            space_blocked.add(n)
+
+# Auto-detect space logistics & scaffold tile when a mod provides them.
+def first_space_entity(kind):
+    cands = sorted(n for n, e in d.get(kind, {}).items()
+                   if "space_tile" not in ((e.get("collision_mask") or {}).get("layers") or {})
+                   and n != kind and not n.endswith("-grounded") and "-_-" not in n)
+    return cands[0] if cands else ""
+
+space_pipe = first_space_entity("pipe")
+space_ptg = first_space_entity("pipe-to-ground")
+space_belt_cands = sorted((round(e.get("speed", 0) * 480, 4), n)
+                          for n, e in d.get("transport-belt", {}).items()
+                          if "space_tile" not in ((e.get("collision_mask") or {}).get("layers") or {})
+                          and e.get("speed", 0) > 0)
+space_belt = space_belt_cands[0][1] if space_belt_cands else ""
+scaffold_cands = sorted(n for n in d.get("tile", {}) if "space-platform-scaffold" in n)
+space_scaffold = scaffold_cands[0] if scaffold_cands else ""
+
 import os
 existing = json.load(open(dst, encoding="utf-8")) if os.path.exists(dst) else {}
 out = dict(existing)
@@ -139,9 +175,13 @@ out.update({
     "pipe": "pipe",
     "pipe_to_ground": "pipe-to-ground",
     "pipe_to_ground_max": ptg_max,
-    "space_pipe": "se-space-pipe",  # SE: plain pipes cannot be placed in space
-    "space_pipe_to_ground": "se-space-pipe-to-ground",
-    "space_pipe_to_ground_max": ptg_reach("se-space-pipe-to-ground", 6),
+    "space_pipe": space_pipe,
+    "space_pipe_to_ground": space_ptg,
+    "space_pipe_to_ground_max": ptg_reach(space_ptg, 6) if space_ptg else 6,
+    "space_belt": space_belt,
+    "space_scaffold": space_scaffold,
+    "space_only": sorted(space_only),
+    "space_blocked": sorted(space_blocked),
     "poles": poles,
     "electric": electric,
     "heat_powered": heat_powered,
@@ -151,4 +191,4 @@ out.update({
     "underground_max": {n: e.get("max_distance", 5) for n, e in d.get("underground-belt", {}).items()},
 })
 json.dump(out, open(dst, "w", encoding="utf-8"), separators=(",", ":"))
-print(f"{len(machines)} machines with fluid boxes, {len(recipes)} fluid recipes, {len(pumps)} pumps, {len(belt_loaders)} belt loaders, pipe-to-ground max {ptg_max}")
+print(f"{len(machines)} machines with fluid boxes, {len(recipes)} fluid recipes, {len(pumps)} pumps, {len(belt_loaders)} belt loaders, {len(space_only)} space_only, {len(space_blocked)} space_blocked, pipe-to-ground max {ptg_max}")

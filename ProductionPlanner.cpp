@@ -296,10 +296,8 @@ std::string DataProcessor::defaultMachineFor(const std::string& recipeId, const 
     for (const auto& id : getProducersForRecipe(recipeId))
         if (machineUsableOn(id, surface)) producers.push_back(id);
     if (producers.empty()) return "";
-    // In space the usual assembler cannot be placed; the space assembler stands in.
-    for (const std::string& want : {preferredMachine, std::string(surface == Surface::Space ? "se-space-assembling-machine" : "")}) {
-        if (want.empty()) continue;
-        std::string candidate = "item-" + want;
+    if (!preferredMachine.empty()) {
+        std::string candidate = "item-" + preferredMachine;
         if (std::find(producers.begin(), producers.end(), candidate) != producers.end()) return candidate;
     }
     // Otherwise the fastest machine: skip spaceship and burner machines unless

@@ -425,9 +425,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     const double maxBeltSpeed = !settings.maxBelt.empty() ? getBeltSpeed(settings.maxBelt) : 0.0;
     // Space: only space belts can be placed; deep space belts only when picked as the default.
     const bool space = settings.surface == Surface::Space;
+    const std::string spaceBelt = spaceBeltName();
     auto onSurface = [&](const std::string& name) {
         if (!space) return name.find("space") == std::string::npos;
-        return name == "se-space-transport-belt" || (name == defaultBelt && canPlaceOn(name, Surface::Space));
+        return (!spaceBelt.empty() && name == spaceBelt) || (name == defaultBelt && canPlaceOn(name, Surface::Space));
     };
     if (m_data.contains("items") && m_data["items"].is_array()) {
         for (const auto& item : m_data["items"]) {
@@ -443,7 +444,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
     }
     std::sort(tiers.begin(), tiers.end(), [](const Tier& a, const Tier& b) { return a.speed < b.speed; });
-    if (tiers.empty()) tiers.push_back(space ? tierFor("se-space-transport-belt", 45.0) : tierFor("transport-belt", 15.0));
+    if (tiers.empty()) tiers.push_back(space && !spaceBelt.empty() ? tierFor(spaceBelt, getBeltSpeed(spaceBelt)) : tierFor("transport-belt", 15.0));
     beltSpeedOfDefault = std::min(beltSpeedOfDefault, tiers.back().speed);
     auto pickTier = [&](double need) -> Tier {
         for (const auto& t : tiers) {
@@ -3926,10 +3927,13 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             x0 = std::min(x0, r.x); y0 = std::min(y0, r.y);
             x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
         }
-        json tiles = json::array();
-        for (int y = y0; y < y1; ++y)
-            for (int x = x0; x < x1; ++x) tiles.push_back({{"name", "se-space-platform-scaffold"}, {"position", {{"x", x}, {"y", y}}}});
-        bp["blueprint"]["tiles"] = std::move(tiles);
+        const std::string scaffold = spaceScaffoldName();
+        if (!scaffold.empty()) {
+            json tiles = json::array();
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x) tiles.push_back({{"name", scaffold}, {"position", {{"x", x}, {"y", y}}}});
+            bp["blueprint"]["tiles"] = std::move(tiles);
+        }
     }
     if (!wires.empty()) {
         // [entity, connector, entity, connector]; connector 5 = pole copper wire

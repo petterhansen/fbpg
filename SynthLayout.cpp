@@ -326,6 +326,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
 
     std::vector<SynthTier> tiers;
     double defaultBeltSpeed = 15.0;
+    const std::string spaceBelt = spaceBeltName();
     if (m_data.contains("items") && m_data["items"].is_array()) {
         for (const auto& item : m_data["items"]) {
             if (!item.contains("belt") || !item["belt"].contains("speed")) continue;
@@ -334,7 +335,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             if (name == defaultBelt) defaultBeltSpeed = speed;
             if (name.find("transport-belt") == std::string::npos) continue;
             if (space) {
-                if (name != "se-space-transport-belt" && !(name == defaultBelt && canPlaceOn(name, Surface::Space))) continue;
+                if ((spaceBelt.empty() || name != spaceBelt) && !(name == defaultBelt && canPlaceOn(name, Surface::Space))) continue;
             } else {
                 if (name.find("space") != std::string::npos) continue;
                 if (maxBeltSpeed > 0.0 && speed > maxBeltSpeed + 1e-9) continue;
@@ -348,8 +349,17 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         }
     }
     std::sort(tiers.begin(), tiers.end(), [](const SynthTier& a, const SynthTier& b) { return a.speed < b.speed; });
-    if (tiers.empty()) tiers.push_back(space ? SynthTier{"se-space-transport-belt", "se-space-underground-belt", 45.0, 5}
-                                             : SynthTier{"transport-belt", "underground-belt", 15.0, 5});
+    if (tiers.empty()) {
+        if (space && !spaceBelt.empty()) {
+            std::string ug = spaceBelt;
+            size_t pos = ug.find("transport-belt");
+            if (pos != std::string::npos) ug.replace(pos, std::string("transport-belt").size(), "underground-belt");
+            int umax = ugMaxMap.count(ug) ? ugMaxMap[ug] : 5;
+            tiers.push_back(SynthTier{spaceBelt, ug, getBeltSpeed(spaceBelt), umax});
+        } else {
+            tiers.push_back(SynthTier{"transport-belt", "underground-belt", 15.0, 5});
+        }
+    }
     defaultBeltSpeed = std::min(defaultBeltSpeed, tiers.back().speed);
     auto pickTier = [&](double need) -> SynthTier {
         for (const auto& t : tiers)
@@ -3379,6 +3389,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     std::unordered_map<std::string, double> mergedRate; // item -> whole stage's rate, parts merge
     {
         const bool space = settings.surface == Surface::Space;
+        const std::string spaceBelt = spaceBeltName();
         const double maxBeltSpeed = !settings.maxBelt.empty() ? getBeltSpeed(settings.maxBelt) : 0.0;
         double fastest = 0.0;
         for (const auto& item : m_data["items"]) {
@@ -3386,7 +3397,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             const std::string name = stripPrefix(item.value("id", ""));
             const double speed = item["belt"]["speed"].get<double>();
             if (name.find("transport-belt") == std::string::npos) continue;
-            if (space ? name != "se-space-transport-belt" : (name.find("space") != std::string::npos || (maxBeltSpeed > 0.0 && speed > maxBeltSpeed + 1e-9))) continue;
+            if (space ? (spaceBelt.empty() || name != spaceBelt) : (name.find("space") != std::string::npos || (maxBeltSpeed > 0.0 && speed > maxBeltSpeed + 1e-9))) continue;
             fastest = std::max(fastest, speed);
         }
         const double cap = (fastest > 0.0 ? fastest : 15.0) * 0.95; // as a cluster fills its belts
