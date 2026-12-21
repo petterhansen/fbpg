@@ -303,7 +303,7 @@ struct GlobalSettings {
     std::string defaultAssembler;
     std::string defaultPole; // electric pole placed for power coverage
     int inserterResearch = 0; // inserter capacity bonus research done (0-7): items per swing
-    int layoutMode = 1;      // 0 spacious, 1 compact, 2 dense (mirrored pairs), 3 dual-sided, 4 synthesizer (2D place & route)
+    int layoutMode = 1;      // 0 spacious, 1 compact, 2 dense (mirrored pairs), 3 dual-sided, 4 synthesizer (2D place & route), 5 human (tileable)
     int maxColumnHeight = 0; // layout: max machine column height in tiles (0 = pick the most compact)
     bool squareFold = false; // layout: cut long lines into strips stacked into a near-square block
     bool trainStations = false; // add an unloading station for the inputs and a loading one for the product
@@ -434,6 +434,8 @@ private:
     // Mode 4: for a line split into clusters, builds it with 2D clusters and with dense
     // clusters and keeps the better one.
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    // Mode 5: Human / Tileable layout (single belt tier, readable mirrored rows, pitch 2).
+    LayoutInfo humanLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
     // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
                            const GlobalSettings& settings, bool denseClusters);

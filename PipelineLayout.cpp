@@ -312,6 +312,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
                                             const std::unordered_map<std::string, std::string>& machineSelections,
                                             const GlobalSettings& settings) {
     LayoutInfo l = settings.layoutMode == 4 ? synthLayout(stages, machineSelections, settings)
+                 : settings.layoutMode == 5 ? humanLayout(stages, machineSelections, settings)
                  : settings.squareFold      ? foldLayout(stages, machineSelections, settings)
                                             : layoutBest(stages, machineSelections, settings, nullptr, true);
     if (l.error.empty()) {

@@ -48,6 +48,7 @@ add_executable(FactorioBlueprintGenerator
     FoldLayout.cpp
     TrainStation.cpp
     SynthLayout.cpp
+    HumanLayout.cpp
     PowerPlant.cpp
     TrainStation.cpp
     PlannerImport.cpp
@@ -101,6 +102,7 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     FoldLayout.cpp
     TrainStation.cpp
     SynthLayout.cpp
+    HumanLayout.cpp
     PowerPlant.cpp
     TrainStation.cpp
     PlannerImport.cpp
@@ -123,6 +125,7 @@ add_executable(overlay_shot EXCLUDE_FROM_ALL
     FoldLayout.cpp
     TrainStation.cpp
     SynthLayout.cpp
+    HumanLayout.cpp
     PowerPlant.cpp
     LoadAnalysis.cpp
 )

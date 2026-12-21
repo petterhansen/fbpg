@@ -334,6 +334,7 @@ void MainWindow::setupUi() {
     m_settingsModeCombo->addItem("Dense - paired columns, small gaps", 2);
     m_settingsModeCombo->addItem("Dual-sided - stages on both sides of the bus", 3);
     m_settingsModeCombo->addItem("Synthesizer - 2D place & route (experimental)", 4);
+    m_settingsModeCombo->addItem("Human - readable, tileable, single belt tier", 5);
     m_settingsModeCombo->setCurrentIndex(1);
     connect(m_settingsModeCombo, &QComboBox::currentIndexChanged, this, &MainWindow::requestReplan);
     settingsLayout->addWidget(m_settingsModeCombo);
