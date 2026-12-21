@@ -5,3 +5,6 @@ out/
 CMakeUserPresets.json
 tools/ingame/run/
 __pycache__/
+
+dist/
+fbpg.ini

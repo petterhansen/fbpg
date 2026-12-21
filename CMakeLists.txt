@@ -83,9 +83,14 @@ if(WIN32)
         add_custom_command(TARGET FactorioBlueprintGenerator POST_BUILD
             COMMAND "${WINDEPLOYQT}"
                     $<IF:$<CONFIG:Debug>,--debug,--release>
-                    --no-translations --no-compiler-runtime
+                    --no-translations
+                    --no-opengl-sw
+                    --no-system-d3d-compiler
+                    --no-system-dxc-compiler
+                    --no-network
+                    --no-svg
                     "$<TARGET_FILE:FactorioBlueprintGenerator>"
-            COMMENT "Deploying Qt DLLs with windeployqt"
+            COMMENT "Deploying lean Qt DLLs with windeployqt"
             VERBATIM)
     else()
         message(WARNING "windeployqt not found; Qt DLLs will not be copied next to the exe")

@@ -1121,7 +1121,7 @@ void MainWindow::onOptimize2DClicked() {
 }
 
 void MainWindow::saveSettings() const {
-    QSettings s("FBPG", "FactorioBlueprintGenerator");
+    QSettings s(QCoreApplication::applicationDirPath() + "/fbpg.ini", QSettings::IniFormat);
     if (m_targetCombo) s.setValue("targetItem", m_targetCombo->currentData().toString());
     if (m_targetRateSpin) s.setValue("targetRate", m_targetRateSpin->value());
     if (m_targetRateUnitCombo) s.setValue("rateUnit", m_targetRateUnitCombo->currentIndex());
@@ -1148,7 +1148,7 @@ void MainWindow::saveSettings() const {
 }
 
 void MainWindow::loadSettings() {
-    QSettings s("FBPG", "FactorioBlueprintGenerator");
+    QSettings s(QCoreApplication::applicationDirPath() + "/fbpg.ini", QSettings::IniFormat);
     if (!s.contains("layoutMode")) return;
     auto setComboData = [](QComboBox* c, const QVariant& v) {
         if (!c || !v.isValid()) return;
