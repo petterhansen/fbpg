@@ -390,6 +390,25 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
                          : n.find("bulk") != std::string::npos || n.find("stack") != std::string::npos ? QColor("#5FAF5A")
                                                                                                       : QColor("#D9B23A");
                 addRect(ent.x - 0.32, ent.y - 0.32, 0.64, 0.64, QPen(kBorder), QBrush(c), 2);
+            } else if (m_showGameSprites && !m_showLoad) {
+                auto handLayers = m_spriteLoader.layersFor(ent.name, "hand", tileSize);
+                for (size_t li = 0; li < handLayers.size(); ++li) {
+                    const auto& lay = handLayers[li];
+                    // Hand PNG points straight up (-Y); rotate around the inserter center toward pickup direction.
+                    QTransform tr;
+                    tr.rotate(ent.direction * 22.5);
+                    QPixmap rot = lay.pixmap.transformed(tr, Qt::SmoothTransformation);
+                    double reachTiles = (li == 0 ? 0.25 : 0.50);
+                    double rx = 0.0, ry = -reachTiles;
+                    if (ent.direction == Direction::East)       { rx = reachTiles;  ry = 0.0; }
+                    else if (ent.direction == Direction::South) { rx = 0.0;         ry = reachTiles; }
+                    else if (ent.direction == Direction::West)  { rx = -reachTiles; ry = 0.0; }
+                    auto* item = m_scene->addPixmap(rot);
+                    item->setPos((ent.x + rx) * tileSize - rot.width() / 2.0,
+                                 (ent.y + ry) * tileSize - rot.height() / 2.0);
+                    item->setZValue(2.2 + li * 0.01);
+                    item->setTransformationMode(Qt::SmoothTransformation);
+                }
             }
         } else if (n.find("splitter") != std::string::npos) {
             // 1 tile along the flow, 2 tiles across it.
@@ -424,9 +443,9 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
                     int rightDir = (ent.direction + 4) % 16;
                     bool fL = fedFrom(leftDir), fR = fedFrom(rightDir);
                     if (fL && !fR) {
-                        bVar = std::string(dirNameOf((leftDir + 8) % 16)) + "_to_" + dName;
+                        bVar = std::string(dirNameOf(leftDir)) + "_to_" + dName;
                     } else if (fR && !fL) {
-                        bVar = std::string(dirNameOf((rightDir + 8) % 16)) + "_to_" + dName;
+                        bVar = std::string(dirNameOf(rightDir)) + "_to_" + dName;
                     }
                 }
             }

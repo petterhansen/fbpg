@@ -193,6 +193,21 @@ def extract_ptg(e):
     return out if out else None
 
 
+def extract_inserter(e):
+    out = {}
+    plat = extract_layers(e.get("platform_picture"), None)
+    if plat:
+        out["default"] = plat
+    hands = []
+    for k in ("hand_base_picture", "hand_open_picture"):
+        lay = clean_layer(e.get(k))
+        if lay:
+            hands.append(lay)
+    if hands:
+        out["hand"] = hands
+    return out if out else None
+
+
 def extract_machine(e):
     out = {}
     # 1. graphics_set.animation / idle_animation
@@ -265,6 +280,8 @@ def main():
                 spec = extract_pipe(e)
             elif kind == "pipe-to-ground":
                 spec = extract_ptg(e)
+            elif kind == "inserter":
+                spec = extract_inserter(e)
             else:
                 spec = extract_machine(e)
             if spec:
