@@ -121,14 +121,15 @@ def extract_underground(e):
         "south": bas.get("south_index", 4),
     }
     out = {}
-    # Row 0 = direction_out, Row 1 = direction_in; col = 0:N, 1:E, 2:S, 3:W in 4x4 sheet.
+    # Factorio underground-belt-structure.png sheet order:
+    # Row 0 = direction_out, Row 1 = direction_in; col = 0:S, 1:W, 2:N, 3:E.
     for prefix, key in (("in_", "direction_in"), ("out_", "direction_out")):
         node = st.get(key)
         lays = extract_layers(node, None)
         if not lays:
             continue
         lay = lays[0]
-        for ci, dname in enumerate(("north", "east", "south", "west")):
+        for ci, dname in enumerate(("south", "west", "north", "east")):
             layers = []
             if belt_lay:
                 bl = dict(belt_lay)
