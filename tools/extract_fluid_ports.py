@@ -151,6 +151,8 @@ for kind in SURFACE_KINDS:
 
 # Auto-detect space logistics & scaffold tile when a mod provides them.
 def first_space_entity(kind):
+    if not space_blocked:
+        return ""
     cands = sorted(n for n, e in d.get(kind, {}).items()
                    if "space_tile" not in ((e.get("collision_mask") or {}).get("layers") or {})
                    and n != kind and not n.endswith("-grounded") and "-_-" not in n)

@@ -2965,7 +2965,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             auto mit = m_machines.find(pid);
             if (mit == m_machines.end() || mit->second.entityType != "furnace") continue;
             std::string pName = stripPrefix(pid);
-            if (!exists(pName)) continue;
+            if (!exists(pName) || !canPlaceOn(pName, settings.surface)) continue;
             if (flareName.empty()) flareName = pName;
             if (pName == flareName) voidRecipes[fid] = &r;
             break;
