@@ -31,6 +31,8 @@ FetchContent_MakeAvailable(zlib)
 
 add_executable(FactorioBlueprintGenerator
     main.cpp
+    CrashHandler.cpp
+    CrashHandler.h
     MainWindow.cpp
     MainWindow.h
     BlueprintView.cpp

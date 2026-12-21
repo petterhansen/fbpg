@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "CrashHandler.h"
 #include <QDockWidget>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -705,6 +706,7 @@ void MainWindow::replan() {
     m_replanTimer.stop();
     std::string target = m_targetCombo->currentData().toString().toStdString();
     if (target.empty()) return;
+    CrashHandler::setAction("replan: " + target);
 
     PlannerOptions opts = currentOptions();
     double rawVal = m_targetRateSpin->value();
@@ -1074,6 +1076,7 @@ void MainWindow::updateBomTab(const LayoutInfo& info) {
 }
 
 void MainWindow::onGeneratePowerPlant() {
+    CrashHandler::setAction("generatePowerPlant");
     GlobalSettings settings;
     settings.defaultBelt = m_settingsBeltCombo->currentText().toStdString();
     settings.defaultInserter = m_settingsInserterCombo->currentText().toStdString();
