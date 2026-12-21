@@ -35,6 +35,8 @@ add_executable(FactorioBlueprintGenerator
     MainWindow.h
     BlueprintView.cpp
     BlueprintView.h
+    SpriteLoader.cpp
+    SpriteLoader.h
     DataProcessor.cpp
     DataProcessor.h
     MachineGraphicsItem.cpp

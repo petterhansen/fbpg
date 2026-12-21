@@ -15,6 +15,8 @@
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QSet>
+#include <QStandardPaths>
+#include <QCoreApplication>
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
@@ -38,34 +40,41 @@ QString findFactorioDataDir() {
     return {};
 }
 
+QString findModsDir() {
+    QString env = qEnvironmentVariable("FBPG_FACTORIO_MODS");
+    if (!env.isEmpty() && QDir(env).exists()) return env;
+    QString appData = qEnvironmentVariable("APPDATA");
+    if (!appData.isEmpty() && QDir(appData + "/Factorio/mods").exists()) return appData + "/Factorio/mods";
+    return {};
+}
+
+QString findManifestPath() {
+    QStringList cands;
+    cands << QCoreApplication::applicationDirPath() + "/../../game-json/sprite-manifest.json"
+          << QCoreApplication::applicationDirPath() + "/game-json/sprite-manifest.json"
+          << "game-json/sprite-manifest.json";
+    for (const QString& p : cands) {
+        if (QFileInfo::exists(p)) return p;
+    }
+    return {};
+}
+
+const char* dirNameOf(int dir) {
+    switch (dir) {
+        case Direction::North: return "north";
+        case Direction::East:  return "east";
+        case Direction::South: return "south";
+        case Direction::West:  return "west";
+        default:               return "north";
+    }
+}
+
 int pipeBit(int dx, int dy) {
     if (dy == -1 && dx == 0) return 1; // North
     if (dx == 1 && dy == 0)  return 2; // East
     if (dy == 1 && dx == 0)  return 4; // South
     if (dx == -1 && dy == 0) return 8; // West
     return 0;
-}
-
-QString pipeFilenameForMask(int mask) {
-    switch (mask) {
-        case 0:  return "pipe-straight-vertical-single.png";
-        case 1:  return "pipe-ending-up.png";
-        case 2:  return "pipe-ending-right.png";
-        case 4:  return "pipe-ending-down.png";
-        case 8:  return "pipe-ending-left.png";
-        case 5:  return "pipe-straight-vertical.png";
-        case 10: return "pipe-straight-horizontal.png";
-        case 3:  return "pipe-corner-up-right.png";
-        case 9:  return "pipe-corner-up-left.png";
-        case 6:  return "pipe-corner-down-right.png";
-        case 12: return "pipe-corner-down-left.png";
-        case 11: return "pipe-t-up.png";
-        case 14: return "pipe-t-down.png";
-        case 7:  return "pipe-t-right.png";
-        case 13: return "pipe-t-left.png";
-        case 15: return "pipe-cross.png";
-        default: return "pipe-cross.png";
-    }
 }
 
 // Belt tiers by name: yellow, red, blue (vanilla), green, purple (Krastorio 2).
@@ -244,98 +253,21 @@ QPixmap BlueprintView::icon(int px, int py, int size) {
     return p;
 }
 
-QPixmap BlueprintView::loadRawSheet(const QString& relPath) {
-    if (m_factorioDataDir.isEmpty()) return {};
-    auto it = m_rawSheetCache.find(relPath);
-    if (it != m_rawSheetCache.end()) return *it;
-    QString full = m_factorioDataDir + "/base/graphics/entity/" + relPath;
-    QPixmap pix;
-    if (QFileInfo::exists(full)) pix.load(full);
-    m_rawSheetCache.insert(relPath, pix);
-    return pix;
-}
-
-QPixmap BlueprintView::spriteFor(const std::string& name, int dir, const std::string& ugType,
-                                 int pipeMask, int wPx, int hPx) {
-    if (!m_showGameSprites || m_factorioDataDir.isEmpty()) return {};
-    const QString key = QString("%1|%2|%3|%4|%5x%6")
-        .arg(QString::fromStdString(name)).arg(dir).arg(QString::fromStdString(ugType)).arg(pipeMask).arg(wPx).arg(hPx);
-    auto it = m_entitySpriteCache.find(key);
-    if (it != m_entitySpriteCache.end()) return *it;
-
-    QPixmap out;
-    auto cropScaled = [&](const QString& rel, const QRect& src, double rotateDeg = 0.0) {
-        QPixmap sheet = loadRawSheet(rel);
-        if (sheet.isNull()) return;
-        QPixmap sub = src.isValid() ? sheet.copy(src) : sheet;
-        if (rotateDeg != 0.0) {
-            QTransform tr;
-            tr.rotate(rotateDeg);
-            sub = sub.transformed(tr, Qt::SmoothTransformation);
-        }
-        out = sub.scaled(wPx, hPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    };
-
-    if (name == "transport-belt" || name == "fast-transport-belt" || name == "express-transport-belt") {
-        // Rows: 0=East, 1=West, 2=North, 3=South (128x128 frames).
-        int row = (dir == Direction::East) ? 0 : (dir == Direction::West) ? 1 : (dir == Direction::North) ? 2 : 3;
-        cropScaled(QString::fromStdString(name + "/" + name + ".png"), QRect(0, row * 128, 128, 128));
-    } else if (name == "underground-belt" || name == "fast-underground-belt" || name == "express-underground-belt") {
-        // 4x4 grid of 192x192 frames: row 0 = output, row 1 = input; col = N/E/S/W.
-        int row = (ugType == "input") ? 1 : 0;
-        int col = (dir == Direction::North) ? 0 : (dir == Direction::East) ? 1 : (dir == Direction::South) ? 2 : 3;
-        cropScaled(QString::fromStdString(name + "/" + name + "-structure.png"), QRect(col * 192 + 32, row * 192 + 32, 128, 128));
-    } else if (name == "splitter" || name == "fast-splitter" || name == "express-splitter") {
-        QString ds = (dir == Direction::North) ? "north" : (dir == Direction::East) ? "east"
-                   : (dir == Direction::South) ? "south" : "west";
-        QString rel = QString::fromStdString(name + "/" + name + "-") + ds + ".png";
-        QPixmap sheet = loadRawSheet(rel);
-        if (!sheet.isNull()) {
-            // 8 cols x 4 rows (32 frames).
-            int fw = sheet.width() / 8;
-            int fh = sheet.height() / 4;
-            out = sheet.copy(0, 0, fw, fh).scaled(wPx, hPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-    } else if (name == "pipe") {
-        cropScaled("pipe/" + pipeFilenameForMask(pipeMask), QRect());
-    } else if (name == "pipe-to-ground") {
-        QString ds = (dir == Direction::North) ? "up" : (dir == Direction::East) ? "right"
-                   : (dir == Direction::South) ? "down" : "left";
-        cropScaled("pipe-to-ground/pipe-to-ground-" + ds + ".png", QRect());
-    } else if (name == "inserter" || name == "fast-inserter" || name == "long-handed-inserter" || name == "bulk-inserter") {
-        cropScaled(QString::fromStdString(name + "/" + name + "-platform.png"), QRect(0, 0, 105, 79), dir * 22.5);
-    } else if (name == "assembling-machine-1" || name == "assembling-machine-2" || name == "assembling-machine-3") {
-        cropScaled(QString::fromStdString(name + "/" + name + "-base.png"), QRect());
-    } else if (name == "chemical-plant") {
-        QString ds = (dir == Direction::North) ? "north" : (dir == Direction::East) ? "east"
-                   : (dir == Direction::South) ? "south" : "west";
-        cropScaled("chemical-plant/chemical-plant-" + ds + "-base.png", QRect());
-    } else if (name == "electric-furnace" || name == "stone-furnace" || name == "steel-furnace" ||
-               name == "solar-panel" || name == "accumulator" ||
-               name == "steel-chest" || name == "iron-chest" || name == "wooden-chest") {
-        cropScaled(QString::fromStdString(name + "/" + name + ".png"), QRect());
-    } else if (name == "beacon") {
-        cropScaled("beacon/beacon-bottom.png", QRect());
-    } else if (name == "nuclear-reactor") {
-        cropScaled("nuclear-reactor/reactor.png", QRect());
-    } else if (name == "boiler") {
-        cropScaled("boiler/boiler-N-idle.png", QRect());
-    } else if (name == "small-electric-pole" || name == "medium-electric-pole" ||
-               name == "big-electric-pole" || name == "substation") {
-        QPixmap sheet = loadRawSheet(QString::fromStdString(name + "/" + name + ".png"));
-        if (!sheet.isNull()) {
-            int fw = sheet.width() / 4;
-            out = sheet.copy(0, 0, fw, sheet.height()).scaled(wPx, hPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-    }
-
-    m_entitySpriteCache.insert(key, out);
-    return out;
+bool BlueprintView::ensureSpriteLoader() {
+    if (m_spriteInitTried) return m_spriteLoader.isReady();
+    m_spriteInitTried = true;
+    QString manifest = findManifestPath();
+    if (manifest.isEmpty() || m_factorioDataDir.isEmpty()) return false;
+    return m_spriteLoader.init(manifest, m_factorioDataDir, findModsDir());
 }
 
 void BlueprintView::setGameSprites(bool on) {
-    if (m_factorioDataDir.isEmpty()) on = false;
-    if (on == m_showGameSprites) return;
+    if (on && !ensureSpriteLoader()) on = false;
+    if (on == m_showGameSprites) {
+        QSignalBlocker b(m_spritesButton);
+        m_spritesButton->setChecked(on);
+        return;
+    }
     m_showGameSprites = on;
     {
         QSignalBlocker b(m_spritesButton);
@@ -407,13 +339,19 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             }
         }
     }
-    auto addSprite = [&](const QPixmap& pix, double cx, double cy, double z, const QString& tip = {}) -> bool {
-        if (pix.isNull()) return false;
-        auto* item = m_scene->addPixmap(pix);
-        item->setPos(cx * tileSize - pix.width() / 2.0, cy * tileSize - pix.height() / 2.0);
-        item->setZValue(z);
-        item->setTransformationMode(Qt::SmoothTransformation);
-        if (!tip.isEmpty()) item->setToolTip(tip);
+    auto addEntityLayers = [&](const BlueprintEntity& ent, const std::string& variant, double zBase, const QString& tip = {}) -> bool {
+        if (!m_showGameSprites || m_showLoad || !m_spriteLoader.isReady()) return false;
+        auto layers = m_spriteLoader.layersFor(ent.name, variant, tileSize);
+        if (layers.empty()) return false;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            const auto& lay = layers[li];
+            auto* item = m_scene->addPixmap(lay.pixmap);
+            item->setPos((ent.x + lay.shiftX - lay.widthTiles / 2.0) * tileSize,
+                         (ent.y + lay.shiftY - lay.heightTiles / 2.0) * tileSize);
+            item->setZValue(zBase + li * 0.01);
+            item->setTransformationMode(Qt::SmoothTransformation);
+            if (!tip.isEmpty()) item->setToolTip(tip);
+        }
         return true;
     };
 
@@ -422,9 +360,10 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
         // Match by substring so belts/inserters chosen in Settings
         // (fast-transport-belt, bulk-inserter, ...) are drawn too.
         const std::string& n = ent.name;
+        const std::string dName = dirNameOf(ent.direction);
         grow(ent.x - 0.5, ent.y - 0.5, 1, 1);
         if (n.find("inserter") != std::string::npos) {
-            if (!addSprite(spriteFor(n, ent.direction, "", 0, tileSize, tileSize), ent.x, ent.y, 2)) {
+            if (!addEntityLayers(ent, "default", 2.0)) {
                 QColor c = n.find("long-handed") != std::string::npos ? QColor("#C8463F")
                          : n.find("fast") != std::string::npos ? QColor("#3F8FD0")
                          : n.find("bulk") != std::string::npos || n.find("stack") != std::string::npos ? QColor("#5FAF5A")
@@ -435,39 +374,44 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             // 1 tile along the flow, 2 tiles across it.
             bool horizontal = (ent.direction == Direction::East || ent.direction == Direction::West);
             double w = horizontal ? 1.0 : 2.0, h = horizontal ? 2.0 : 1.0;
-            if (!addSprite(spriteFor(n, ent.direction, "", 0, static_cast<int>(w * tileSize), static_cast<int>(h * tileSize)), ent.x, ent.y, 1)) {
+            if (!addEntityLayers(ent, dName, 1.0)) {
                 addRect(ent.x - w / 2, ent.y - h / 2, w, h, QPen(tierColor(n), 1.5), QBrush(QColor("#3A3E45")), 1);
                 addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, tierColor(n));
             }
         } else if (n.find("underground-belt") != std::string::npos) {
-            if (!addSprite(spriteFor(n, ent.direction, ent.undergroundType, 0, tileSize, tileSize), ent.x, ent.y, 1)) {
+            std::string ugVar = (ent.undergroundType == "input" ? "in_" : "out_") + dName;
+            if (!addEntityLayers(ent, ugVar, 1.0)) {
                 bool entrance = (ent.undergroundType == "input");
                 addRect(ent.x - 0.5, ent.y - 0.5, 1, 1, QPen(kBorder), QBrush(QColor(entrance ? "#4A3A28" : "#5A4630")), 1);
                 addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, tierColor(n));
             }
         } else if (n.find("transport-belt") != std::string::npos) {
-            if (!addSprite(spriteFor(n, ent.direction, "", 0, tileSize, tileSize), ent.x, ent.y, 1)) {
+            if (!addEntityLayers(ent, dName, 1.0)) {
                 addRect(ent.x - 0.5, ent.y - 0.5, 1, 1, QPen(kBorder), QBrush(QColor("#34373D")), 1);
                 addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, tierColor(n));
             }
-            // Item icons on belts that start a line.
-            if (ent.beltIcons.size() == 1) {
-                addIcon(ent.beltIcons[0], ent.x - 0.25, ent.y - 0.25, 0.5, 3);
-            } else if (ent.beltIcons.size() >= 2) {
-                addIcon(ent.beltIcons[0], ent.x - 0.5, ent.y - 0.25, 0.5, 3);
-                addIcon(ent.beltIcons[1], ent.x, ent.y - 0.25, 0.5, 3);
+            // Item icons on belts that start a line (schematic mode only).
+            if (!m_showGameSprites || m_showLoad) {
+                if (ent.beltIcons.size() == 1) {
+                    addIcon(ent.beltIcons[0], ent.x - 0.25, ent.y - 0.25, 0.5, 3);
+                } else if (ent.beltIcons.size() >= 2) {
+                    addIcon(ent.beltIcons[0], ent.x - 0.5, ent.y - 0.25, 0.5, 3);
+                    addIcon(ent.beltIcons[1], ent.x, ent.y - 0.25, 0.5, 3);
+                }
             }
         } else if (n.find("pipe") != std::string::npos) {
             bool toGround = n.find("to-ground") != std::string::npos;
-            int mask = 0;
-            if (m_showGameSprites && !toGround) {
+            std::string pVar = dName;
+            if (!toGround && m_showGameSprites && !m_showLoad) {
+                int mask = 0;
                 int tx = static_cast<int>(std::floor(ent.x)), ty = static_cast<int>(std::floor(ent.y));
                 for (int d : {0, 1, 2, 3}) {
                     static constexpr int kdx[4] = {0, 1, 0, -1}, kdy[4] = {-1, 0, 1, 0};
                     if (pipeTiles.contains(tileKey(tx + kdx[d], ty + kdy[d]))) mask |= pipeBit(kdx[d], kdy[d]);
                 }
+                pVar = "m" + std::to_string(mask);
             }
-            if (!addSprite(spriteFor(n, ent.direction, "", mask, tileSize, tileSize), ent.x, ent.y, 1)) {
+            if (!addEntityLayers(ent, pVar, 1.0)) {
                 auto* pipe = addRect(ent.x - 0.3, ent.y - 0.3, 0.6, 0.6, QPen(QColor("#163B57")),
                                      QBrush(QColor(toGround ? "#24668F" : "#3D8FD1")), 1);
                 (void)pipe;
@@ -477,8 +421,7 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
                    n.find("pylon") != std::string::npos) {
             double half = (n.find("medium") != std::string::npos || n.find("small") != std::string::npos) ? 0.35 : 0.85;
             grow(ent.x - half, ent.y - half, 2 * half, 2 * half);
-            double sz = (half < 0.5 ? 1.2 : 2.0) * tileSize;
-            if (!addSprite(spriteFor(n, ent.direction, "", 0, static_cast<int>(sz), static_cast<int>(sz)), ent.x, ent.y, 2)) {
+            if (!addEntityLayers(ent, "default", 3.0)) {
                 addRect(ent.x - half, ent.y - half, 2 * half, 2 * half, QPen(QColor("#F2C14E"), 2), QBrush(QColor("#6E6248")), 2);
             }
         } else if (n == "display-panel") {
@@ -504,13 +447,15 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             bool horizontal = (ent.direction == Direction::East || ent.direction == Direction::West);
             double w = horizontal ? 2.0 : 1.0, h = horizontal ? 1.0 : 2.0;
             grow(ent.x - w / 2, ent.y - h / 2, w, h);
-            addRect(ent.x - w / 2 + 0.1, ent.y - h / 2 + 0.1, w - 0.2, h - 0.2, QPen(QColor("#163B57")), QBrush(QColor("#2E6E9E")), 1);
-            addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#BFE3FF"));
+            if (!addEntityLayers(ent, dName, 1.5)) {
+                addRect(ent.x - w / 2 + 0.1, ent.y - h / 2 + 0.1, w - 0.2, h - 0.2, QPen(QColor("#163B57")), QBrush(QColor("#2E6E9E")), 1);
+                addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#BFE3FF"));
+            }
         } else if (n == "constant-combinator") {
             addRect(ent.x - 0.5, ent.y - 0.5, 1, 1, QPen(kBorder), QBrush(QColor("#5555AA")), 2);
         } else if (n.find("chest") != std::string::npos || n.find("warehouse") != std::string::npos ||
                    n.find("strongbox") != std::string::npos) {
-            if (!addSprite(spriteFor(n, ent.direction, "", 0, tileSize, tileSize), ent.x, ent.y, 2)) {
+            if (!addEntityLayers(ent, "default", 2.0)) {
                 addRect(ent.x - 0.4, ent.y - 0.4, 0.8, 0.8, QPen(QColor("#B08850")), QBrush(QColor("#6B5233")), 2);
             }
         } else if (n.find("beacon") != std::string::npos) {
@@ -524,7 +469,7 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             QString tip = m_nameLookup ? m_nameLookup("item-" + n) : QString::fromStdString(n);
             for (const auto& [mn, mc] : ent.items)
                 tip += QString("\n%1 × %2").arg(mc).arg(m_nameLookup ? m_nameLookup("item-" + mn) : QString::fromStdString(mn));
-            if (!addSprite(spriteFor(n, ent.direction, "", 0, static_cast<int>(bw * tileSize), static_cast<int>(bh * tileSize)), ent.x, ent.y, 1, tip)) {
+            if (!addEntityLayers(ent, "default", 1.5, tip)) {
                 QPixmap pix;
                 IconCoords c;
                 if (m_iconLookup && m_iconLookup("item-" + n, c)) pix = icon(c.x, c.y, 64);
@@ -538,28 +483,17 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             const MachineInfo& m = *mit->second;
             QRectF r((ent.x - m.width / 2.0) * tileSize, (ent.y - m.height / 2.0) * tileSize, m.width * tileSize, m.height * tileSize);
             bounds |= r;
-            // Show what it makes; fall back to the machine's own icon.
-            QPixmap pix;
             auto name = [&](const std::string& id) { return m_nameLookup ? m_nameLookup(id) : QString::fromStdString(id); };
             QString tip = name(m.id);
-            IconCoords c;
-            if (!ent.recipe.empty() && m_iconLookup && m_iconLookup(ent.recipe, c)) pix = icon(c.x, c.y, 64);
             if (!ent.recipe.empty()) tip = name(ent.recipe) + " (" + tip + ")";
             for (const auto& [mn, mc] : ent.items)
                 tip += QString("\n%1 × %2").arg(mc).arg(name("item-" + mn));
-            if (pix.isNull()) pix = icon(m.iconCoords.x, m.iconCoords.y, 64);
-            QPixmap sp = (!m_showLoad) ? spriteFor(n, ent.direction, "", 0, static_cast<int>(m.width * tileSize), static_cast<int>(m.height * tileSize)) : QPixmap();
-            if (!sp.isNull()) {
-                addSprite(sp, ent.x, ent.y, 1, tip);
-                if (!pix.isNull()) {
-                    double isz = std::min(m.width, m.height) * 0.42;
-                    auto* ico = m_scene->addPixmap(pix.scaled(static_cast<int>(isz * tileSize), static_cast<int>(isz * tileSize),
-                                                              Qt::KeepAspectRatio, Qt::SmoothTransformation));
-                    ico->setPos((ent.x - isz / 2.0) * tileSize, (ent.y - isz / 2.0) * tileSize);
-                    ico->setZValue(3);
-                    ico->setToolTip(tip);
-                }
-            } else {
+            // Game sprites mode: authentic multi-layer entity sprites with NO recipe icon stamped on top.
+            if (!addEntityLayers(ent, dName, 1.5, tip)) {
+                QPixmap pix;
+                IconCoords c;
+                if (!ent.recipe.empty() && m_iconLookup && m_iconLookup(ent.recipe, c)) pix = icon(c.x, c.y, 64);
+                if (pix.isNull()) pix = icon(m.iconCoords.x, m.iconCoords.y, 64);
                 auto* item = new MachineGraphicsItem(r, machineColor(m.category), pix);
                 item->setToolTip(tip);
                 item->setData(0, tip); // tooltip without the load line

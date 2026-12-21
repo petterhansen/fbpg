@@ -9,6 +9,7 @@
 #include <vector>
 #include "DataProcessor.h"
 #include "LoadAnalysis.h"
+#include "SpriteLoader.h"
 
 class MachineGraphicsItem;
 class QFrame;
@@ -58,8 +59,7 @@ private:
     QPoint m_lastMousePos;
 
     QPixmap icon(int px, int py, int size); // sprite at pixel (px, py), scaled to size
-    QPixmap loadRawSheet(const QString& relPath);
-    QPixmap spriteFor(const std::string& name, int dir, const std::string& ugType, int pipeMask, int wPx, int hPx);
+    bool ensureSpriteLoader();
     void addDirectionArrow(double cx, double cy, int direction, int tileSize, const QColor& color);
     void applyLoadOverlay();
     void clearLoadOverlay();
@@ -78,9 +78,9 @@ private:
     QToolButton* m_loadButton = nullptr;
     QToolButton* m_spritesButton = nullptr;
     bool m_showGameSprites = false;
+    bool m_spriteInitTried = false;
     QString m_factorioDataDir;
-    QHash<QString, QPixmap> m_rawSheetCache;
-    QHash<QString, QPixmap> m_entitySpriteCache;
+    SpriteLoader m_spriteLoader;
     QWidget* m_legend = nullptr;
     QFrame* m_bottleneckPanel = nullptr;
     QListWidget* m_bottleneckList = nullptr;
