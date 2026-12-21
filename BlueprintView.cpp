@@ -327,15 +327,36 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
     QRectF bounds;
     auto grow = [&](double x, double y, double w, double h) { bounds |= QRectF(x * tileSize, y * tileSize, w * tileSize, h * tileSize); };
 
-    // Precompute 4-bit neighbor connectivity for pipe auto-tiling when game sprites are active.
-    QSet<quint64> pipeTiles;
+    // Precompute neighbor connectivity for pipe auto-tiling and belt curves when game sprites are active.
+    QSet<quint64> plainPipeTiles;
+    QHash<quint64, int> ptgDirAt;
+    QHash<quint64, int> beltFlowAt;
     auto tileKey = [](int tx, int ty) -> quint64 {
         return (quint64(quint32(tx)) << 32) | quint64(quint32(ty));
     };
-    if (m_showGameSprites) {
+    auto stepOfDir = [](int dir, int& dx, int& dy) {
+        dx = (dir == Direction::East) ? 1 : (dir == Direction::West) ? -1 : 0;
+        dy = (dir == Direction::South) ? 1 : (dir == Direction::North) ? -1 : 0;
+    };
+    if (m_showGameSprites && !m_showLoad) {
         for (const auto& ent : layoutInfo.entities) {
-            if (ent.name.find("pipe") != std::string::npos) {
-                pipeTiles.insert(tileKey(static_cast<int>(std::floor(ent.x)), static_cast<int>(std::floor(ent.y))));
+            int tx = static_cast<int>(std::floor(ent.x)), ty = static_cast<int>(std::floor(ent.y));
+            if (ent.name.find("pipe-to-ground") != std::string::npos) {
+                ptgDirAt.insert(tileKey(tx, ty), ent.direction);
+            } else if (ent.name.find("pipe") != std::string::npos) {
+                plainPipeTiles.insert(tileKey(tx, ty));
+            } else if (ent.name.find("transport-belt") != std::string::npos ||
+                       ent.name.find("underground-belt") != std::string::npos) {
+                beltFlowAt.insert(tileKey(tx, ty), ent.direction);
+            } else if (ent.name.find("splitter") != std::string::npos) {
+                beltFlowAt.insert(tileKey(tx, ty), ent.direction);
+                if (ent.direction == Direction::East || ent.direction == Direction::West) {
+                    beltFlowAt.insert(tileKey(tx, static_cast<int>(std::floor(ent.y - 0.5))), ent.direction);
+                    beltFlowAt.insert(tileKey(tx, static_cast<int>(std::floor(ent.y + 0.5))), ent.direction);
+                } else {
+                    beltFlowAt.insert(tileKey(static_cast<int>(std::floor(ent.x - 0.5)), ty), ent.direction);
+                    beltFlowAt.insert(tileKey(static_cast<int>(std::floor(ent.x + 0.5)), ty), ent.direction);
+                }
             }
         }
     }
@@ -386,7 +407,30 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
                 addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, tierColor(n));
             }
         } else if (n.find("transport-belt") != std::string::npos) {
-            if (!addEntityLayers(ent, dName, 1.0)) {
+            std::string bVar = dName;
+            if (m_showGameSprites && !m_showLoad) {
+                int tx = static_cast<int>(std::floor(ent.x)), ty = static_cast<int>(std::floor(ent.y));
+                int backDir = (ent.direction + 8) % 16;
+                int bdx = 0, bdy = 0;
+                stepOfDir(backDir, bdx, bdy);
+                auto fedFrom = [&](int sideDir) {
+                    int sdx = 0, sdy = 0;
+                    stepOfDir(sideDir, sdx, sdy);
+                    auto it = beltFlowAt.find(tileKey(tx + sdx, ty + sdy));
+                    return it != beltFlowAt.end() && it.value() == (sideDir + 8) % 16;
+                };
+                if (!fedFrom(backDir)) {
+                    int leftDir = (ent.direction + 12) % 16;
+                    int rightDir = (ent.direction + 4) % 16;
+                    bool fL = fedFrom(leftDir), fR = fedFrom(rightDir);
+                    if (fL && !fR) {
+                        bVar = std::string(dirNameOf((leftDir + 8) % 16)) + "_to_" + dName;
+                    } else if (fR && !fL) {
+                        bVar = std::string(dirNameOf((rightDir + 8) % 16)) + "_to_" + dName;
+                    }
+                }
+            }
+            if (!addEntityLayers(ent, bVar, 1.0)) {
                 addRect(ent.x - 0.5, ent.y - 0.5, 1, 1, QPen(kBorder), QBrush(QColor("#34373D")), 1);
                 addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, tierColor(n));
             }
@@ -405,9 +449,16 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             if (!toGround && m_showGameSprites && !m_showLoad) {
                 int mask = 0;
                 int tx = static_cast<int>(std::floor(ent.x)), ty = static_cast<int>(std::floor(ent.y));
-                for (int d : {0, 1, 2, 3}) {
-                    static constexpr int kdx[4] = {0, 1, 0, -1}, kdy[4] = {-1, 0, 1, 0};
-                    if (pipeTiles.contains(tileKey(tx + kdx[d], ty + kdy[d]))) mask |= pipeBit(kdx[d], kdy[d]);
+                static constexpr int kdx[4] = {0, 1, 0, -1}, kdy[4] = {-1, 0, 1, 0};
+                static constexpr int kOpp[4] = {Direction::South, Direction::West, Direction::North, Direction::East};
+                for (int d = 0; d < 4; ++d) {
+                    quint64 nk = tileKey(tx + kdx[d], ty + kdy[d]);
+                    if (plainPipeTiles.contains(nk)) {
+                        mask |= pipeBit(kdx[d], kdy[d]);
+                    } else {
+                        auto pit = ptgDirAt.find(nk);
+                        if (pit != ptgDirAt.end() && pit.value() == kOpp[d]) mask |= pipeBit(kdx[d], kdy[d]);
+                    }
                 }
                 pVar = "m" + std::to_string(mask);
             }

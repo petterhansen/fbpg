@@ -86,12 +86,20 @@ def extract_belt(e):
     if not lay:
         return None
     h = lay["h"]
-    # Factorio belt_animation_set indices are 1-based row numbers.
+    # Factorio belt_animation_set indices (1-based row numbers; default = Factorio 2.0 20-row sheet).
     dir_map = {
         "east": bas.get("east_index", 1),
         "west": bas.get("west_index", 2),
         "north": bas.get("north_index", 3),
         "south": bas.get("south_index", 4),
+        "east_to_north": bas.get("east_to_north_index", 5),
+        "north_to_east": bas.get("north_to_east_index", 6),
+        "west_to_north": bas.get("west_to_north_index", 7),
+        "north_to_west": bas.get("north_to_west_index", 8),
+        "south_to_east": bas.get("south_to_east_index", 9),
+        "east_to_south": bas.get("east_to_south_index", 10),
+        "south_to_west": bas.get("south_to_west_index", 11),
+        "west_to_south": bas.get("west_to_south_index", 12),
     }
     out = {}
     for dname, idx1 in dir_map.items():
@@ -104,9 +112,16 @@ def extract_belt(e):
 
 def extract_underground(e):
     st = e.get("structure") or {}
+    bas = e.get("belt_animation_set") or {}
+    belt_lay = clean_layer(bas.get("animation_set"))
+    belt_idx = {
+        "east": bas.get("east_index", 1),
+        "west": bas.get("west_index", 2),
+        "north": bas.get("north_index", 3),
+        "south": bas.get("south_index", 4),
+    }
     out = {}
-    # Row 0 = direction_out, Row 1 = direction_in; col = 0:N, 1:E, 2:S, 3:W in 4x4 sheet
-    # (or per-direction sprite dicts).
+    # Row 0 = direction_out, Row 1 = direction_in; col = 0:N, 1:E, 2:S, 3:W in 4x4 sheet.
     for prefix, key in (("in_", "direction_in"), ("out_", "direction_out")):
         node = st.get(key)
         lays = extract_layers(node, None)
@@ -114,10 +129,17 @@ def extract_underground(e):
             continue
         lay = lays[0]
         for ci, dname in enumerate(("north", "east", "south", "west")):
+            layers = []
+            if belt_lay:
+                bl = dict(belt_lay)
+                bl["x"] = 0
+                bl["y"] = max(0, int(belt_idx[dname]) - 1) * belt_lay["h"]
+                layers.append(bl)
             lcopy = dict(lay)
             lcopy["x"] = ci * lay["w"]
             lcopy["y"] = lay["y"]
-            out[prefix + dname] = [lcopy]
+            layers.append(lcopy)
+            out[prefix + dname] = layers
     return out if out else None
 
 
