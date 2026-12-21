@@ -177,8 +177,8 @@ BlueprintView::BlueprintView(QWidget *parent)
     setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
     setResizeAnchor(QGraphicsView::AnchorViewCenter);
     setDragMode(QGraphicsView::ScrollHandDrag);
-    setViewportUpdateMode(QGraphicsView::SmartViewportUpdate);
-    setCacheMode(QGraphicsView::CacheBackground);
+    setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
+    setCacheMode(QGraphicsView::CacheNone);
     setFocusPolicy(Qt::StrongFocus);
 
     // Load overlay controls float over the top corners of the view.
@@ -277,6 +277,8 @@ void BlueprintView::setGameSprites(bool on) {
 }
 
 void BlueprintView::drawBackground(QPainter* painter, const QRectF& rect) {
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, false);
     painter->fillRect(rect, QColor("#1C1E22"));
     // Tile grid; when zoomed far out only every 10th (or 100th) line.
     const double px = transform().m11() * kTile;
@@ -292,6 +294,7 @@ void BlueprintView::drawBackground(QPainter* painter, const QRectF& rect) {
         painter->setPen(std::lround(y / kTile) % (10 * step) == 0 ? major : minor);
         painter->drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y));
     }
+    painter->restore();
 }
 
 void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
