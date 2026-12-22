@@ -919,13 +919,18 @@ expandStages:
     //   padMode 2:    ultra-tight vertical columns  (basePad=1 for N<=50, cross-stage V touch, tightBox)
     //   padMode 3:    free-form zero-pad (non-fluid machines may touch on X or Y, pad=0, tightBox)
     //   padMode 0 (att>=4): classic/spacious fallback (basePad=3 for N>40 else 2, margin=10)
-    const int padMode = attempt % 4;
+    // Only the optimize search (synthKeepBest) uses the tight modes: it makes many attempts
+    // and keeps the smallest, so failed ones cost nothing. A normal layout has three
+    // attempts and needs the room to route them.
+    const bool optimizing = settings.synthKeepBest;
+    const int padMode = optimizing ? attempt % 4 : 0;
     const bool freeZeroPad = (padMode == 3 && !io);
     const bool allowTouchH = (padMode == 1);
     const bool allowTouchV = (padMode == 2);
     const bool allowRowTouch = (freeZeroPad || allowTouchH || allowTouchV);
     const bool tightBox = (!io && (padMode == 1 || padMode == 2 || padMode == 3));
-    const int basePad = ((padMode == 1 || padMode == 2 || padMode == 3) && N <= 50) ? 1 : ((padMode == 0 && attempt >= 4 && N > 40) ? 3 : 2);
+    const int basePad = !optimizing ? ((attempt % 4 == 2 || N > 40) ? 3 : 2)
+                        : (padMode != 0 && N <= 50) ? 1 : ((padMode == 0 && attempt >= 4 && N > 40) ? 3 : 2);
     auto validPlacement = [&](int idx, int nx, int ny) {
         const Macro& a = macros[idx];
         for (const auto& pb : pinnedBeacons) {
@@ -951,7 +956,8 @@ expandStages:
                 continue;
             }
             // Direct-insertion pairs may sit 1 tile apart; unrelated machines keep basePad.
-            int pad = (!(padMode == 0 && attempt >= 4) && pairedSet[idx].count(j)) ? 1 : basePad;
+            const bool closePairs = optimizing ? !(padMode == 0 && attempt >= 4) : attempt % 4 != 2;
+            int pad = (closePairs && pairedSet[idx].count(j)) ? 1 : basePad;
             if (rectsOverlap(nx, ny, a.w, a.h, b.x, b.y, b.w, b.h, pad)) return false;
         }
         return true;
@@ -1018,6 +1024,7 @@ expandStages:
         targetH = std::max(6, static_cast<int>(std::round(std::sqrt(machArea / asp))));
     }
 
+    const double areaWeight = optimizing ? 1.35 : 1.2, wireWeight = optimizing ? 2.2 : 2.5;
     auto evalEnergy = [&]() {
         int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
         for (const auto& m : macros) {
@@ -1105,7 +1112,7 @@ expandStages:
                 else if (hits > 1 && pinnedBeacons[0].singleOnly) beaconPen += 400.0 * (hits - 1);
             }
         }
-        return 1.35 * area + boxPen + pinAccessPen + 2.2 * hpwl - 45.0 * directPairs - 22.0 * rowTouchPairs + beaconPen;
+        return areaWeight * area + boxPen + pinAccessPen + wireWeight * hpwl - 45.0 * directPairs - 22.0 * rowTouchPairs + beaconPen;
     };
 
     {
@@ -1968,7 +1975,7 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = io ? -3 : -2;
+            int ex = (io || !optimizing) ? -3 : -2;
             int ey = std::max(by0 + 3, std::min(by1 - 3, avgY));
             auto slotFree = [&](int y) {
                 for (int dy = -1; dy <= 1; ++dy) {
@@ -1997,7 +2004,7 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = io ? -3 : -2;
+            int ex = (io || !optimizing) ? -3 : -2;
             int ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
             // For standalone tight layouts, prefer tucking the port into an open West edge (x=0 or x=-1).
             bool placedTight = false;
@@ -2378,7 +2385,7 @@ expandStages:
             int c = 10 + histCost[id] * 16 + occCount[id] * (50 + iter * 80);
             int ox = x < 0 ? -x : (x >= maxX ? x - maxX + 1 : 0);
             int oy = y < 0 ? -y : (y >= maxY ? y - maxY + 1 : 0);
-            if (ox > 0 || oy > 0) c += (ox + oy) * (tightBox ? 120 : 25);
+            if (optimizing) c += (ox + oy) * (tightBox ? 120 : 25);
             if (fedByNet[id] != -1 && fedByNet[id] != ni) c += 80 + iter * 60;
             if (!(x == gx && y == gy)) {
                 // Pins next to this tile, the segment's own two ends not counted.
@@ -3337,6 +3344,8 @@ expandStages:
     }
 
     // Routed belts, undergrounds, external display panels, and LayoutConnections
+    struct ProductEnd { int net, x, y; };
+    std::vector<ProductEnd> productEnds; // final product belts to label
     for (int ni = 0; ni < nNets; ++ni) {
         const Net& net = nets[ni];
         for (const auto& rt : netRoutes[ni]) {
@@ -3394,32 +3403,7 @@ expandStages:
             info.ports.push_back({net.item, false, false, net.expX + 1, net.expY, net.tier.belt, net.tier.underground});
         } else if (net.consPins.empty() && !net.prodPins.empty() && !net.item.empty() && !netRoutes[ni].empty() &&
                    (!io || !io->exports.count(net.item))) {
-            // Label the end of a final product belt so the player can spot where to pull it off.
-            const auto& last = netRoutes[ni].back();
-            int lx = 0, ly = 0;
-            bool foundSpot = false;
-            auto fpFree = [&](int x, int y) {
-                for (const auto& f : info.footprints)
-                    if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]) return false;
-                return true;
-            };
-            for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
-                int cx = last.x + dxOf(d), cy = last.y + dyOf(d);
-                if (fpFree(cx, cy)) { lx = cx; ly = cy; foundSpot = true; break; }
-            }
-            if (foundSpot) {
-                BlueprintEntity lbl;
-                lbl.name = "display-panel";
-                lbl.x = lx + 0.5;
-                lbl.y = ly + 0.5;
-                lbl.direction = Direction::North;
-                char buf[96];
-                snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(net.item).c_str(), net.totalRate);
-                lbl.text = buf;
-                lbl.iconName = stripPrefix(net.item);
-                lbl.iconType = "item";
-                emit(lbl, lx, ly, 1, 1);
-            }
+            productEnds.push_back({ni, netRoutes[ni].back().x, netRoutes[ni].back().y});
         }
         if (!net.itemB.empty() && net.hasExt) {
             LayoutConnection cA{net.item, true, {net.extX, net.extY - 1}, {}};
@@ -3475,6 +3459,33 @@ expandStages:
             conn.from = fn.sources.front();
             for (const auto& t : fn.sinks) conn.to.push_back(t);
             info.connections.push_back(std::move(conn));
+        }
+    }
+
+    // Label the end of each final product belt so the player can spot where to pull it
+    // off. Done last: a label placed earlier took tiles that later belts and pipes use.
+    for (const auto& [ni, endX, endY] : productEnds) {
+        const auto& net = nets[ni];
+        auto tileFree = [&](int x, int y) {
+            for (const auto& f : info.footprints)
+                if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]) return false;
+            return true;
+        };
+        for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
+            const int lx = endX + dxOf(d), ly = endY + dyOf(d);
+            if (!tileFree(lx, ly)) continue;
+            BlueprintEntity lbl;
+            lbl.name = "display-panel";
+            lbl.x = lx + 0.5;
+            lbl.y = ly + 0.5;
+            lbl.direction = Direction::North;
+            char buf[96];
+            snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(net.item).c_str(), net.totalRate);
+            lbl.text = buf;
+            lbl.iconName = stripPrefix(net.item);
+            lbl.iconType = "item";
+            emit(lbl, lx, ly, 1, 1);
+            break;
         }
     }
 
