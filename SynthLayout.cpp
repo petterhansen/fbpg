@@ -248,7 +248,7 @@ int adjacentDir(const Macro& a, const Macro& b, int gap, int& ov0, int& ov1) {
 LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& stages,
                                           const std::unordered_map<std::string, std::string>& machineSelections,
                                           const GlobalSettings& settings, const StripIO* io, bool finish, int attempt,
-                                          long long* workUsed, int targetBoxArea) {
+                                          long long* workUsed, int targetBoxArea) const {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     const auto startTime = std::chrono::steady_clock::now();
     const double maxSeconds = std::getenv("FBPG_SYNTH_BUDGET") ? std::atof(std::getenv("FBPG_SYNTH_BUDGET")) : settings.synthTimeBudget;
@@ -3508,7 +3508,7 @@ expandStages:
 
 LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages,
                                       const std::unordered_map<std::string, std::string>& machineSelections,
-                                      const GlobalSettings& settings) {
+                                      const GlobalSettings& settings) const {
     LayoutInfo first = synthLayout(stages, machineSelections, settings, false);
     // Dense clusters are often the tighter line: on 383 realistic hierarchical targets
     // they had the smaller footprint in 74 of 135 lines joined from 2D clusters. Kept
@@ -3540,7 +3540,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
 
 LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages,
                                       const std::unordered_map<std::string, std::string>& machineSelections,
-                                      const GlobalSettings& settings, bool denseClusters) {
+                                      const GlobalSettings& settings, bool denseClusters) const {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     int synthClusters2D = 0;
     bool clustersBuilt = false;

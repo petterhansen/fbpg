@@ -48,8 +48,9 @@ QString findModsDir() {
     return {};
 }
 
-QString findManifestPath() {
+QString findManifestPath(const QString& dataDir) {
     QStringList cands;
+    if (!dataDir.isEmpty()) cands << QDir(dataDir).filePath("sprite-manifest.json");
     cands << QCoreApplication::applicationDirPath() + "/../../game-json/sprite-manifest.json"
           << QCoreApplication::applicationDirPath() + "/game-json/sprite-manifest.json"
           << "game-json/sprite-manifest.json";
@@ -253,10 +254,19 @@ QPixmap BlueprintView::icon(int px, int py, int size) {
     return p;
 }
 
+void BlueprintView::setDataDir(const QString& dir) {
+    m_dataDir = dir;
+    m_spriteSheet = QPixmap();
+    m_iconCache.clear();
+    if (const QString sheet = QDir(dir).filePath("icons.png"); QFileInfo::exists(sheet)) loadSpritesheet(sheet);
+    m_spriteInitTried = false;
+    if (m_showGameSprites && !ensureSpriteLoader()) setGameSprites(false);
+}
+
 bool BlueprintView::ensureSpriteLoader() {
     if (m_spriteInitTried) return m_spriteLoader.isReady();
     m_spriteInitTried = true;
-    QString manifest = findManifestPath();
+    QString manifest = findManifestPath(m_dataDir);
     if (manifest.isEmpty() || m_factorioDataDir.isEmpty()) return false;
     return m_spriteLoader.init(manifest, m_factorioDataDir, findModsDir());
 }

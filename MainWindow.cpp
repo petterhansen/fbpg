@@ -1,7 +1,10 @@
 #include "MainWindow.h"
 #include "CrashHandler.h"
 #include "FactorioSync.h"
+#include <QDateTime>
+#include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QProgressDialog>
 #include <QDockWidget>
@@ -39,6 +42,22 @@ const char* reasonText(InputReason r) {
     return "";
 }
 constexpr int kMaxAlternatives = 10;
+
+QString settingsPath() { return QCoreApplication::applicationDirPath() + "/fbpg.ini"; }
+
+// "Sync with Factorio" writes here; the shipped game-json stays as it is.
+QString syncedDataDir() { return QCoreApplication::applicationDirPath() + "/game-json-synced"; }
+
+QString shippedDataDir() {
+    return QString::fromStdString(DataProcessor::findDataDir(QCoreApplication::applicationDirPath().toStdString()));
+}
+
+// The data in `dir`, or null if it cannot be used.
+std::shared_ptr<DataProcessor> loadProcessor(const QString& dir) {
+    auto p = std::make_shared<DataProcessor>();
+    if (!p->loadData(QDir(dir).filePath("data.json").toStdString()) || p->getTargetItems().empty()) return nullptr;
+    return p;
+}
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -55,29 +74,39 @@ MainWindow::MainWindow(QWidget *parent)
 
     setupUi();
 
-    const std::string dataDir = DataProcessor::findDataDir(QCoreApplication::applicationDirPath().toStdString());
-    if (!dataDir.empty() && m_processor.loadData(dataDir + "data.json")) {
-        m_view->loadSpritesheet(QString::fromStdString(dataDir + "icons.png"));
+    // Synced data unless the user went back to the shipped data; FBPG_DATA_DIR overrides both.
+    const bool wantSynced = qEnvironmentVariableIsEmpty("FBPG_DATA_DIR") &&
+                            QSettings(settingsPath(), QSettings::IniFormat).value("dataSource").toString() != "shipped";
+    std::shared_ptr<DataProcessor> loaded;
+    for (const QString& dir : {wantSynced ? syncedDataDir() : QString(), shippedDataDir()}) {
+        if (loaded || dir.isEmpty()) continue;
+        loaded = loadProcessor(dir);
+        if (loaded) m_dataDir = dir;
+    }
+    updateDataSourceUi();
+    if (loaded) {
+        m_processor = loaded;
+        m_view->setDataDir(m_dataDir);
         // Machines show what their recipe makes (the plan's step for that recipe).
         m_view->setIconLookup([this](const std::string& recipe, IconCoords& c) {
             for (const auto& s : m_plan.stages)
-                if (s.recipeId == recipe) return m_processor.getItemIcon(s.itemId, c);
-            return m_processor.getItemIcon(recipe, c); // an item or fluid id
+                if (s.recipeId == recipe) return m_processor->getItemIcon(s.itemId, c);
+            return m_processor->getItemIcon(recipe, c); // an item or fluid id
         });
         m_view->setNameLookup([this](const std::string& id) {
             for (const auto& s : m_plan.stages)
                 if (s.recipeId == id) return itemLabel(s.itemId);
             return itemLabel(id);
         });
-        m_view->setLoadAnalyzer([this](const LayoutInfo& info) { return analyzeLoad(info, m_plan.stages, m_processor); });
+        m_view->setLoadAnalyzer([this](const LayoutInfo& info) { return analyzeLoad(info, m_plan.stages, *m_processor); });
         populateSettings();
         populateTargets();
         loadSettings();
         replan();
     } else {
         std::cerr << "Failed to load data.json" << std::endl;
-        m_summaryLabel->setText(dataDir.empty() ? "No game data found: put a game-json folder with data.json next to the program"
-                                                : QString::fromStdString("Error loading " + dataDir + "data.json"));
+        m_summaryLabel->setText(shippedDataDir().isEmpty() ? "No game data found: put a game-json folder with data.json next to the program"
+                                                           : "Error loading " + shippedDataDir() + "data.json");
     }
 }
 
@@ -183,10 +212,10 @@ void MainWindow::setupUi() {
         if (unit == 1) ratePerSec = rawVal / 60.0;
         else if (unit == 2) {
             std::string beltId = m_settingsBeltCombo ? m_settingsBeltCombo->currentText().toStdString() : "transport-belt";
-            double beltSpd = m_processor.getBeltSpeed(beltId);
+            double beltSpd = m_processor->getBeltSpeed(beltId);
             ratePerSec = rawVal * (beltSpd > 0.0 ? beltSpd : 15.0);
         } else if (unit == 3) {
-            ProductionPlan probe = m_processor.planProduction(target, 1.0, opts);
+            ProductionPlan probe = m_processor->planProduction(target, 1.0, opts);
             if (probe.valid) {
                 for (const auto& st : probe.stages) {
                     if (st.itemId == target && st.machinesExact > 1e-9) {
@@ -318,7 +347,7 @@ void MainWindow::setupUi() {
     m_settingsFuelCombo = new NoWheelComboBox();
     m_settingsFuelCombo->setToolTip("What boilers (steam) and other burner machines burn. It comes into the line from outside, on its own belt.");
     connect(m_settingsFuelCombo, &QComboBox::currentIndexChanged, this, [this] {
-        m_processor.setBurnerFuel(m_settingsFuelCombo->currentData().toString().toStdString());
+        setBurnerFuel(m_settingsFuelCombo->currentData().toString().toStdString());
         requestReplan();
     });
     settingsLayout->addWidget(m_settingsFuelCombo);
@@ -406,9 +435,15 @@ void MainWindow::setupUi() {
     settingsLayout->addWidget(m_settingsRotationCombo);
 
     auto* syncBtn = new QPushButton("Sync with Factorio…");
-    syncBtn->setToolTip("Run Factorio --dump-data against your installed game & mods and regenerate data.json, fluid-ports.json, and sprite-manifest.json");
+    syncBtn->setToolTip("Run Factorio --dump-data against your installed game & mods and use its items, recipes and machines. The shipped data is kept.");
     connect(syncBtn, &QPushButton::clicked, this, &MainWindow::onSyncFactorio);
     settingsLayout->addWidget(syncBtn);
+    m_dataSourceLabel = new QLabel();
+    m_dataSourceLabel->setWordWrap(true);
+    settingsLayout->addWidget(m_dataSourceLabel);
+    m_dataSourceBtn = new QPushButton();
+    connect(m_dataSourceBtn, &QPushButton::clicked, this, &MainWindow::onSwitchDataSource);
+    settingsLayout->addWidget(m_dataSourceBtn);
 
     settingsLayout->addStretch();
     m_tabWidget->addTab(settingsTab, "Settings");
@@ -479,14 +514,14 @@ void MainWindow::setupUi() {
         std::string plainInfo = m_layoutInfoLabel
             ? QTextDocumentFragment::fromHtml(m_layoutInfoLabel->text()).toPlainText().simplified().toStdString()
             : "";
-        std::string label = m_plan.valid ? (m_processor.getItemName(m_plan.targetItem) + " (" + plainInfo + ")")
+        std::string label = m_plan.valid ? (m_processor->getItemName(m_plan.targetItem) + " (" + plainInfo + ")")
                                          : (plainInfo.empty() ? "Blueprint" : plainInfo);
         m_bookEntries.push_back({label, bp});
         refreshBook();
     });
     connect(copyBookBtn, &QPushButton::clicked, this, [this, copyBookBtn]() {
         if (m_bookEntries.empty()) return;
-        std::string book = m_processor.encodeBlueprintBook(m_bookEntries, "FBPG Blueprint Book");
+        std::string book = m_processor->encodeBlueprintBook(m_bookEntries, "FBPG Blueprint Book");
         if (book.empty()) return;
         QApplication::clipboard()->setText(QString::fromStdString(book));
         copyBookBtn->setText("Copied!");
@@ -546,43 +581,43 @@ void MainWindow::populateSettings() {
         int idx = combo->findText(preferred);
         if (idx >= 0) combo->setCurrentIndex(idx);
     };
-    fill(m_settingsBeltCombo, m_processor.getAvailableBelts(), "transport-belt");
+    fill(m_settingsBeltCombo, m_processor->getAvailableBelts(), "transport-belt");
     {
         QSignalBlocker bMax(m_settingsMaxBeltCombo);
         m_settingsMaxBeltCombo->clear();
         m_settingsMaxBeltCombo->addItem("Same as Default Belt", QString(""));
-        for (const auto& v : m_processor.getAvailableBelts())
+        for (const auto& v : m_processor->getAvailableBelts())
             m_settingsMaxBeltCombo->addItem(QString::fromStdString(v), QString::fromStdString(v));
         m_settingsMaxBeltCombo->addItem("Unlimited (all tiers)", QString("*"));
         m_settingsMaxBeltCombo->setCurrentIndex(0);
     }
-    fill(m_settingsInserterCombo, m_processor.getAvailableInserters(), "inserter");
+    fill(m_settingsInserterCombo, m_processor->getAvailableInserters(), "inserter");
     {
         QSignalBlocker b(m_settingsFuelCombo);
         m_settingsFuelCombo->clear();
-        for (const auto& id : m_processor.fuelItems())
-            m_settingsFuelCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
-        int idx = m_settingsFuelCombo->findData(QString::fromStdString(m_processor.burnerFuel()));
+        for (const auto& id : m_processor->fuelItems())
+            m_settingsFuelCombo->addItem(QString::fromStdString(m_processor->getItemName(id)), QString::fromStdString(id));
+        int idx = m_settingsFuelCombo->findData(QString::fromStdString(m_processor->burnerFuel()));
         if (idx >= 0) m_settingsFuelCombo->setCurrentIndex(idx);
     }
-    fill(m_settingsPoleCombo, m_processor.getAvailablePoles(), "substation");
-    fill(m_settingsAssemblerCombo, m_processor.getAvailableAssemblers(), "assembling-machine-3");
+    fill(m_settingsPoleCombo, m_processor->getAvailablePoles(), "substation");
+    fill(m_settingsAssemblerCombo, m_processor->getAvailableAssemblers(), "assembling-machine-3");
     {
         QSignalBlocker b1(m_settingsBeaconCombo), b2(m_settingsBeaconModuleCombo), b3(m_settingsMachineModuleCombo);
         m_settingsBeaconCombo->clear();
-        for (const auto& id : m_processor.getAvailableBeacons())
-            m_settingsBeaconCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+        for (const auto& id : m_processor->getAvailableBeacons())
+            m_settingsBeaconCombo->addItem(QString::fromStdString(m_processor->getItemName(id)), QString::fromStdString(id));
         int bi = m_settingsBeaconCombo->findData(QString("item-beacon"));
         if (bi >= 0) m_settingsBeaconCombo->setCurrentIndex(bi);
 
         m_settingsBeaconModuleCombo->clear();
         m_settingsMachineModuleCombo->clear();
-        for (const auto& id : m_processor.getAvailableModules()) {
+        for (const auto& id : m_processor->getAvailableModules()) {
             ModuleInfo mi;
-            if (!m_processor.getModuleInfo(id, mi)) continue;
-            m_settingsMachineModuleCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+            if (!m_processor->getModuleInfo(id, mi)) continue;
+            m_settingsMachineModuleCombo->addItem(QString::fromStdString(m_processor->getItemName(id)), QString::fromStdString(id));
             if (mi.speed > 0.0 && mi.productivity == 0.0)
-                m_settingsBeaconModuleCombo->addItem(QString::fromStdString(m_processor.getItemName(id)), QString::fromStdString(id));
+                m_settingsBeaconModuleCombo->addItem(QString::fromStdString(m_processor->getItemName(id)), QString::fromStdString(id));
         }
         int miIdx = m_settingsBeaconModuleCombo->findData(QString("item-speed-module-3"));
         if (miIdx >= 0) m_settingsBeaconModuleCombo->setCurrentIndex(miIdx);
@@ -595,12 +630,12 @@ void MainWindow::populateTargets() {
     QSignalBlocker blocker(m_targetCombo);
     m_targetCombo->clear();
 
-    auto items = m_processor.getTargetItems();
+    auto items = m_processor->getTargetItems();
     std::unordered_map<std::string, int> nameCount;
-    for (const auto& id : items) ++nameCount[m_processor.getItemName(id)];
+    for (const auto& id : items) ++nameCount[m_processor->getItemName(id)];
 
     for (const auto& id : items) {
-        std::string name = m_processor.getItemName(id);
+        std::string name = m_processor->getItemName(id);
         QString label = QString::fromStdString(name);
         if (nameCount[name] > 1) label += " [" + QString::fromStdString(id) + "]";
         m_targetCombo->addItem(label, QString::fromStdString(id));
@@ -640,7 +675,7 @@ PlannerOptions MainWindow::currentOptions() const {
         std::string mb = m_settingsMaxBeltCombo->currentData().toString().toStdString();
         if (mb.empty()) mb = m_settingsBeltCombo->currentText().toStdString();
         else if (mb == "*") mb.clear();
-        o.maxBeltSpeed = mb.empty() ? 0.0 : m_processor.getBeltSpeed(mb);
+        o.maxBeltSpeed = mb.empty() ? 0.0 : m_processor->getBeltSpeed(mb);
     }
     o.useLpSolver = m_lpSolverCheck->isChecked();
     o.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
@@ -672,7 +707,7 @@ void MainWindow::onResetClicked() {
 }
 
 void MainWindow::onImportClicked() {
-    PlannerImportDialog dialog(m_processor, m_settingsAssemblerCombo->currentText().toStdString(), this);
+    PlannerImportDialog dialog(*m_processor, m_settingsAssemblerCombo->currentText().toStdString(), this);
     if (dialog.exec() != QDialog::Accepted || !dialog.setup().valid) return;
     const PlannerSetup& s = dialog.setup();
     m_recipeChoices = s.options.recipeChoices;
@@ -725,10 +760,10 @@ void MainWindow::replan() {
         ratePerSec = rawVal / 60.0;
     } else if (unit == 2) {
         std::string beltId = m_settingsBeltCombo ? m_settingsBeltCombo->currentText().toStdString() : "transport-belt";
-        double beltSpd = m_processor.getBeltSpeed(beltId);
+        double beltSpd = m_processor->getBeltSpeed(beltId);
         ratePerSec = rawVal * (beltSpd > 0.0 ? beltSpd : 15.0);
     } else if (unit == 3) {
-        ProductionPlan probe = m_processor.planProduction(target, 1.0, opts);
+        ProductionPlan probe = m_processor->planProduction(target, 1.0, opts);
         double machForOne = 0.0;
         if (probe.valid) {
             for (const auto& st : probe.stages) {
@@ -752,7 +787,7 @@ void MainWindow::replan() {
     }
 
     if (m_extraTargets.empty()) {
-        m_plan = m_processor.planProduction(target, ratePerSec, opts);
+        m_plan = m_processor->planProduction(target, ratePerSec, opts);
     } else {
         std::vector<std::pair<std::string, double>> allTargets = {{target, ratePerSec}};
         for (const auto& kv : m_extraTargets) {
@@ -762,7 +797,7 @@ void MainWindow::replan() {
             }
             if (!merged) allTargets.push_back(kv);
         }
-        m_plan = m_processor.planProductionMulti(allTargets, opts);
+        m_plan = m_processor->planProductionMulti(allTargets, opts);
     }
 
     if (!m_plan.valid) {
@@ -782,7 +817,7 @@ void MainWindow::replan() {
 }
 
 QString MainWindow::itemLabel(const std::string& itemId) const {
-    return QString::fromStdString(m_processor.getItemName(itemId));
+    return QString::fromStdString(m_processor->getItemName(itemId));
 }
 
 QString MainWindow::formatRate(double rate) {
@@ -808,7 +843,7 @@ void MainWindow::rebuildStepsUi() {
         recipeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         recipeCombo->setMinimumContentsLength(12); // long names must not widen the panel
         for (const auto& r : stage.availableRecipes) {
-            QString text = QString::fromStdString(m_processor.getRecipeName(r));
+            QString text = QString::fromStdString(m_processor->getRecipeName(r));
             if (text.toStdString() != r) text += "  [" + QString::fromStdString(r) + "]";
             recipeCombo->addItem(text, QString::fromStdString(r));
         }
@@ -881,7 +916,7 @@ void MainWindow::startAlternativesSearch() {
     ProductionPlan plan = m_plan;
     PlannerOptions options = currentOptions();
     auto latest = m_latestGeneration;
-    const DataProcessor* processor = &m_processor;
+    std::shared_ptr<const DataProcessor> processor = m_processor;
 
     QThreadPool::globalInstance()->start([this, plan, options, latest, gen, processor] {
         auto alternatives = processor->findAlternatives(plan, options, kMaxAlternatives,
@@ -902,7 +937,7 @@ void MainWindow::showAlternatives(const std::vector<PlanAlternative>& alternativ
     for (const auto& alt : alternatives) {
         int delta = alt.totalMachines - m_plan.totalMachines;
         // Several recipes share a display name (e.g. "Copper plate"); add the id then.
-        QString recipeText = QString::fromStdString(m_processor.getRecipeName(alt.recipeId));
+        QString recipeText = QString::fromStdString(m_processor->getRecipeName(alt.recipeId));
         if (recipeText == itemLabel(alt.itemId)) recipeText += " [" + QString::fromStdString(alt.recipeId) + "]";
         QString text = QString("%1 ← %2:  %3 machines (%4%5), %6 steps")
                            .arg(itemLabel(alt.itemId))
@@ -980,7 +1015,7 @@ void MainWindow::generateLayout() {
     QApplication::setOverrideCursor(Qt::BusyCursor);
     const int gen = m_layoutGeneration;
     auto stages = m_plan.stages;
-    DataProcessor* processor = &m_processor;
+    std::shared_ptr<const DataProcessor> processor = m_processor;
     QThreadPool::globalInstance()->start([this, gen, stages, selections, settings, key, processor] {
         LayoutInfo info = processor->generateBlueprint(stages, selections, settings);
         QMetaObject::invokeMethod(this, [this, gen, info = std::move(info), key] {
@@ -1093,7 +1128,7 @@ void MainWindow::onGeneratePowerPlant() {
     settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
     settings.rotation = m_settingsRotationCombo ? m_settingsRotationCombo->currentData().toInt() : 0;
     auto type = static_cast<PowerPlantType>(m_powerTypeCombo->currentData().toInt());
-    LayoutInfo info = m_processor.generatePowerPlant(type, m_powerTargetSpin->value(), settings);
+    LayoutInfo info = m_processor->generatePowerPlant(type, m_powerTargetSpin->value(), settings);
     showLayout(info, QString("power|%1|%2|%3").arg(static_cast<int>(type)).arg(m_powerTargetSpin->value()).arg(settings.rotation));
 }
 
@@ -1130,7 +1165,7 @@ void MainWindow::onOptimize2DClicked() {
 }
 
 void MainWindow::saveSettings() const {
-    QSettings s(QCoreApplication::applicationDirPath() + "/fbpg.ini", QSettings::IniFormat);
+    QSettings s(settingsPath(), QSettings::IniFormat);
     if (m_targetCombo) s.setValue("targetItem", m_targetCombo->currentData().toString());
     if (m_targetRateSpin) s.setValue("targetRate", m_targetRateSpin->value());
     if (m_targetRateUnitCombo) s.setValue("rateUnit", m_targetRateUnitCombo->currentIndex());
@@ -1157,7 +1192,7 @@ void MainWindow::saveSettings() const {
 }
 
 void MainWindow::loadSettings() {
-    QSettings s(QCoreApplication::applicationDirPath() + "/fbpg.ini", QSettings::IniFormat);
+    QSettings s(settingsPath(), QSettings::IniFormat);
     if (!s.contains("layoutMode")) return;
     auto setComboData = [](QComboBox* c, const QVariant& v) {
         if (!c || !v.isValid()) return;
@@ -1192,7 +1227,7 @@ void MainWindow::loadSettings() {
     setComboData(m_settingsMaxBeltCombo, s.value("maxBelt"));
     setComboText(m_settingsInserterCombo, s.value("defaultInserter").toString());
     setComboData(m_settingsFuelCombo, s.value("burnerFuel"));
-    if (m_settingsFuelCombo) m_processor.setBurnerFuel(m_settingsFuelCombo->currentData().toString().toStdString());
+    if (m_settingsFuelCombo) setBurnerFuel(m_settingsFuelCombo->currentData().toString().toStdString());
     setComboIdx(m_settingsInserterResearchCombo, s.value("inserterResearch", 0).toInt());
     setComboText(m_settingsPoleCombo, s.value("defaultPole").toString());
     setComboData(m_settingsModeCombo, s.value("layoutMode"));
@@ -1224,7 +1259,6 @@ void MainWindow::onSyncFactorio() {
     if (choice == QMessageBox::Cancel) return;
     const QString useMods = (choice == QMessageBox::Yes) ? mods : QString();
 
-    const QString outDir = QCoreApplication::applicationDirPath() + "/game-json";
     CrashHandler::setAction("syncFactorio");
 
     auto* prog = new QProgressDialog("Running Factorio --dump-data and converting prototypes…", QString(), 0, 0, this);
@@ -1233,26 +1267,72 @@ void MainWindow::onSyncFactorio() {
     prog->setCancelButton(nullptr);
     prog->show();
 
-    auto* thread = QThread::create([this, exe, useMods, outDir, prog] {
+    // The new data is written beside the old, loaded as a check, and only then put in place.
+    const QString target = syncedDataDir(), fresh = target + ".new", shipped = shippedDataDir();
+    auto* thread = QThread::create([this, exe, useMods, target, fresh, shipped, prog] {
         QString err, summary;
-        bool ok = FactorioSync::syncFromFactorio(exe, useMods, outDir, err, summary);
-        QMetaObject::invokeMethod(this, [this, ok, err, summary, outDir, prog] {
+        std::shared_ptr<DataProcessor> processor;
+        QDir(fresh).removeRecursively();
+        if (FactorioSync::syncFromFactorio(exe, useMods, shipped, fresh, err, summary)) {
+            processor = loadProcessor(fresh);
+            if (!processor) err = "The synced data could not be loaded. The previous data stays in use.";
+            else if (!FactorioSync::installDataDir(fresh, target, err)) processor.reset();
+        }
+        QDir(fresh).removeRecursively();
+        QMetaObject::invokeMethod(this, [this, processor, err, summary, target, prog] {
             prog->close();
             prog->deleteLater();
             CrashHandler::setAction("idle");
-            if (!ok) {
+            if (!processor) {
                 QMessageBox::warning(this, "Sync failed", err);
                 return;
             }
-            if (m_processor.loadData((outDir + "/data.json").toStdString())) {
-                populateSettings();
-                populateTargets();
-                replan();
-            }
-            QMessageBox::information(this, "Sync complete",
-                                     summary + "\n\nWritten to:\n" + outDir);
+            useData(processor, target);
+            QMessageBox::information(this, "Sync complete", summary + "\n\nWritten to:\n" + target);
         }, Qt::QueuedConnection);
     });
     connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     thread->start();
+}
+
+// Shows data loaded from `dir`. Running searches and layouts keep the processor they started with.
+void MainWindow::useData(std::shared_ptr<DataProcessor> processor, const QString& dir) {
+    saveSettings();
+    processor->setBurnerFuel(m_processor->burnerFuel());
+    m_processor = std::move(processor);
+    m_dataDir = dir;
+    m_view->setDataDir(dir);
+    QSettings(settingsPath(), QSettings::IniFormat).setValue("dataSource", dir == syncedDataDir() ? "synced" : "shipped");
+    populateSettings();
+    populateTargets();
+    loadSettings();
+    updateDataSourceUi();
+    replan();
+}
+
+void MainWindow::onSwitchDataSource() {
+    const QString dir = m_dataDir == syncedDataDir() ? shippedDataDir() : syncedDataDir();
+    if (auto processor = loadProcessor(dir)) useData(processor, dir);
+    else QMessageBox::warning(this, "Game data", "Could not load the game data in:\n" + dir);
+}
+
+void MainWindow::updateDataSourceUi() {
+    const bool synced = m_dataDir == syncedDataDir();
+    const QFileInfo data(QDir(m_dataDir).filePath("data.json"));
+    QString text = "Game data: none";
+    if (!m_dataDir.isEmpty())
+        text = synced ? "Game data: synced with your Factorio on " + data.lastModified().toString("yyyy-MM-dd hh:mm")
+                      : "Game data: shipped";
+    m_dataSourceLabel->setText(text);
+    m_dataSourceLabel->setToolTip(QDir::toNativeSeparators(m_dataDir));
+    m_dataSourceBtn->setText(synced ? "Use shipped data" : "Use synced data");
+    const QString other = synced ? shippedDataDir() : syncedDataDir();
+    m_dataSourceBtn->setVisible(!other.isEmpty() && QFileInfo::exists(QDir(other).filePath("data.json")));
+}
+
+// Copies the processor, so running searches and layouts never see it change.
+void MainWindow::setBurnerFuel(const std::string& fuelItemId) {
+    if (fuelItemId == m_processor->burnerFuel()) return;
+    auto next = std::make_shared<DataProcessor>(*m_processor);
+    if (next->setBurnerFuel(fuelItemId)) m_processor = std::move(next);
 }

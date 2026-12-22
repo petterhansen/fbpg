@@ -19,6 +19,8 @@ import argparse, base64, json, math, os, re, shutil, subprocess, sys, time, zipf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "build", "Release", "layout_check.exe")
+# The repository's data, not a synced copy next to the exe, unless FBPG_DATA_DIR says otherwise.
+DATA_DIR = os.environ.setdefault("FBPG_DATA_DIR", os.path.join(ROOT, "game-json"))
 QT_BIN = os.environ.get("FBPG_QT_BIN", r"C:\Users\s3dfe_tfsli9q\6.10.3\msvc2022_64\bin")
 FACTORIO = os.environ.get("FBPG_FACTORIO", r"E:\SteamLibrary\steamapps\common\Factorio\bin\x64\factorio.exe")
 USER_MODS = os.path.join(os.environ.get("APPDATA", ""), "Factorio", "mods")
@@ -362,6 +364,7 @@ def main():
         sample = [l.strip() for l in open(os.path.join(ROOT, "tools", "quick_targets.txt")) if l.strip() and not l.startswith("#")]
     if not targets and not sample: ap.error("give a target or --sample")
     if not os.path.exists(FACTORIO): raise SystemExit("Factorio not found: " + FACTORIO)
+    print("game data:", DATA_DIR)
     results, passed, sampled = [], 0, 0
     for t in targets + sample:
         if t not in targets and sampled >= 10: break

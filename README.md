@@ -148,6 +148,8 @@ Executables are written to `build/Release/`:
 Both `FactorioBlueprintGenerator` and `layout_check` look for game data (`data.json`, `fluid-ports.json`, `icons.png`) in `FBPG_DATA_DIR`, then in a `game-json` folder next to the executable or in a parent folder, then in the working directory.
 
 ### Regenerating the Sprite Manifest
+*Settings → Sync with Factorio…* reads items, recipes, machines and sprites from your installed game and mods into `game-json-synced` next to the executable. The shipped data is kept; a button in *Settings* switches between the two. `layout_check` uses the shipped data. The converter has its own test: build the `sync_test` target and run `build\Release\sync_test.exe`.
+
 If your installed mod set changes, regenerate the metadata-only manifest (`game-json/sprite-manifest.json`, 215 entities across vanilla + K2 + SE) from a Factorio `data-raw-dump.json`:
 
 ```powershell

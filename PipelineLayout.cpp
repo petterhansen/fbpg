@@ -310,7 +310,7 @@ std::string fmt(double v) {
 // crossing cannot be resolved (FBPG_PITCH2=1 forces the two-tile pitch).
 LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& stages,
                                             const std::unordered_map<std::string, std::string>& machineSelections,
-                                            const GlobalSettings& settings) {
+                                            const GlobalSettings& settings) const {
     LayoutInfo l = settings.layoutMode == 4 ? synthLayout(stages, machineSelections, settings)
                  : settings.layoutMode == 5 ? humanLayout(stages, machineSelections, settings)
                  : settings.squareFold      ? foldLayout(stages, machineSelections, settings)
@@ -325,7 +325,7 @@ LayoutInfo DataProcessor::generateBlueprint(const std::vector<ProductionStage>& 
 
 LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
                                      const std::unordered_map<std::string, std::string>& machineSelections,
-                                     const GlobalSettings& settings, const StripIO* io, bool finish) {
+                                     const GlobalSettings& settings, const StripIO* io, bool finish) const {
     auto done = [&](LayoutInfo l) {
         if (finish && l.error.empty()) finishLayout(l, settings);
         return l;
@@ -389,7 +389,7 @@ LayoutInfo DataProcessor::layoutBest(const std::vector<ProductionStage>& stages,
 
 LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& stages,
                                          const std::unordered_map<std::string, std::string>& machineSelections,
-                                         const GlobalSettings& settings, bool useChains, int busPitch, bool finish, const StripIO* io) {
+                                         const GlobalSettings& settings, bool useChains, int busPitch, bool finish, const StripIO* io) const {
     LayoutInfo info;
     info.products = lineProducts(stages);
     // FBPG_TIMING=1 prints phase times to stderr.

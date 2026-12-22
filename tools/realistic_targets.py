@@ -18,7 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "build", "Release", "layout_check.exe")
-DATA = os.path.join(ROOT, "game-json", "data.json")
+# layout_check and the validator must read the same data: the repository's, unless FBPG_DATA_DIR says otherwise.
+DATA_DIR = os.environ.setdefault("FBPG_DATA_DIR", os.path.join(ROOT, "game-json"))
+DATA = os.path.join(DATA_DIR, "data.json")
 
 WEIGHT_DIVISOR = 200   # rocket capacity / this = items/s
 FLUID_RATE = 100.0     # units/s

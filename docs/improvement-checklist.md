@@ -1,6 +1,6 @@
 # Improvement checklist
 
-Review of `27c86fb` (2026-12-22, item 1 fixed since), focused on the 34 commits after `1b3ccfc`.
+Review of `27c86fb` (2026-12-22, items 1–4, 9 and 25 fixed since), focused on the 34 commits after `1b3ccfc`.
 
 - **Measured**: reproduced by a run. **Read**: follows from the code, not reproduced. **Suspected**: needs a test first.
 - "Sample" is a fixed set of 139 targets, of which 103 give a layout. "Full" is 1,249 targets at realistic rates.
@@ -15,28 +15,22 @@ Review of `27c86fb` (2026-12-22, item 1 fixed since), focused on the 34 commits 
   - *Optimize 2D* on 7 targets with a 6 s budget: same size or smaller on all of them (advanced circuit -12%, rocket fuel -4%).
   - Left over: 4% more entities than `1b3ccfc`, and 802 s for the full check against about 540 s (in-game tests ran beside it). Suspected cause: lines of 37–60 machines now try one large block before splitting into clusters.
 
-- [ ] **2. "Sync with Factorio…" writes wrong game data** (measured: converter run on a saved dump, compared with the shipped files)
+- [x] **2. "Sync with Factorio…" wrote wrong game data** (measured, fixed)
+  - Causes: result probabilities, fuel categories, heat-powered boilers and off-world resources were read wrongly or not at all; boiler steam, burnt results, belt loaders and in-game probe results were missing; hidden migration recipes were included. Belts, underground belts, pipes and beacons had no sprites.
+  - Now a sync with the same mods gives the shipped plan for 1,231 of 1,249 targets. The other 18 follow recipes that differ in the current mods (engine unit, piercing shotgun shell, mining drone).
+  - Deliberate differences: arcosphere recipes with a 50/50 outcome count 0.5 of each instead of a separate "-alt" recipe; technologies, rocket launches and mining are left out because the planner does not use them.
+  - Names come from Factorio's own English locale (`--dump-prototype-locale`).
+  - Test: `sync_test` (`tools/sync_test.cpp`) converts a small dump and checks every rule above.
 
-  | Problem | Effect | Fix in `FactorioSync.cpp` |
-  |---|---|---|
-  | Reads `probability`; the 2.1 dump uses `independent_probability` (1,326 results) and `shared_probability` (169) | Chance outputs counted as certain, e.g. omni core fragment uranium 1.0 instead of 0.32 | Line 313: read the new fields, confirm how they combine |
-  | Reads `fuel_category`; the dump has `fuel_categories` | Every fuel becomes "chemical", including antimatter | Line 220 |
-  | `heat_powered` is empty | Heat exchangers are treated as ordinary machines | Line 478: include `boiler` in the scanned kinds |
-  | `belt_loaders`, `recipe_boxes`, `offworld_items`, `nauvis_resources` are missing | No loaders, wrong fluid boxes for 62 entries, off-world items priced as local | Port from `extract_fluid_ports.py`; keep in-game probe results from the old file |
-  | No `boiler-steam` or fuel-burning recipes, no burnt results | Steam chains cannot be planned as before | Generate them as the shipped data does |
-  | Hidden and migration recipes are included | `dummy-migration-*`, `express-loader` appear as options | Skip `hidden` and `parameter` prototypes where the shipped data does |
+- [x] **3. A sync silently changed what the app and every check load** (measured, fixed)
+  - Synced data now goes to `game-json-synced` next to the program. The shipped `game-json` is never overwritten, and `layout_check` never picks up synced data.
+  - `run_checks.py`, `realistic_targets.py` and `ingame_test.py` pass the repo's `game-json` to `layout_check` unless `FBPG_DATA_DIR` is set, and the first and last print the folder.
+  - The Settings tab shows the data in use and has a button to switch between shipped and synced data.
+  - Left over: a `game-json` folder written by an older sync next to the exe (such as `build/Release/game-json`) still counts as shipped data. Delete it.
 
-  - Effect: 20 of 60 sampled plans differ from those made with the shipped data.
-  - Verify: a test that converts a small fixture dump and compares it with expected output.
-
-- [ ] **3. A sync silently changes what the app and every check load** (measured on this machine)
-  - `build/Release/game-json` holds synced files. `findDataDir` finds that folder before the repo's, so the app, `layout_check` and the harness all use the data from item 2, while `validate_layout.py` reads the repo's.
-  - Fix now: set `FBPG_DATA_DIR` to the repo's `game-json`, or remove the synced folder.
-  - Fix properly: pass the data folder explicitly in `run_checks.py` and `ingame_test.py`, print it in their output, and show the active data source in the app with a "Use shipped data" button.
-
-- [ ] **4. The game data can be replaced while a layout is using it** (read)
-  - `onSyncFactorio` ([MainWindow.cpp:1247](../MainWindow.cpp)) calls `loadData` on the processor that layout and alternatives threads read. The modal dialog does not stop those threads, so this can crash.
-  - Fix: load into a new `DataProcessor` held by `shared_ptr`, let running jobs keep the old one, and swap on success.
+- [x] **4. The game data could be replaced while a layout was using it** (read, fixed)
+  - New data and a new boiler fuel now go into another `DataProcessor` held by `shared_ptr`; running searches and layouts keep the one they started with. The fuel setting had the same fault.
+  - The whole layout chain is `const`, so the compiler rules out layouts changing shared data.
 
 ## P1: wrong results or misleading output
 
@@ -72,9 +66,8 @@ Review of `27c86fb` (2026-12-22, item 1 fixed since), focused on the 34 commits 
   - Fix: add machines until the inserters keep up, as `c140ba6` did for 2D blocks, and remove the 8x cap in `PipelineLayout.cpp:861`. If a shortfall remains, state the expected rate in the badge.
   - Also try mode 5's 4% machine headroom (`dutyCap` 0.96) in mode 4. That it explains the difference is **suspected**, not shown.
 
-- [ ] **9. Sync reports success after failures** (read)
-  - The three file writes are not checked, and "Sync complete" appears even when `loadData` returns false. A half-written file is loaded at the next start.
-  - Fix: write to temporary files, validate, rename, keep one backup, and report a failed load.
+- [x] **9. Sync reported success after failures** (read, fixed)
+  - Every write is checked. The new data is written beside the old, loaded as a test, then swapped in with one backup (`game-json-synced.bak`). Any failure is reported and leaves the data in use as it was.
 
 - [ ] **10. "Optimize 2D" is limited by clock time but promises repeatable results** (measured)
   - The tooltip says the same settings always give the same layout. The parallel search stops on elapsed time and shares its best area between threads. Two runs of automation science pack @1 with the same build gave 754 and 780 tiles.
@@ -129,7 +122,7 @@ Review of `27c86fb` (2026-12-22, item 1 fixed since), focused on the 34 commits 
 - [ ] **22. Two converters for the same data**: Python tools and `FactorioSync.cpp` already disagree (item 2). Keep one, or test both against the same fixture.
 - [ ] **23. Remaining fixed mod names**: `PowerPlant.cpp` still uses `kr-` machines and recipes, so those plants need Krastorio 2. Read them from data or hide the option.
 - [ ] **24. `pumpCapacity` in `LoadAnalysis.cpp:14`** always returns 1200 and has no callers. Remove it.
-- [ ] **25. Sprites after a sync**: `BlueprintView` loads its sprite list once, so new sprites need a restart. Reset `m_spriteInitTried` after a sync.
+- [x] **25. Sprites after a sync**: `BlueprintView` loaded its sprite list once, so new sprites needed a restart. It now reloads whenever the game data changes.
 - [ ] **26. Licence files**: the repo has no licence file, and the portable zip names the LGPL for Qt without including its text. Add both.
 - [ ] **27. Outdated docs**: the README's layout list ends at mode 4, and `human-mode-plan.md` still gives 89% for the rocket control unit. Update both.
 

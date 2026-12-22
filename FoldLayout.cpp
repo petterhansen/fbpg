@@ -433,7 +433,7 @@ std::vector<Placed> route(const Board& B, const LayoutPort& from, const LayoutPo
 
 LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
                                      const std::unordered_map<std::string, std::string>& machineSelections,
-                                     const GlobalSettings& settings) {
+                                     const GlobalSettings& settings) const {
     const bool debug = std::getenv("FBPG_FOLD_DEBUG") != nullptr;
     g_foldTime = FoldTimer{};
     const double tStart = nowSec();

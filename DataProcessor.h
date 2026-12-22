@@ -370,7 +370,7 @@ public:
                                                   const std::function<bool()>& shouldStop = {}) const;
 
     // Calculate required machines and generate layout using column strategy
-    LayoutInfo generateBlueprint(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo generateBlueprint(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) const;
     // Bundle multiple encoded ("0eN...") blueprints into a Factorio 2.0 Blueprint Book string.
     std::string encodeBlueprintBook(const std::vector<std::pair<std::string, std::string>>& entries,
                                     const std::string& bookLabel = "FBPG Blueprint Book") const;
@@ -385,7 +385,7 @@ public:
     std::vector<std::string> getAvailableBeacons() const { return m_availableBeacons; }
     std::vector<std::string> getAvailableModules() const { return m_availableModules; }
 
-    LayoutInfo generatePowerPlant(PowerPlantType type, double targetMW, const GlobalSettings& settings);
+    LayoutInfo generatePowerPlant(PowerPlantType type, double targetMW, const GlobalSettings& settings) const;
 
     // Get producers for a given recipe
     std::vector<std::string> getProducersForRecipe(const std::string& recipeId) const;
@@ -430,18 +430,18 @@ public:
 
 private:
     // One layout attempt; generateBlueprint picks the best of several.
-    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr);
-    LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish);
-    LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo generateLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, bool useChains, int busPitch, bool finish = true, const StripIO* io = nullptr) const;
+    LayoutInfo layoutBest(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish) const;
+    LayoutInfo foldLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) const;
     // Mode 4: for a line split into clusters, builds it with 2D clusters and with dense
     // clusters and keeps the better one.
-    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) const;
     // Mode 5: Human / Tileable layout (single belt tier, readable mirrored rows, pitch 2).
-    LayoutInfo humanLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings);
+    LayoutInfo humanLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) const;
     // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
-                           const GlobalSettings& settings, bool denseClusters);
-    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1, long long* workUsed = nullptr, int targetBoxArea = 0);
+                           const GlobalSettings& settings, bool denseClusters) const;
+    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1, long long* workUsed = nullptr, int targetBoxArea = 0) const;
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;

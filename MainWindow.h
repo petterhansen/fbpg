@@ -61,6 +61,10 @@ private:
     void onGeneratePowerPlant();
     void onOptimize2DClicked();
     void onSyncFactorio();
+    void onSwitchDataSource();
+    void useData(std::shared_ptr<DataProcessor> processor, const QString& dir);
+    void updateDataSourceUi();
+    void setBurnerFuel(const std::string& fuelItemId);
 
     QString itemLabel(const std::string& itemId) const;
     static QString formatRate(double rate);
@@ -105,6 +109,9 @@ private:
     QComboBox* m_settingsSurfaceCombo = nullptr; // SE: planet or space
     QComboBox* m_settingsRotationCombo = nullptr;
 
+    QLabel* m_dataSourceLabel = nullptr;
+    QPushButton* m_dataSourceBtn = nullptr; // shipped <-> synced data
+
     // Power Plant tab
     QComboBox* m_powerTypeCombo = nullptr;
     QDoubleSpinBox* m_powerTargetSpin = nullptr;
@@ -146,5 +153,8 @@ private:
     bool m_layoutBusy = false;
     std::shared_ptr<std::atomic<int>> m_latestGeneration = std::make_shared<std::atomic<int>>(0);
 
-    DataProcessor m_processor;
+    // Never changed while in use: new data or fuel swaps in another processor, and
+    // worker threads hold on to the one they started with.
+    std::shared_ptr<DataProcessor> m_processor = std::make_shared<DataProcessor>();
+    QString m_dataDir; // where m_processor's data came from
 };

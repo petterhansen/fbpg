@@ -22,6 +22,8 @@ class BlueprintView : public QGraphicsView {
 public:
     explicit BlueprintView(QWidget *parent = nullptr);
     void loadSpritesheet(const QString& path);
+    // Icons and sprite manifest of the data in use; takes effect with the next layout shown.
+    void setDataDir(const QString& dir);
     // Recipe id (what it makes) or item/fluid id -> sprite pixel position; false if none.
     void setIconLookup(std::function<bool(const std::string&, IconCoords&)> lookup) { m_iconLookup = std::move(lookup); }
     // Recipe or machine id -> display name, for tooltips.
@@ -80,6 +82,7 @@ private:
     bool m_showGameSprites = false;
     bool m_spriteInitTried = false;
     QString m_factorioDataDir;
+    QString m_dataDir;
     SpriteLoader m_spriteLoader;
     QWidget* m_legend = nullptr;
     QFrame* m_bottleneckPanel = nullptr;

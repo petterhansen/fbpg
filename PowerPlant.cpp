@@ -4,7 +4,7 @@
 #include <cmath>
 #include <sstream>
 
-LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetMW, const GlobalSettings& settings) {
+LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetMW, const GlobalSettings& settings) const {
     LayoutInfo info;
     targetMW = std::max(0.5, targetMW);
 

@@ -371,7 +371,7 @@ int assignLeftEdgeTracks(std::vector<ChannelNet>& nets) {
 
 LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages,
                                       const std::unordered_map<std::string, std::string>& machineSelections,
-                                      const GlobalSettings& settings) {
+                                      const GlobalSettings& settings) const {
     // -------------------------------------------------------------------------
     // Stage 1: Exact Throughput & Single-Lane-Aware Belt Sizing
     // -------------------------------------------------------------------------

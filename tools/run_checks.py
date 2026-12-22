@@ -15,7 +15,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(ROOT, "build", "Release", "layout_check.exe")
-DATA = os.path.join(ROOT, "game-json", "data.json")
+# layout_check and the validator must read the same data: the repository's, unless FBPG_DATA_DIR says otherwise.
+DATA_DIR = os.environ.setdefault("FBPG_DATA_DIR", os.path.join(ROOT, "game-json"))
+DATA = os.path.join(DATA_DIR, "data.json")
 VALIDATE = os.path.join(ROOT, "tools", "validate_layout.py")
 
 def arg(name, default=None):
@@ -45,6 +47,7 @@ def layout(mode):
         lines.append(outs[i % len(chunks)][i // len(chunks)])
     return lines
 
+print("game data:", DATA_DIR)
 for mode in modes:
     t0 = time.time()
     lines = layout(mode)
