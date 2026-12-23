@@ -74,7 +74,10 @@ def make_job(rec, warmup, measure, copies=1):
     # In a stack they leave below the last copy.
     drains = [{"name": strip(c["item"]), "x": c["from"][0], "y": c["from"][1] + (copies - 1) * (grid["y"] if grid else 0)}
               for c in rec["connections"] if c["item"].startswith("fluid-") and not c["to"]]
-    return {"bp": code, "target": strip(rec["target"]), "planned": rec.get("rate", PLANNED_RATE) * copies,
+    # By-products leave on belts of their own, also items the line uses elsewhere.
+    byproduct_ends = [{"x": x, "y": y + (copies - 1) * (grid["y"] if grid else 0)}
+                      for x, y in sorted({tuple(t) for c in rec["connections"] if c.get("byproduct") for t in c["to"]})]
+    return {"byproduct_ends": byproduct_ends, "bp": code, "target": strip(rec["target"]), "planned": rec.get("rate", PLANNED_RATE) * copies,
             "copies": copies, "tile_h": grid["y"] if grid else 0,
             "bbox": [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys)) + (copies - 1) * (grid["y"] if grid else 0)],
             "anchors": anchors, "sources": sources, "drains": drains, "warmup": int(warmup * 60), "measure": int(measure * 60),
@@ -261,6 +264,8 @@ def report(target, mode, fold, rec, job, r):
     for d in r.get("drains", []):
         lines.append(f"  drain {d['fluid']} at ({d['pos']['x']}, {d['pos']['y']}): {d['how']}")
         if d["how"].startswith("MISSING"): problems.append(f"drain {d['fluid']}: {d['how']}")
+    if r.get("seeded"):
+        lines.append("  put into machines to start them: " + ", ".join(f"{k} {v}" for k, v in r["seeded"].items()))
     if r.get("sink_totals"):
         lines.append("  drained at belt ends: " + ", ".join(f"{k} {v}" for k, v in r["sink_totals"].items()))
     # Per recipe: planned load vs measured utilization, main non-working states.

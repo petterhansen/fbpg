@@ -127,6 +127,24 @@ struct Block {
     std::vector<int> groupColumn;                 // x of the input belt per group
     std::vector<int> zoneT;                       // mixer tap column per mixed group (-1 for singles)
     bool solidOutput = false;
+    // Solid by-products (item, items/s): filter inserters put them on a belt of their own
+    // beside Out, which runs North over the machines to a collector belt (see there).
+    std::vector<std::pair<std::string, double>> byProducts;
+    // Ingredients the recipe hands back in part (item, items/s handed back), e.g. 9 of the
+    // 10 iridium plates of a catalysed electrolysis. They leave on the by-product belt too,
+    // which here brings them over the top of the machines back to the input belts:
+    //   A carries the group North past the machines, B takes it South beside them,
+    //   and where A turns into B a splitter lets the returned items in first.
+    // Without that priority new items fill B, the returned ones find no room and the
+    // machines stop. Group 0 holds these items; one more group may go on C.
+    std::vector<std::pair<std::string, double>> returned;
+    bool loops() const { return !returned.empty(); }
+    bool hasByBelt() const { return loops() || !byProducts.empty(); }
+    double grossRate(const std::string& item) const {
+        double r = ingredientRate.count(item) ? ingredientRate.at(item) : 0.0;
+        for (const auto& p : returned) if (p.first == item) r += p.second;
+        return r;
+    }
     int zoneStart = 0, x0 = 0, top = 0;
     // Dense mode: mirrored sub-columns pair with the next part, sharing A/B.
     bool pairable = false, mirror = false, pairedWithPrev = false;
@@ -195,17 +213,32 @@ struct Block {
     }
     int width(int nParts) const { // incl. mixer zone and all sub-columns, excl. trailing gap
         int pairs = pairable ? nParts / 2 : 0; // each pair shares two belt columns and drops a gap
-        return zoneWidth() + nParts * (leftPad() + w + 6 + rightPad()) - 2 * pairs + (nParts - 1 - pairs) * (1 + gap);
+        return zoneWidth() + nParts * (leftPad() + w + 6 + (mixedOut ? 2 : 0) + rightPad()) - 2 * pairs + (nParts - 1 - pairs) * (1 + gap);
     }
     int width() const { return width(parts); }
     // Out sits next to the right inserters when C is free (outNear): normal
     // inserters or a loader drop onto it; otherwise long inserters reach over C.
     bool outNear = false;
-    int outX() const { return X(outNear ? 4 + w : 5 + w); }
+    // With a third input belt no column is left for the by-products: they share the belt
+    // the output inserters reach, which runs North, and a sorter above the machines sends
+    // the product round to an Out column of its own, two further out.
+    bool mixedOut = false;
+    int dropX() const { return X(outNear ? 4 + w : 5 + w); }
+    int outX() const { return mixedOut ? X(7 + w) : dropX(); }
+    bool byFar() const { return solidOutput || groups.size() == 3 || (loops() && groups.size() == 2); }
+    int byX() const { return X(byFar() ? 5 + w : 4 + w); }
+    double byRate() const {
+        double r = 0.0;
+        for (const auto& p : byProducts) r += p.second;
+        for (const auto& p : returned) r += p.second;
+        return r;
+    }
+    int leftFeeds() const { return loops() ? 1 : std::min(static_cast<int>(groups.size()), 2); }
+    int rightFeeds() const { return (groups.size() == 3 || (loops() && groups.size() == 2) ? 1 : 0) + (solidOutput ? 1 : 0) + (hasByBelt() && !mixedOut ? 1 : 0); }
     // Compact, dense: a side with no belts drops its empty belt columns
     // (left: A and B overlap the gap before the stage; right: C and Out).
     bool trimLeft = false, trimRight = false;
-    int rightEnd() const { return trimRight ? X(3 + w) : X(5 + w); } // last column before the right pipe lines
+    int rightEnd() const { return mixedOut ? X(7 + w) : trimRight ? X(3 + w) : X(5 + w); } // last column before the right pipe lines
 };
 
 // ---- Column height -----------------------------------------------------------
@@ -777,6 +810,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         double prodMult = 1.0 + std::max(0.0, stage.productivityBonus);
         b.craftsPerSecond = yield > 0 ? stage.targetRate / (yield * prodMult) : 0.0;
         b.outputRate = stage.targetRate;
+        b.solidOutput = !isFluid(stage.itemId);
         if (!stage.modules.modules.empty() || !stage.modules.beacon.empty()) {
             info.stageModules[stage.recipeId] = stage.modules;
         }
@@ -785,7 +819,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (recipe.contains("in") && recipe["in"].is_object()) {
             for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el) {
                 double consumed = -netYield(recipe, el.key());
-                if (consumed <= 0) continue;
+                if (consumed < 0 || (consumed == 0 && el.key() == stage.itemId)) continue; // handed back whole: must come in once
                 if (isFluid(el.key())) continue;
                 double rate = b.craftsPerSecond * consumed;
                 b.ingredientRate[el.key()] = rate;
@@ -802,13 +836,59 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                      " item ingredients, only 6 can be belted (" + std::to_string(solids.size() - 6) + " left unconnected)");
             solids.resize(2 * kMaxGroups);
         }
+        // Solid by-products need the belt column beside Out, so no third input belt.
+        if (recipe.contains("out") && recipe["out"].is_object())
+            for (auto el = recipe["out"].begin(); el != recipe["out"].end(); ++el) {
+                const double made = netYield(recipe, el.key());
+                if (el.key() == stage.itemId || isFluid(el.key()) || made <= 0.0) continue;
+                b.byProducts.push_back({el.key(), b.craftsPerSecond * made});
+            }
+        b.mixedOut = !b.loops() && !b.byProducts.empty() && b.solidOutput && solids.size() > 4;
+        auto dropByProducts = [&]() {
+            b.mixedOut = false;
+            std::string byNames;
+            for (const auto& [item, rate] : b.byProducts) byNames += (byNames.empty() ? "" : ", ") + getItemName(item);
+            warnOnce(getItemName(stage.itemId) + ": no room to take away the by-product " + byNames + ", which will stop the machines");
+            b.byProducts.clear();
+        };
+        if (recipe.contains("out") && recipe["out"].is_object())
+            for (const auto& [rate, item] : solids)
+                if (item != stage.itemId && recipe["out"].contains(item))
+                    b.returned.push_back({item, b.craftsPerSecond * recipe["out"][item].get<double>()});
+        if (b.loops()) {
+            const size_t others = solids.size() - b.returned.size();
+            const bool fits = b.returned.size() == 1 ? others <= (b.solidOutput ? 1u : 2u)
+                                                     : b.returned.size() == 2 && b.byProducts.empty() && others <= (b.solidOutput ? 0u : 2u);
+            if (!fits) {
+                // No room for a loop: they leave with the by-products, which at least keeps
+                // the machines running.
+                std::string names;
+                for (const auto& p : b.returned) {
+                    names += (names.empty() ? "" : ", ") + getItemName(p.first);
+                    b.byProducts.push_back(p);
+                }
+                warnOnce(getItemName(stage.itemId) + ": hands back " + names + ", which leaves with the by-products: "
+                         "feed it in again, or the line needs more of it than planned");
+                b.returned.clear();
+            }
+        }
+        if (b.loops()) {
+            std::vector<std::string> back, others;
+            for (const auto& s : solids)
+                (std::any_of(b.returned.begin(), b.returned.end(), [&](const auto& p) { return p.first == s.second; }) ? back : others).push_back(s.second);
+            // The second item of a group rides on the right lane, where a single returned item arrives.
+            if (b.solidOutput && others.size() == 1) { back.insert(back.begin(), others[0]); others.clear(); }
+            b.groups.push_back(back);
+            if (!others.empty()) b.groups.push_back(others);
+            solids.clear();
+        }
+        const int maxGroups = b.byProducts.empty() || b.mixedOut || !b.solidOutput ? kMaxGroups : 2;
         int n = static_cast<int>(solids.size());
-        int pairs = std::max(0, n - kMaxGroups);
+        int pairs = std::max(0, n - maxGroups);
         int singles = n - 2 * pairs;
         for (int i = 0; i < singles; ++i) b.groups.push_back({solids[i].second});
         for (int i = singles; i < n; i += 2) b.groups.push_back({solids[i].second, solids[i + 1].second});
 
-        b.solidOutput = !isFluid(stage.itemId);
         b.recipe = &recipe;
 
         bool hasFluid = false;
@@ -817,7 +897,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 for (auto el = recipe[side].begin(); el != recipe[side].end(); ++el) hasFluid |= isFluid(el.key());
         if (hasFluid) {
             int groups = static_cast<int>(b.groups.size());
-            int leftNeed = std::min(groups, 2), rightNeed = (groups == 3 ? 1 : 0) + (b.solidOutput ? 1 : 0);
+            int leftNeed = b.leftFeeds(), rightNeed = b.rightFeeds();
             PortPlan pp = planPorts(b.machine.blueprintName, stage.recipeId, recipe, b.w, b.h, leftNeed, rightNeed,
                                     settings.layoutMode >= 1);
             if (!pp.ok) {
@@ -838,19 +918,25 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             std::vector<double> needs;
             for (const auto& g : b.groups) {
                 double r = 0.0;
-                for (const auto& i : g) r += b.ingredientRate[i];
+                for (const auto& i : g) r += b.grossRate(i);
                 needs.push_back(r);
             }
             struct F { double need, per; };
             std::vector<F> left, right;
-            if (needs.size() >= 1) left.push_back({needs[0], std::min(bestNormal, bestLong)}); // near normal may be slower than long
+            if (b.loops()) {
+                left.push_back({needs[0], bestNormal});
+                if (needs.size() >= 2) right.push_back({needs[1], bestNormal});
+                needs.resize(1);
+            } else if (needs.size() >= 1) left.push_back({needs[0], std::min(bestNormal, bestLong)}); // near normal may be slower than long
             if (needs.size() >= 2) left.push_back({needs[1], bestNormal});
             if (needs.size() >= 3) right.push_back({needs[2], bestNormal});
             if (b.solidOutput) {
                 const bool near = needs.size() < 3;
-                double per = near ? (outLoader.empty() ? bestNormal : outLoaderRate) : bestLong;
-                right.push_back({b.outputRate, per});
+                double per = near ? (outLoader.empty() || b.hasByBelt() ? bestNormal : outLoaderRate) : bestLong;
+                right.push_back({b.outputRate + (b.mixedOut ? b.byRate() : 0.0), per});
             }
+            if (!b.loops() && !b.byProducts.empty() && b.h - b.portsOn(1) < b.rightFeeds()) dropByProducts();
+            if (b.hasByBelt() && !b.mixedOut) right.push_back({b.byRate(), b.byFar() ? bestLong : bestNormal});
             auto fits = [&](const std::vector<F>& fs, int slots, int m) {
                 int used = 0;
                 for (const auto& f : fs) used += std::max(1, static_cast<int>(std::ceil(f.need / m / f.per - 1e-9)));
@@ -867,7 +953,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         const bool dense = settings.layoutMode >= 2;
         // (A third belt C would need its splitter on a mirrored part's Out column.)
-        b.pairable = dense && b.fluidPorts.empty() && !b.groups.empty() && b.groups.size() <= 2;
+        b.pairable = dense && !b.loops() && !b.mixedOut && b.fluidPorts.empty() && !b.groups.empty() && b.groups.size() <= 2;
         b.gap = dense ? 2 : kStageGap;
         if (settings.useBeacons || !stage.modules.beacon.empty()) {
             std::string bId = !stage.modules.beacon.empty() ? stage.modules.beacon
@@ -917,6 +1003,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 for (const auto& item : g) {
                     auto it = b.ingredientRate.find(item);
                     if (it == b.ingredientRate.end()) continue;
+                    if (b.loops() && &g == &b.groups[0]) { // B carries all the machines take on one lane
+                        n = std::max(n, need(b.grossRate(item), maxSpeed / 2.0));
+                        continue;
+                    }
                     const double cap = g.size() == 2 || madeHere.count(item) ? maxSpeed / 2.0 : maxSpeed;
                     // A pair-shared belt feeds two parts: each gets half of what one belt holds.
                     const int k = need(it->second, cap);
@@ -1057,6 +1147,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 s.craftsPerSecond *= f;
                 s.outputRate *= f;
                 for (auto& [item, rate] : s.ingredientRate) rate *= f;
+                for (auto& [item, rate] : s.byProducts) rate *= f;
+                for (auto& [item, rate] : s.returned) rate *= f;
                 s.parts = 1;
                 s.part = p;
                 s.first = first;
@@ -1132,6 +1224,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             const std::string& item = P.stage->itemId;
             if (!C.ingredientRate.count(item)) return best;
             if (!P.solidOutput || P.chainNext) return best;
+            if (P.hasByBelt() || C.hasByBelt()) return best; // their belt needs the columns
             if (P.chainPrev && !P.fluidPorts.empty()) return best;
             for (const auto& p : P.fluidPorts) if (p.side != -1) return best;
             for (const auto& p : C.fluidPorts) if (p.side != 1) return best;
@@ -1328,8 +1421,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         };
         // Re-plans b's rotation so fluid f's port (in or out) is on `side`.
         auto replan = [&](Block& b, const std::string& f, bool input, int side) {
-            int groups = static_cast<int>(b.groups.size());
-            return replanPorts(b, std::min(groups, 2), (groups == 3 ? 1 : 0) + (b.solidOutput ? 1 : 0), 2, Want{f, input, side});
+            return replanPorts(b, b.leftFeeds(), b.rightFeeds(), 2, Want{f, input, side});
         };
         for (size_t i = 0; i + 1 < blocks.size(); ++i) {
             if (!whole(i) || !whole(i + 1)) continue;
@@ -1540,7 +1632,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         Block& b = blocks[bi];
         if (settings.layoutMode >= 3 && !io) {
             if (b.part == 0) {
-                bool canSouth = b.fluidPorts.empty() && !b.chainPrev && !b.chainNext && b.mixedCount() == 0 &&
+                bool canSouth = b.fluidPorts.empty() && !b.hasByBelt() && !b.chainPrev && !b.chainNext && b.mixedCount() == 0 &&
                                 !b.groups.empty() && b.spanH() <= 24;
                 int minX = 0;
                 for (const auto& g : b.groups)
@@ -1564,7 +1656,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         b.x0 = cursor + b.zoneWidth() + b.leftPad();
         b.trimLeft = settings.layoutMode >= 1 && bi > 0 && b.groups.empty() && b.zoneWidth() == 0 &&
                      !b.pairable && !b.chainPrev && !b.southSide;
-        b.trimRight = settings.layoutMode >= 1 && !b.solidOutput && b.groups.size() < 3 && !b.pairable && !b.chainNext && !b.southSide;
+        b.trimRight = settings.layoutMode >= 1 && !b.solidOutput && !b.hasByBelt() && b.groups.size() < 3 && !b.pairable && !b.chainNext && !b.southSide;
         if (b.trimLeft) b.x0 -= 2;
         // Dense: an even part mirrors and pairs with the next part of its stage;
         // the partner's A/B columns are this part's B/A columns.
@@ -1591,7 +1683,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (settings.layoutMode >= 1 && (!io || io->wholeLine) && bi > 0 && !b.southSide && !b.chainPrev && !b.chainNext &&
             !settings.noStack.count(b.stage->itemId) &&
             !b.mirror && !b.pairedWithPrev && b.fluidPorts.empty() && b.mixedCount() == 0 &&
-            b.groups.size() == 1 && b.solidOutput) {
+            b.groups.size() == 1 && b.solidOutput && !b.hasByBelt() && !blocks[bi - 1].hasByBelt()) {
             const Block& prev = blocks[bi - 1];
             bool prevOk = !prev.southSide && !prev.stackedOnPrev && !prev.chainPrev && !prev.chainNext &&
                           !prev.mirror && !prev.pairedWithPrev && prev.fluidPorts.empty() && prev.mixedCount() == 0 &&
@@ -1676,6 +1768,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 b.groupColumn[order[0]] = b.X(1);
                 b.groupColumn[order[1]] = b.X(4 + b.w);
             }
+        } else if (b.loops()) {
+            b.groupColumn[0] = b.X(0);
+            if (order.size() == 2) b.groupColumn[1] = b.X(4 + b.w);
         } else if (order.size() == 1) {
             b.groupColumn[order[0]] = b.X((b.mirror || b.stackedOnPrev) ? 0 : 1);
         } else if (order.size() >= 2) {
@@ -1788,7 +1883,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             Tap tap;
             tap.x = b.groupColumn[gi];
             tap.up = !b.southSide;
-            tap.columnTop = b.top;
+            tap.columnTop = b.loops() && gi == 0 ? b.top - 1 : b.top; // over the top, see Block::returned
             // K belt: the stage drawing lays it between the chests; the tap
             // brings it up to just below the machines.
             if ((b.chainPrev && tap.x == b.X(1)) || (b.chainNext && tap.x == b.X(4 + b.w))) tap.columnTop = b.top + b.spanH();
@@ -2721,18 +2816,22 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
 
         double perMachineCrafts = b.count > 0 ? b.craftsPerSecond / b.count : 0.0;
-        struct Feed { int pickX; std::string name; double rate; double perInserter; int dir; std::string label; };
+        struct Feed {
+            int pickX; std::string name; double rate; double perInserter; int dir; std::string label;
+            std::string only, except; // the one item it moves, or leaves alone
+        };
         std::vector<Feed> left, right;
         for (size_t gi = 0; gi < b.groups.size(); ++gi) {
             double need = 0.0;
-            for (const auto& item : b.groups[gi]) need += b.ingredientRate.at(item) / b.count;
+            for (const auto& item : b.groups[gi]) need += b.grossRate(item) / b.count;
             std::string label = getItemName(b.groups[gi][0]) + (b.groups[gi].size() == 2 ? " + " + getItemName(b.groups[gi][1]) : "");
             int col = b.groupColumn[gi];
             // "left"/"right" mean the input side (A, B) and the output side (C, Out);
             // a mirrored part has them the other way round, so directions flip.
             const int towardInputs = b.mirror ? Direction::East : Direction::West;
             const int towardOutputs = b.mirror ? Direction::West : Direction::East;
-            if (col == b.X(0)) left.push_back({col, longInserterName, need, longRate, towardInputs, label});
+            if (b.loops() && gi == 0) left.push_back({b.X(1), inserterName, need, normalRate, towardInputs, label});
+            else if (col == b.X(0)) left.push_back({col, longInserterName, need, longRate, towardInputs, label});
             else if (col == b.X(1)) left.push_back({col, inserterName, need, normalRate, towardInputs, label});
             else right.push_back({col, inserterName, need, normalRate, towardOutputs, label});
         }
@@ -2742,6 +2841,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (rec.contains("in") && rec["in"].is_object() && rec["in"].contains(b.stage->itemId) &&
                 rec["in"][b.stage->itemId].is_number())
                 selfInPerCraft = rec["in"][b.stage->itemId].get<double>();
+            if (selfInPerCraft > 0.0 && b.solidOutput)
+                warnOnce(getItemName(b.stage->itemId) + ": its recipe needs " + getItemName(b.stage->itemId) + " itself, put " +
+                         fmt(selfInPerCraft) + " into each machine once to start it");
         }
         std::vector<int> freeL, freeR; // inserter rows not taken by pipes
         for (int y = 0; y < b.h; ++y) {
@@ -2753,16 +2855,25 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         if (b.solidOutput && !b.chainNext) {
             const int pickFromOutput = b.mirror ? Direction::West : Direction::East;
-            right.push_back({b.outX(), b.outNear ? inserterName : longInserterName,
-                             perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId),
+            right.push_back({b.dropX(), b.outNear ? inserterName : longInserterName,
+                             perMachineCrafts * netYield(m_recipes.at(b.stage->recipeId), b.stage->itemId) +
+                                 (b.mixedOut ? b.byRate() / b.count : 0.0),
                              b.outNear ? normalRate : longRate, b.mirror ? Direction::East : Direction::West,
                              getItemName(b.stage->itemId) + " (output)"});
+            if (b.hasByBelt() && !b.mixedOut) right.back().only = stripPrefix(b.stage->itemId);
             if (selfInPerCraft > 0.0 && right.size() + 1 <= freeR.size()) {
-                right.push_back({b.outX(), b.outNear ? inserterName : longInserterName,
+                right.push_back({b.dropX(), b.outNear ? inserterName : longInserterName,
                                  perMachineCrafts * selfInPerCraft,
                                  b.outNear ? normalRate : longRate, pickFromOutput,
                                  getItemName(b.stage->itemId) + " (self-loop input)"});
             }
+        }
+        if (b.hasByBelt() && !b.mixedOut) {
+            right.push_back({b.byX(), b.byFar() ? longInserterName : inserterName, b.byRate() / b.count,
+                             b.byFar() ? longRate : normalRate, b.mirror ? Direction::East : Direction::West,
+                             getItemName(b.stage->itemId) + " by-products"});
+            // Everything but the product: a recipe may have more by-products than an inserter filters.
+            if (b.solidOutput) right.back().except = stripPrefix(b.stage->itemId);
         }
         auto allocate = [&](std::vector<Feed>& feeds, int slots) {
             // Free slots go to the feed shortest of capacity, counting each inserter
@@ -2806,7 +2917,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     }
                 // Still too slow next to Out: one loader (K2) unloads the machine
                 // straight onto the belt, as fast as the belt.
-                if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001 && b.outNear && feeds[i].pickX == b.outX() &&
+                if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001 && b.outNear && !b.hasByBelt() && feeds[i].pickX == b.dropX() &&
                     feeds[i].dir == (b.mirror ? Direction::East : Direction::West) && !outLoader.empty()) { // not a self-loop input
                     feeds[i].name = outLoader;
                     feeds[i].perInserter = outLoaderRate;
@@ -2869,6 +2980,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     BlueprintEntity& e = add1(right[f].name, b.X(3 + b.w), top + rowsR[slot++],
                                               right[f].name == outLoader ? (right[f].dir + 8) % 16 : right[f].dir);
                     if (right[f].name == outLoader) e.undergroundType = "output"; // unloads the machine, faces the belt
+                    e.itemFilter = right[f].only.empty() ? right[f].except : right[f].only;
+                    e.filterBlacklist = right[f].only.empty() && !right[f].except.empty();
                 }
             if (b.chainPrev) {
                 if (b.directChain) {
@@ -3371,6 +3484,116 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             conn.from = b.southSide ? std::make_pair(b.outX(), b.top + b.spanH() - 1) : std::make_pair(b.outX(), b.top);
             conn.to.push_back(b.southSide ? std::make_pair(b.outX(), busBottom + 1) : std::make_pair(b.outX(), busTop - 1));
             info.connections.push_back(conn);
+        }
+    }
+
+    // Solid by-products go North over the machines, where nothing else runs, onto one
+    // belt along the top to the right edge. Left in the machines they would stop them.
+    {
+        // Returned ingredients (Block::returned) use the rows up to 3 above their machines.
+        int kTopRow = -2;
+        for (const auto& b : blocks) {
+            if (b.mixedOut) { // see Block::mixedOut; byX() is the shared column
+                kTopRow = std::min(kTopRow, -3);
+                const int by = b.byX(), r = b.top - 2, bottom = b.top + b.spanH() - 1;
+                const Tier& mix = pickTier(2.0 * (b.outputRate + b.byRate()));
+                column(mix.belt, by, b.top, bottom, Direction::North);
+                BlueprintEntity& s = add(mix.splitter, by + 1, r + 1.5, Direction::North, by, r + 1, 2, 1);
+                s.outputPriority = "right";
+                s.splitterFilter = stripPrefix(b.stage->itemId);
+                add1(mix.belt, by + 1, r, Direction::East);
+                add1(mix.belt, by + 2, r, Direction::South);
+                add1(mix.belt, by + 2, r + 1, Direction::South);
+                LayoutConnection conn;
+                conn.itemId = b.stage->itemId;
+                conn.from = {by, bottom};
+                conn.to.push_back({b.outX(), b.top});
+                conn.returned = true; // rides with the by-products until the sorter
+                info.connections.push_back(std::move(conn));
+            }
+            if (!b.loops()) continue;
+            kTopRow = std::min(kTopRow, b.returned.size() == 2 ? -4 : -3);
+            const int a = b.X(0), r = b.top - 2, by = b.byX(), bottom = b.top + b.spanH() - 1;
+            const bool both = b.returned.size() == 2, sorts = both || !b.byProducts.empty();
+            double lane = 0.0;
+            for (const auto& i : b.groups[0]) lane = std::max(lane, b.grossRate(i));
+            const Tier& in = pickTier(2.0 * lane);
+            const Tier& back = pickTier(2.0 * b.byRate());
+            // A item that has the belt to itself is put on the right lane, where the returned
+            // ones arrive: on two lanes the machines could empty the wrong one.
+            if (b.groups[0].size() == 1) add1(in.belt, a - 1, r, Direction::East);
+            add1(in.belt, a, r, Direction::East);
+            add1(in.belt, a + 1, r, Direction::South);
+            add1(in.belt, a + 2, r, Direction::South);
+            add(in.splitter, a + 2, r + 1.5, Direction::South, a + 1, r + 1, 2, 1).inputPriority = "left";
+            column(in.belt, a + 1, b.top, bottom, Direction::South);
+            // The by-product belt. Of two items on it one goes left at the sorter: the only
+            // returned one, or of two the one whose lane is the left.
+            const int turn = sorts ? by - 1 : by;
+            if (sorts) {
+                column(back.belt, by, b.top, bottom, Direction::North);
+                BlueprintEntity& s = add(back.splitter, by, r + 1.5, Direction::North, by - 1, r + 1, 2, 1);
+                s.outputPriority = "left";
+                s.splitterFilter = stripPrefix(both ? b.groups[0][0] : b.returned[0].first);
+            } else {
+                column(back.belt, by, r + 1, bottom, Direction::North);
+            }
+            for (int x = a + 3; x <= turn; ++x) add1(back.belt, x, r, Direction::West);
+            if (both) { // the other one goes round above and turns South, the first joins from the side
+                add1(back.belt, by, r, Direction::North);
+                for (int x = a + 3; x <= by; ++x) add1(back.belt, x, r - 1, Direction::West);
+                add1(back.belt, a + 2, r - 1, Direction::South);
+            }
+            for (const auto& [item, rate] : b.returned) {
+                LayoutConnection conn;
+                conn.itemId = item;
+                conn.from = {by, bottom};
+                conn.to.push_back({a + 1, bottom});
+                conn.returned = true;
+                info.connections.push_back(std::move(conn));
+            }
+        }
+        std::vector<const Block*> makers;
+        double total = 0.0;
+        for (const auto& b : blocks)
+            if (!b.byProducts.empty()) {
+                makers.push_back(&b);
+                for (const auto& p : b.byProducts) total += p.second;
+            }
+        std::sort(makers.begin(), makers.end(), [](const Block* a, const Block* b) { return a->byX() < b->byX(); });
+        if (!makers.empty()) {
+            const Tier& tier = pickTier(2.0 * total); // side-loaded: one lane
+            if (2.0 * total > tier.speed + 1e-6) warnOnce("By-products: " + fmt(total) + "/s, more than one lane of the belt carries");
+            std::map<std::string, double> rates;
+            for (const Block* b : makers) {
+                column(pickTier(2.0 * b->byRate()).belt, b->byX(), kTopRow + 1,
+                       b->loops() || b->mixedOut ? b->top - 2 : b->top + b->spanH() - 1, Direction::North);
+                for (const auto& [item, rate] : b->byProducts) {
+                    rates[item] += rate;
+                    LayoutConnection conn;
+                    conn.itemId = item;
+                    conn.from = {b->byX(), b->top + b->spanH() - 1};
+                    conn.to.push_back({rightEdge, kTopRow});
+                    conn.byproduct = true;
+                    info.connections.push_back(std::move(conn));
+                }
+            }
+            for (int x = makers.front()->byX(); x <= rightEdge; ++x) add1(tier.belt, x, kTopRow, Direction::East);
+            auto most = std::max_element(rates.begin(), rates.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+            addLabel(most->first, total, rightEdge + 1, kTopRow, " out");
+            std::string text = "By-products out:";
+            for (const auto& [item, rate] : rates) text += " " + getItemName(item) + " " + fmt(rate) + "/s,";
+            text.pop_back();
+            entities.back().text = text;
+            LayoutPort port;
+            port.item = most->first;
+            port.x = rightEdge + 1;
+            port.y = kTopRow;
+            port.belt = tier.belt;
+            port.underground = tier.underground;
+            port.rate = total;
+            port.byproduct = true;
+            info.ports.push_back(port);
         }
     }
 
@@ -3938,6 +4161,15 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         if (!ent.recipe.empty() && !isBoiler(ent.name)) e["recipe"] = ent.recipe;
         if (!ent.undergroundType.empty()) e["type"] = ent.undergroundType;
         if (ent.bar >= 0) e["bar"] = ent.bar;
+        if (!ent.inputPriority.empty()) e["input_priority"] = ent.inputPriority;
+        if (!ent.outputPriority.empty()) e["output_priority"] = ent.outputPriority;
+        if (!ent.splitterFilter.empty())
+            e["filter"] = {{"name", ent.splitterFilter}, {"quality", "normal"}, {"comparator", "="}};
+        if (!ent.itemFilter.empty()) {
+            e["use_filters"] = true;
+            if (ent.filterBlacklist) e["filter_mode"] = "blacklist";
+            e["filters"] = json::array({{{"index", 1}, {"name", ent.itemFilter}, {"quality", "normal"}, {"comparator", "="}}});
+        }
         if (!ent.station.empty()) e["station"] = ent.station;
         if (!ent.items.empty()) {
             // Factorio 2.0 BlueprintInsertPlan array (defines.inventory.*_modules):

@@ -207,6 +207,18 @@ local function setup()
       end
       for _, ing in pairs(rec.ingredients) do
         if ing.type == "item" then consumed[ing.name] = true end
+        -- A recipe that needs its own main product cannot start by itself: hand it
+        -- one craft's worth, as the player has to. Other returned items come in on belts.
+        local fed = false
+        for _, s in ipairs(job.sources) do fed = fed or s.name == ing.name end
+        if ing.type == "item" and not fed then
+          for _, p in pairs(rec.products) do
+            if p.name == ing.name and product_amount(p) > ing.amount then
+              r.seeded = r.seeded or {}
+              r.seeded[ing.name] = (r.seeded[ing.name] or 0) + m.insert({ name = ing.name, count = ing.amount })
+            end
+          end
+        end
         if ing.type == "fluid" and ing.minimum_temperature then
           storage.min_temp[ing.name] = math.max(storage.min_temp[ing.name] or -1e9, ing.minimum_temperature)
         end
@@ -293,7 +305,11 @@ local function setup()
   for _, b in pairs(surface.find_entities_filtered({ area = area, type = { "transport-belt", "underground-belt" } })) do
     local n = b.belt_neighbours
     if #n.outputs == 0 and (b.type == "transport-belt" or b.belt_to_ground_type == "output") then
-      storage.sinks[#storage.sinks + 1] = { e = b, pos = to_layout(b.position), got = {} }
+      local s = { e = b, pos = to_layout(b.position), got = {} }
+      for _, t in ipairs(job.byproduct_ends or {}) do
+        if math.floor(s.pos.x) == t.x and math.floor(s.pos.y) == t.y then s.all = true end
+      end
+      storage.sinks[#storage.sinks + 1] = s
     end
   end
   r.sinks = #storage.sinks
@@ -330,7 +346,7 @@ local function drain(counting)
       for i = 1, s.e.get_max_transport_line_index() do
         local line = s.e.get_transport_line(i)
         for _, c in pairs(line.get_contents()) do
-          if storage.sink_items[c.name] then
+          if s.all or storage.sink_items[c.name] then
             local n = line.remove_item({ name = c.name, count = c.count })
             if counting then s.got[c.name] = (s.got[c.name] or 0) + n end
           end

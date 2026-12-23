@@ -209,7 +209,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         }
         return false;
     };
-    auto trace = [&](Key src) {
+    auto trace = [&](Key src, const std::string& item) {
         std::unordered_set<Key> seen;
         std::deque<Key> q{src};
         while (!q.empty()) {
@@ -225,8 +225,14 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
                 Key n = step(t, e.d);
                 if (accepts(n, e.d)) q.push_back(n);
             } else if (e.k == Splitter) {
-                for (Key o : e.occ) {
-                    seen.insert(o);
+                Key pass[2] = {e.occ[0], e.occ[1]};
+                if (!e.e->splitterFilter.empty()) { // the item leaves on one side only
+                    const bool firstLeft = e.d == Direction::North || e.d == Direction::East; // occ[0]: smaller x or y
+                    const bool left = (strip(item) == e.e->splitterFilter) == (e.e->outputPriority == "left");
+                    pass[0] = pass[1] = e.occ[left == firstLeft ? 0 : 1];
+                }
+                for (Key o : e.occ) seen.insert(o);
+                for (Key o : pass) {
                     Key n = step(o, e.d);
                     if (accepts(n, e.d)) q.push_back(n);
                 }
@@ -239,7 +245,7 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
     std::unordered_map<Key, std::set<std::string>> itemAt;
     for (const auto& c : layout.connections) {
         if (c.itemId.rfind("fluid-", 0) == 0) continue;
-        const auto seen = trace(key(c.from.first, c.from.second));
+        const auto seen = trace(key(c.from.first, c.from.second), c.itemId);
         for (Key t : seen) itemAt[t].insert(c.itemId);
         for (const auto& to : c.to)
             if (!seen.count(key(to.first, to.second)))

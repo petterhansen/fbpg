@@ -152,6 +152,8 @@ int main(int argc, char** argv) {
         for (auto& c : info.connections) {
             json j; j["item"] = c.itemId; j["external"] = c.external; j["from"] = {c.from.first, c.from.second};
             j["to"] = json::array(); for (auto& tt : c.to) j["to"].push_back({tt.first, tt.second});
+            if (c.byproduct) j["byproduct"] = true;
+            if (c.returned) j["returned"] = true;
             out["connections"].push_back(j);
         }
         out["unpiped"] = info.unpipedRecipes;

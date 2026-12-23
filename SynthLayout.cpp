@@ -163,6 +163,7 @@ struct Macro {
     std::map<std::string, double> remIn;
     std::vector<std::pair<std::string, int>> modItems;
     bool hasFluids = false;
+    bool idle = false; // its item reaches every consumer from elsewhere: not built
     // Per fluid box (in unrotated machine coordinates): (cx, cy, dir) connections and assigned fluid
     struct BoxConn { double cx, cy; int dir; };
     struct Box { std::vector<BoxConn> conns; std::string fluid; bool isInput = false; bool used = false; };
@@ -1666,6 +1667,21 @@ expandStages:
     }
     for (int p = 0; p < N; ++p)
         if (dedicated[p]) macros[p].remOut = 0.0; // no belt outlet: its spare output is written off
+    // Direct links can cover all consumers and leave a producer without any.
+    {
+        const auto products = lineProducts(stages);
+        std::set<std::string> wanted(products.begin(), products.end());
+        if (io) wanted.insert(io->exports.begin(), io->exports.end());
+        for (const auto& m : macros)
+            for (const auto& [it, r] : m.remIn) if (r > 1e-6) wanted.insert(it);
+        for (int p = 0; p < N; ++p) {
+            Macro& m = macros[p];
+            if (dedicated[p] || m.hasFluids || cellOf[p] >= 0 || m.remIn != m.inRate || wanted.count(m.stage->itemId)) continue;
+            m.idle = true;
+            m.remOut = 0.0;
+            m.remIn.clear();
+        }
+    }
 
     // Build remaining belt nets, splitting any item exceeding 1 belt's capacity
     // into parallel 2D sub-nets so high-throughput builds work at any belt tier.
@@ -3307,6 +3323,7 @@ expandStages:
 
     // Machines
     for (const auto& m : macros) {
+        if (m.idle) continue;
         BlueprintEntity e;
         e.name = m.machine.blueprintName;
         e.x = m.x + m.w / 2.0;
@@ -3572,6 +3589,18 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     };
     if (stages.empty()) return fallbackDense();
 
+    // The 2D router carries one item per belt: a stage with solid by-products is laid out
+    // densely, where filter inserters sort them onto a belt of their own.
+    auto byProducts = [&](const std::vector<ProductionStage>& s) {
+        return std::any_of(s.begin(), s.end(), [&](const ProductionStage& st) { return hasSolidByProducts(st); });
+    };
+    auto denseByProducts = [&]() {
+        LayoutInfo l = fallbackDense();
+        l.layoutFallback = false;
+        l.layoutBadge = "Dense (sorts by-products)";
+        return l;
+    };
+
     long long totalMachines = 0;
     std::vector<int> stageCounts(stages.size(), 0);
     for (size_t i = 0; i < stages.size(); ++i) {
@@ -3583,7 +3612,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         totalMachines += stageCounts[i];
     }
     if (totalMachines > kMaxLayoutMachines) return fallbackDense();
-    if (totalMachines <= 60) {
+    if (byProducts(stages) && totalMachines <= 36) return denseByProducts();
+    if (totalMachines <= 60 && !byProducts(stages)) {
         LayoutInfo single = synthLayoutCore(stages, machineSelections, settings, nullptr, true);
         if (!single.layoutFallback && single.error.empty() && !single.entities.empty()) return single;
         if (totalMachines <= 36) return single;
@@ -3674,6 +3704,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (split) curMach = kMaxClusterMach + 1; // nothing joins it
         }
     }
+    if (clusters.size() <= 1 && byProducts(stages)) return denseByProducts();
     if (clusters.size() <= 1) return synthLayoutCore(stages, machineSelections, settings, nullptr, true);
 
     const int nClust = static_cast<int>(clusters.size());
@@ -3727,8 +3758,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     if (clusterSettings.synthKeepBest && nClust > 1)
         clusterSettings.synthTimeBudget = std::max(2.0, settings.synthTimeBudget / static_cast<double>(nClust));
     for (int ci = 0; ci < nClust; ++ci) {
-        LayoutInfo li = denseClusters ? LayoutInfo{} : synthLayoutCore(clusters[ci], machineSelections, clusterSettings, &ios[ci], false);
-        if (denseClusters) li.error = "dense";
+        const bool dense = denseClusters || byProducts(clusters[ci]);
+        LayoutInfo li = dense ? LayoutInfo{} : synthLayoutCore(clusters[ci], machineSelections, clusterSettings, &ios[ci], false);
+        if (dense) li.error = "dense";
         if (!li.error.empty() || li.entities.empty() || li.overlaps > 0) {
             li = layoutBest(clusters[ci], machineSelections, denseCluster, &ios[ci], false);
         } else {
@@ -3742,7 +3774,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             for (const auto& st : clusters[ci]) {
                 if (st.recipeId != rid || !isFluid(st.itemId) || !ios[ci].exports.count(st.itemId)) continue;
                 bool ported = false;
-                for (const auto& p : li.ports) ported |= !p.import && p.item == st.itemId;
+                for (const auto& p : li.ports) ported |= !p.import && !p.byproduct && p.item == st.itemId;
                 if (ported) continue;
                 ios[ci].exports.erase(st.itemId);
                 for (int cj = ci + 1; cj < nClust; ++cj)
@@ -3806,7 +3838,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 if (pc == ci) continue;
                 Link l{ci, pc, p.x - blocks[ci].x0, p.y - blocks[ci].y0, {}};
                 for (const auto& q : blocks[pc].info.ports)
-                    if (!q.import && q.item == p.item) l.bs.push_back({q.x - blocks[pc].x0, q.y - blocks[pc].y0});
+                    if (!q.import && !q.byproduct && q.item == p.item) l.bs.push_back({q.x - blocks[pc].x0, q.y - blocks[pc].y0});
                 if (!l.bs.empty()) links.push_back(std::move(l));
             }
         }
@@ -3935,7 +3967,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 continue;
             }
             int idx = static_cast<int>(combined.connections.size());
-            if (!c.external && ios[ci].exports.count(c.itemId)) {
+            if (!c.external && !c.byproduct && !c.returned && ios[ci].exports.count(c.itemId)) {
                 exportConnIdx[{ci, c.itemId}] = idx;
             }
             combined.connections.push_back(std::move(c));
@@ -3944,6 +3976,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             p.x += dx; p.y += dy;
             bx0 = std::min(bx0, p.x); by0 = std::min(by0, p.y);
             bx1 = std::max(bx1, p.x + 1); by1 = std::max(by1, p.y + 1);
+            if (p.byproduct) continue; // leaves at the cluster's edge
             if (p.import) importsList.push_back({ci, p});
             else exportsList.push_back({ci, p});
         }
@@ -3957,7 +3990,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     for (const auto& gp : exportsList)
         for (size_t k = 0; k < combined.connections.size(); ++k) {
             const auto& c = combined.connections[k];
-            if (c.external || c.itemId != gp.port.item) continue;
+            if (c.external || c.byproduct || c.returned || c.itemId != gp.port.item) continue;
             for (const auto& t : c.to)
                 if (t.first == gp.port.x - 1 && t.second == gp.port.y) connOfExport[{gp.port.x, gp.port.y}] = static_cast<int>(k);
         }
@@ -5240,7 +5273,10 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     if (combined.overlaps > 0) return fallbackDense("combined_overlaps");
     // The router can join a route onto a belt it cannot actually feed: check every
     // route arrives, as the game pairs underground belts.
-    if (!analyzeLoad(combined, stages, *this).unreached.empty()) return fallbackDense("inter_cluster_unconnected");
+    if (const auto unreached = analyzeLoad(combined, stages, *this).unreached; !unreached.empty()) {
+        if (synthDbg) for (const auto& u : unreached) std::cerr << "HIER_UNREACHED " << u << std::endl;
+        return fallbackDense("inter_cluster_unconnected");
+    }
     combined.layoutBadge = "Hierarchical 2D (" + std::to_string(synthClusters2D) + "/" + std::to_string(nClust) + " clusters 2D)";
     return combined;
 }

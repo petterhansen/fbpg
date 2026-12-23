@@ -203,6 +203,14 @@ double DataProcessor::netYield(const json& recipe, const std::string& itemId) co
     return out - in;
 }
 
+bool DataProcessor::hasSolidByProducts(const ProductionStage& stage) const {
+    auto it = m_recipes.find(stage.recipeId);
+    if (it == m_recipes.end() || !it->second.contains("out") || !it->second["out"].is_object()) return false;
+    for (auto el = it->second["out"].begin(); el != it->second["out"].end(); ++el)
+        if (el.key() != stage.itemId && el.key().rfind("item-", 0) == 0) return true;
+    return false;
+}
+
 double DataProcessor::stageConsumption(const ProductionStage& stage, const std::string& itemId) const {
     auto it = m_recipes.find(stage.recipeId);
     if (it == m_recipes.end()) return 0.0;

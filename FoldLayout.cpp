@@ -560,7 +560,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             if (s > 0) {
                 std::vector<const LayoutPort*> ex;
                 for (const auto& p : L[s - 1].ports)
-                    if (!p.import) ex.push_back(&p);
+                    if (!p.import && !p.byproduct) ex.push_back(&p);
                 std::stable_sort(ex.begin(), ex.end(), [](auto a, auto b) { return a->y < b->y; });
                 for (auto p : ex) io[s].importOrder.push_back(p->item);
             }
@@ -579,7 +579,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         for (int s = 0; s < k; ++s)
             for (const auto& item : io[s].exports) {
                 bool has = false;
-                for (const auto& p : L[s].ports) has |= !p.import && p.item == item;
+                for (const auto& p : L[s].ports) has |= !p.import && !p.byproduct && p.item == item;
                 if (!has) dropped.insert(item);
             }
         if (dropped.empty()) break;
@@ -606,7 +606,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         auto weight = [&](int s) {
             int n = 0;
             for (const auto& p : L[s].ports)
-                if (!p.import) n += p.fluid ? 2 : 1;
+                if (!p.import && !p.byproduct) n += p.fluid ? 2 : 1;
             return n;
         };
         int margin = 4;
@@ -689,7 +689,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
             for (const auto& im : L[s].ports) {
                 if (!im.import) continue;
                 bool fed = false;
-                for (const auto& ex : L[s - 1].ports) fed |= !ex.import && ex.item == im.item;
+                for (const auto& ex : L[s - 1].ports) fed |= !ex.import && !ex.byproduct && ex.item == im.item;
                 if (!fed) {
                     if (debug) std::cerr << "FOLD import of " << im.item << " in strip " << s << " has no export above" << std::endl;
                     return none;
@@ -698,7 +698,7 @@ LayoutInfo DataProcessor::foldLayout(const std::vector<ProductionStage>& stages,
         for (int s = 0; s + 1 < k; ++s) {
             std::vector<std::pair<LayoutPort, LayoutPort>> jobs;
             for (auto ex : L[s].ports) {
-                if (ex.import) continue;
+                if (ex.import || ex.byproduct) continue; // by-products leave at the strip's edge
                 ex.y += oy[s];
                 bool found = false;
                 for (auto im : L[s + 1].ports)

@@ -56,6 +56,12 @@ struct BlueprintEntity {
         int index;
     };
     std::vector<Filter> filters;
+    // Inserters: the only item it moves, or (blacklist) the one it leaves alone.
+    std::string itemFilter;
+    bool filterBlacklist = false;
+    // Splitters: "left" or "right" as seen along the belt; the filtered item leaves on
+    // the output priority's side, everything else on the other.
+    std::string inputPriority, outputPriority, splitterFilter;
     
     // Module / item requests (blueprint name -> count)
     std::vector<std::pair<std::string, int>> items;
@@ -224,6 +230,8 @@ struct LayoutConnection {
     bool external = false; // raw / supplied: fed by the player at the left edge
     std::pair<int, int> from;
     std::vector<std::pair<int, int>> to;
+    bool byproduct = false; // unused solid by-products, all on one belt that leaves the layout
+    bool returned = false;  // an ingredient the recipe hands back, on its way to the input belt
 };
 
 // Two items merged onto one belt, one per lane (side-loaded at `tile`).
@@ -243,7 +251,8 @@ struct LayoutPort {
     int x = 0, y = 0;
     std::string belt, underground; // the row's belt tier (belts)
     bool down = false;             // the exit is on the bottom edge, not the right one
-    double rate = 0.0;             // fluid exits: items/s that must leave
+    double rate = 0.0;             // fluid and by-product exits: items/s that must leave
+    bool byproduct = false;        // a belt of mixed by-products; item is one of them
 };
 
 // Fold: what one strip receives from earlier strips and hands to later ones.
@@ -488,6 +497,9 @@ private:
     int computeStageMachines(const ProductionStage& stage, const nlohmann::json& recipe, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, MachineInfo& outMachine) const;
     void buildRecipeIndex();
     double netYield(const nlohmann::json& recipe, const std::string& itemId) const;
+    // Do solid items besides the stage's own come out of its recipe (by-products, or
+    // ingredients handed back)?
+    bool hasSolidByProducts(const ProductionStage& stage) const;
     // Items/s (or fluid units/s) of `itemId` the stage uses up, net of what its
     // own recipe gives back; 0 when it does not use it.
     double stageConsumption(const ProductionStage& stage, const std::string& itemId) const;

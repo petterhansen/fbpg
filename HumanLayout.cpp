@@ -154,6 +154,9 @@ bool sealMacroVariant(MacroVariant& v, const std::vector<ProductionStage>& modSt
     for (const auto& c : v.layout.connections)
         if (c.external && modOfItem.count(c.itemId) && modOfItem.at(c.itemId) != myModIdx)
             v.imports.push_back({c.itemId, c.from.first, c.from.second, findPanelNear(c.from.first, c.from.second)});
+    // By-products would need a way out of the block: the single line gives them one.
+    for (const auto& p : v.layout.ports)
+        if (p.byproduct) return false;
     // Each item others need leaves on its own export row at the right edge.
     std::unordered_set<std::string> exported;
     for (const auto& p : v.layout.ports)
@@ -357,6 +360,7 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
     // output belt saturates (fixes the 15/17 = 88% copper-cable lane cap on RCU).
     double peakSolidRate = 0.0;
     double peakSingleLaneOut = 0.0;
+    double byProductRate = 0.0;
     for (const auto& st : stages) {
         if (isSolidItemId(st.itemId)) {
             peakSolidRate = std::max(peakSolidRate, st.targetRate);
@@ -369,6 +373,9 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
             made = rit->second["out"][st.itemId].get<double>();
         if (made <= 0.0) continue;
         const double craftsPerSec = st.targetRate / made;
+        for (const auto& [outId, qty] : rit->second["out"].items()) // by-products share one lane
+            if (outId != st.itemId && isSolidItemId(outId) && qty.is_number())
+                byProductRate += craftsPerSec * std::max(0.0, netYield(rit->second, outId));
         for (const auto& [inId, qty] : rit->second["in"].items()) {
             if (!isSolidItemId(inId) || !qty.is_number()) continue;
             peakSolidRate = std::max(peakSolidRate, craftsPerSec * qty.get<double>());
@@ -405,7 +412,9 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
 
     std::string chosenBelt = defaultBelt;
     if (!cands.empty()) {
-        const double minNeed = std::max({defaultSpeed, peakSolidRate / 0.95, peakSingleLaneOut * 2.0});
+        double minNeed = std::max({defaultSpeed, peakSolidRate / 0.95, peakSingleLaneOut * 2.0});
+        // Worth a faster belt when there is one: without it the copies do not stack.
+        if (2.0 * byProductRate <= cands.back().speed) minNeed = std::max(minNeed, 2.0 * byProductRate);
         bool picked = false;
         for (const auto& c : cands) {
             if (c.speed + 1e-9 >= minNeed) {
@@ -505,13 +514,23 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
             for (int x = e.sx - 1; x >= coreX0 && e.fromWest; --x) e.fromWest = !occ.count({x, e.sy});
 
         // Outputs: every solid product on its export belt, every fluid left over.
-        struct Exit { std::string item; bool fluid = false, down = false; int tx = 0, ty = 0; double rate = 0.0; int ex = 0, rowY = 0; };
+        struct Exit { std::string item; bool fluid = false, down = false, byproduct = false; int tx = 0, ty = 0; double rate = 0.0; int ex = 0, rowY = 0; };
         std::vector<Exit> outs;
         std::set<std::string> solidOut;
+        std::string byText; // the label of the by-product belt
         for (const auto& p : tiled.ports) {
             if (p.import) continue;
-            Exit x{p.item, p.fluid, p.down, p.x, p.y, p.rate, 0, p.y};
-            if (p.fluid) {
+            Exit x{p.item, p.fluid, p.down, p.byproduct, p.x, p.y, p.rate, 0, p.y};
+            if (p.byproduct) {
+                x.tx = p.x - 1;
+                auto pl = panelAt.find({p.x, p.y});
+                if (pl != panelAt.end()) {
+                    byText = tiled.entities[pl->second].text;
+                    dropPanels.insert(pl->second);
+                    occ.erase({p.x, p.y});
+                }
+                if (2.0 * x.rate > chosenBeltSpeed + 1e-6) return giveUp("by-products over one lane");
+            } else if (p.fluid) {
                 auto pl = panelAt.find({p.x, p.y});
                 if (pl != panelAt.end()) { dropPanels.insert(pl->second); occ.erase({p.x, p.y}); }
             } else {
@@ -808,7 +827,10 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                 }
             }
             if (x.tx + 1 <= x.ex - 1 && !layEastHop(x.tx + 1, x.ex - 1, x.ty)) return giveUp("product belt blocked");
-            placePanel(x.ex + 1, tileY1 - 1, outText(x.item, x.rate), x.item);
+            if (x.byproduct)
+                for (auto& c : tiled.connections)
+                    if (c.byproduct) c.to = {{x.ex, tileY1 - 1}}; // where they leave now
+            placePanel(x.ex + 1, tileY1 - 1, x.byproduct ? byText : outText(x.item, x.rate), x.item);
         }
 
         // Pipe rails, all placed before any tap so the taps pass under them.

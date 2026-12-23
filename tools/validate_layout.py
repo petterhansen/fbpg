@@ -223,7 +223,7 @@ def validate(line):
         if e["_k"] == "splitter": return e["_d"] == d
         return False
 
-    def trace(src):
+    def trace(src, item=None):
         seen = set(); q = deque([src])
         while q:
             t = q.popleft()
@@ -243,8 +243,11 @@ def validate(line):
                 n = step(t, d)
                 if accepts(n, d): q.append(n)
             elif e["_k"] == "splitter":
-                for o in e["_occ"]:
-                    seen.add(o)
+                seen.update(e["_occ"]); outs = e["_occ"]
+                if item and "filter" in e:  # the item leaves on one side only; the first tile has the smaller x or y
+                    left = (item == "item-" + e["filter"]["name"]) == (e["output_priority"] == "left")
+                    outs = [outs[0 if left == (d in (0, 4)) else 1]]
+                for o in outs:
                     n = step(o, d)
                     if accepts(n, d): q.append(n)
         return seen
@@ -257,7 +260,7 @@ def validate(line):
         for to in c["to"]: all_targets.setdefault(tuple(to), set()).add(c["item"])
     leaks = []  # (item, items meant there, tile): checked once the lane merges are known
     for c in rec["connections"]:
-        reach = trace(tuple(c["from"]))
+        reach = trace(tuple(c["from"]), c["item"])
         for t in reach: item_at.setdefault(t, set()).add(c["item"])
         for to in c["to"]:
             if tuple(to) not in reach:
@@ -286,9 +289,35 @@ def validate(line):
     for item, its, t in leaks:
         if not any(item in pair and its <= pair for pair in allowed.get(t, set())):
             problems.append(f"{item} leaks into {sorted(its)}'s belt at {t}")
+    by_at = {}  # by-products share one belt that leaves the layout
+    for c in rec["connections"]:
+        if c.get("byproduct") or c.get("returned"):
+            for t in trace(tuple(c["from"]), c["item"]): by_at.setdefault(t, set()).add(c["item"])
     for t, its in item_at.items():
-        if len(its) > 1 and frozenset(its) not in allowed.get(t, set()):
+        if len(its) > 1 and frozenset(its) not in allowed.get(t, set()) and by_at.get(t) != its:
             problems.append(f"belts mix {sorted(its)} at {t}")
+    # A solid product nothing takes out stops its machine, and one put on another
+    # item's belt stops that belt. An inserter moves its filter's items, or any.
+    exits = {}
+    for e in ents:
+        if e["_k"] != "inserter": continue
+        reach = 2 if "long" in e["name"] else 1
+        dx, dy = DIRS[e["_d"]]; t = e["_occ"][0]
+        src, dst = tiles.get((t[0] + dx * reach, t[1] + dy * reach)), (t[0] - dx * reach, t[1] - dy * reach)
+        if not src or src["_k"] != "machine" or dst not in tiles: continue
+        exits.setdefault(id(src), []).append((["item-" + f["name"] for f in e.get("filters", [])], e.get("filter_mode") == "blacklist", dst))
+    jams = set()
+    for e in ents:
+        if e["_k"] != "machine" or not e.get("recipe"): continue
+        r = recipes.get(e["recipe"], {}); ins, outs = r.get("in", {}), r.get("out", {})
+        for it, n in outs.items():
+            if not it.startswith("item-"): continue
+            ways = [dst for named, black, dst in exits.get(id(e), []) if not named or (it in named) != black]
+            if not ways: jams.add(f"{e['recipe']}: nothing takes {it} out of the machine")
+            for dst in ways:
+                on = item_at.get(dst, set())
+                if on and it not in on: jams.add(f"{e['recipe']}: {it} put on the belt of {sorted(on)}")
+    problems += sorted(jams)
     # Output columns of the final product (not in any connection): label from inserters below.
 
     # ---- train stations: wagon tile -> feed
