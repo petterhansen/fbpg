@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <iostream>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -930,6 +931,11 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
         };
         LayoutInfo info = generateLayout(stages, machineSelections, hs, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, &io);
         if (broken(info)) {
+            if (std::getenv("FBPG_TILE_DEBUG")) {
+                std::cerr << "HUMAN_BROKEN error='" << info.error << "' overlaps=" << info.overlaps;
+                for (const auto& u : analyzeLoad(info, stages, *this).unreached) std::cerr << " | " << u;
+                std::cerr << std::endl;
+            }
             GlobalSettings fb = settings;
             fb.layoutMode = 2;
             info = layoutBest(stages, machineSelections, fb, nullptr, true);

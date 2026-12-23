@@ -340,6 +340,14 @@ local function feed()
   end
 end
 
+local function fluid_made(name)
+  local n = 0
+  for _, s in pairs(game.surfaces) do
+    n = n + game.forces.player.get_fluid_production_statistics(s).get_input_count(name)
+  end
+  return n
+end
+
 local function drain(counting)
   for _, s in pairs(storage.sinks) do
     if s.e.valid then
@@ -456,6 +464,10 @@ local function finish()
     end
     r.machine_report[#r.machine_report + 1] = entry
   end
+  -- Boilers have no recipe: read their steam from the production statistics.
+  if made == 0 and prototypes.fluid[job.target] then
+    made = fluid_made(job.target) - (storage.fluid_made_start or 0)
+  end
   r.made_per_s = made / secs
   -- Belt contents at the end, per tile and lane (for diagnosing jams).
   r.belt_report = {}
@@ -505,6 +517,7 @@ script.on_event(defines.events.on_tick, function()
   local measuring = t > job.warmup
   drain(measuring)
   if t == job.warmup then
+    if prototypes.fluid[job.target] then storage.fluid_made_start = fluid_made(job.target) end
     for _, m in pairs(storage.machines) do
       if m.e.valid then m.start_finished = m.e.products_finished end
     end

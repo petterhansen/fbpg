@@ -63,14 +63,14 @@ const char* kDump = R"JSON({
   },
   "assembling-machine": {
     "assembler-a": {"crafting_speed": 0.5, "crafting_categories": ["crafting"], "energy_usage": "75kW", "energy_source": {"type": "electric"},
-                    "fluid_boxes": [{"production_type": "input", "pipe_connections": [{"position": [0, -1], "direction": 0}]}]},
+                    "fluid_boxes": [{"production_type": "input", "pipe_connections": [{"position": [0, -1], "direction": 0, "flow_direction": "input"}]}]},
     "assembler-b": {"crafting_speed": 1, "crafting_categories": ["crafting"], "energy_source": {"type": "electric", "fuel_categories": ["chemical"]}},
     "assembler-a-grounded": {"crafting_speed": 1, "crafting_categories": ["crafting"], "placeable_by": {"item": "assembler-a", "count": 1}}
   },
   "boiler": {
     "boiler": {"energy_consumption": "1.8MW", "target_temperature": 165, "energy_source": {"type": "burner", "fuel_categories": ["chemical"]},
-               "fluid_box": {"filter": "water", "pipe_connections": [{"position": [-1, 0.5], "direction": 12}]},
-               "output_fluid_box": {"filter": "steam", "pipe_connections": [{"position": [0, -0.5], "direction": 0}]}},
+               "fluid_box": {"filter": "water", "pipe_connections": [{"position": [-1, 0.5], "direction": 12, "flow_direction": "input-output"}]},
+               "output_fluid_box": {"filter": "steam", "pipe_connections": [{"position": [0, -0.5], "direction": 0, "flow_direction": "output"}]}},
     "heat-exchanger": {"energy_consumption": "10MW", "target_temperature": 500, "energy_source": {"type": "heat"},
                "fluid_box": {"filter": "water"}, "output_fluid_box": {"filter": "steam"}}
   },
@@ -160,6 +160,8 @@ void testConvert(const QString& dir) {
     same(ports["offworld_items"], json::array({"item-cell"}), "items found only elsewhere");
     same(ports["resource_products"], {"item-cell", "item-ore"}, "resource products");
     same(ports["recipe_boxes"], {{"assembler-a", {{"chances", {"probed"}}}}}, "probe results kept only where they still apply");
+    const json& boiler = ports["machines"]["boiler"]["boxes"];
+    check(boiler[0].value("through", false) && !boiler[1].contains("through"), "only input-output connections pass fluid through");
     check(ports["poles"].contains("small") && !ports["poles"].contains("wire-only"), "poles without supply area are left out");
 
     const json sprites = read(out + "/sprite-manifest.json")["entities"];

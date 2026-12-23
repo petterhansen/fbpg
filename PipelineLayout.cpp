@@ -99,6 +99,7 @@ struct FluidPort {
     bool input = true;
     int side = 1;        // -1 left of the machine, +1 right of it, 0 below the column
     int localRow = 0;    // tile row within the machine (side 0: tile column)
+    int underCol = -1;   // port on the machine's bottom: its tile column; a pipe in the row below runs to the side
     double rate = 0.0;   // whole stage
     int lineX = 0;       // x of the vertical pipe line
     int row = -1;        // bus row
@@ -118,7 +119,9 @@ struct Block {
     std::vector<FluidPort> fluidPorts;
     MachineInfo machine;
     int count = 0;
-    int w = 3, h = 3;
+    int w = 3, h = 3;                        // h includes the pipe row, if any
+    int pipeRow = 0;                         // 1: a row below each machine for pipes from its bottom ports
+    int bodyH() const { return h - pipeRow; }
     double craftsPerSecond = 0.0;            // whole stage
     double outputRate = 0.0;
     std::map<std::string, double> ingredientRate;
@@ -193,6 +196,12 @@ struct Block {
     int portsOn(int side) const {
         int n = 0;
         for (const auto& p : fluidPorts) n += (p.side == side);
+        return n;
+    }
+    // Machine rows on a side that inserters can use.
+    int freeRows(int side) const {
+        int n = bodyH();
+        for (const auto& p : fluidPorts) n -= (p.side == side && p.localRow < bodyH());
         return n;
     }
     int padPorts(int side) const {
@@ -576,7 +585,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     struct PortPlan {
         bool ok = false;
         std::string why;
-        int direction = 0, w = 0, h = 0;
+        int direction = 0, w = 0, h = 0, pipeRow = 0;
         std::vector<FluidPort> ports;
     };
     // `forbid` (-1 left, +1 right) keeps that side and the bottom free of pipes
@@ -663,7 +672,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         for (const auto& f : fin) if (!assign(f, true)) { plan.why = "no free input pipe for " + getItemName(f) + " on " + machine; return plan; }
         for (const auto& f : fout) if (!assign(f, false)) { plan.why = "no free output pipe for " + getItemName(f) + " on " + machine; return plan; }
 
+        std::vector<char> through(boxes.size(), 0); // boxes that pass fluid on through the machine
+        for (size_t i = 0; i < boxes.size(); ++i)
+            for (const auto& c : boxes[i]["conns"]) through[i] |= connPassesThrough(machine, c);
         int bestScore = INT_MIN;
+        // Second pass, only when no rotation fits: a pipe row below each machine takes
+        // ports on its bottom to the side. Not beside chests, whose rows it would shift.
+        for (int pipeRow = 0; pipeRow < (forbid == 2 ? 2 : 1) && !plan.ok; ++pipeRow)
         for (int rot : {0, 4, 8, 12}) {
             int rw = (rot == 4 || rot == 12) ? h : w;
             int rh = (rot == 4 || rot == 12) ? w : h;
@@ -690,7 +705,16 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (clash) continue;
             std::vector<int> active;
             for (size_t i = 0; i < boxes.size(); ++i) if (!boxFluid[i].empty()) active.push_back(static_cast<int>(i));
-            std::vector<std::vector<std::pair<int, int>>> cands(active.size()); // (side, row)
+            struct Cand { int first, second, under = -1; }; // side, row, column of a bottom port
+            std::vector<std::vector<Cand>> cands(active.size());
+            // The pipe from a bottom port to the edge must not touch another box's port.
+            auto underClear = [&](int box, int from, int to) {
+                for (size_t j = 0; j < boxes.size(); ++j)
+                    for (const auto& c : conns[j])
+                        if (static_cast<int>(j) != box && c.col >= from && c.col <= to &&
+                            ((c.dir == Direction::South && c.row == rh - 1) || (c.dir == Direction::North && c.row == 0))) return false;
+                return true;
+            };
             bool missing = false;
             for (size_t a = 0; a < active.size(); ++a) {
                 for (const auto& c : conns[active[a]]) {
@@ -698,7 +722,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     if (c.dir == Direction::West && c.col == 0) cands[a].push_back({-1, c.row});
                     // A box with ports straight through top and bottom chains the
                     // whole column; it is fed from below the last machine.
-                    if (c.dir == Direction::South && c.row == rh - 1 && c.col >= 1 && c.col <= rw - 2)
+                    if (pipeRow && c.dir == Direction::South && c.row == rh - 1) {
+                        if (underClear(active[a], 0, c.col)) cands[a].push_back({-1, rh, c.col});
+                        if (underClear(active[a], c.col, rw - 1)) cands[a].push_back({1, rh, c.col});
+                    }
+                    if (!pipeRow && c.dir == Direction::South && c.row == rh - 1 && through[active[a]])
                         for (const auto& c2 : conns[active[a]])
                             if (c2.dir == Direction::North && c2.row == 0 && c2.col == c.col) cands[a].push_back({0, c.col});
                 }
@@ -714,6 +742,17 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 for (int side : {-1, 1}) {
                     if ((side < 0 ? leftNeed : rightNeed) != 0) continue;
                     int found = -1, n = 0;
+                    // A line below the machine's outer column would touch it. Two apart, with an
+                    // input belt two apart on the chain's other side, bus rows crossing below find
+                    // no two free tiles to surface on, and the slowest underground belt is too short.
+                    bool besideChain = false;
+                    for (size_t k = 0; k < active.size(); ++k) {
+                        if (cands[k][pick[k]].first != 0) continue;
+                        const int col = cands[k][pick[k]].second;
+                        const int toLine = side < 0 ? col + 1 : rw - col, toBelt = side < 0 ? rw - col + 1 : col + 2;
+                        besideChain |= toLine < 2 || (toLine == 2 && toBelt == 2 && (side < 0 ? rightNeed : leftNeed) > 0);
+                    }
+                    if (besideChain) continue;
                     for (size_t k = 0; k < active.size(); ++k)
                         if (cands[k][pick[k]].first == side) { found = static_cast<int>(k); ++n; }
                     if (n != 1) continue;
@@ -730,20 +769,26 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             std::function<void(size_t)> walk = [&](size_t a) {
                 if (a == active.size()) {
                     std::set<int> L, R, B;
-                    int nL = 0, nR = 0, nB = 0;
+                    int nL = 0, nR = 0, nB = 0, rowsL = rh, rowsR = rh;
+                    std::vector<std::pair<int, int>> under; // tiles taken in the pipe row
                     for (size_t k = 0; k < active.size(); ++k) {
                         int side = cands[k][pick[k]].first, pos = cands[k][pick[k]].second;
                         if (forbid != 2 && (side == forbid || side == 0)) return;
                         if (boxFluid[active[k]] == want.fluid && (boxIn[active[k]] != 0) == want.input && side != want.side) return;
-                        if (side < 0) { L.insert(pos); ++nL; }
-                        else if (side > 0) { R.insert(pos); ++nR; }
+                        if (const int u = cands[k][pick[k]].under; u >= 0) {
+                            const std::pair<int, int> t = side < 0 ? std::make_pair(0, u) : std::make_pair(u, rw - 1);
+                            for (const auto& o : under) if (t.first <= o.second + 1 && o.first <= t.second + 1) return;
+                            under.push_back(t);
+                        }
+                        if (side < 0) { L.insert(pos); ++nL; rowsL -= pos < rh; }
+                        else if (side > 0) { R.insert(pos); ++nR; rowsR -= pos < rh; }
                         else {
                             for (int q : B) if (std::abs(q - pos) < 2) return; // lines below must not touch
                             B.insert(pos); ++nB;
                         }
                     }
                     if (nL != static_cast<int>(L.size()) || nR != static_cast<int>(R.size()) || nL > 3 || nR > 3) return;
-                    int slackL = rh - nL - leftNeed, slackR = rh - nR - rightNeed;
+                    int slackL = rowsL - leftNeed, slackR = rowsR - rightNeed;
                     if (slackL < 0 || slackR < 0) return;
                     int score = std::min(slackL, slackR) * 4 - (rot ? 1 : 0);
                     if (columns) score += 100 * static_cast<int>(lineColumns().size());
@@ -758,7 +803,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             plan.ok = true;
             plan.direction = rot;
             plan.w = rw;
-            plan.h = rh;
+            plan.h = rh + pipeRow;
+            plan.pipeRow = pipeRow;
             plan.ports.clear();
             pick = bestPick;
             std::vector<size_t> inCol = columns ? lineColumns() : std::vector<size_t>{};
@@ -768,6 +814,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 port.input = boxIn[active[k]];
                 port.side = cands[k][bestPick[k]].first;
                 port.localRow = cands[k][bestPick[k]].second;
+                port.underCol = cands[k][bestPick[k]].under;
                 port.inColumn = std::find(inCol.begin(), inCol.end(), k) != inCol.end();
                 plan.ports.push_back(port);
             }
@@ -780,6 +827,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         b.direction = pp.direction;
         b.w = pp.w;
         b.h = pp.h;
+        b.pipeRow = pp.pipeRow;
         b.fluidPorts = pp.ports;
         for (auto& port : b.fluidPorts) {
             const char* side = port.input ? "in" : "out";
@@ -955,14 +1003,14 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 double per = near ? (outLoader.empty() || b.hasByBelt() ? bestNormal : outLoaderRate) : bestLong;
                 right.push_back({b.outputRate + (b.mixedOut ? b.byRate() : 0.0), per});
             }
-            if (!b.loops() && !b.byProducts.empty() && b.h - b.portsOn(1) < b.rightFeeds()) dropByProducts();
+            if (!b.loops() && !b.byProducts.empty() && b.freeRows(1) < b.rightFeeds()) dropByProducts();
             if (b.hasByBelt() && !b.mixedOut) right.push_back({b.byRate(), b.byFar() ? bestLong : bestNormal});
             auto fits = [&](const std::vector<F>& fs, int slots, int m) {
                 int used = 0;
                 for (const auto& f : fs) used += std::max(1, static_cast<int>(std::ceil(f.need / m / f.per - 1e-9)));
                 return used <= slots;
             };
-            const int slotsL = b.h - b.portsOn(-1), slotsR = b.h - b.portsOn(1);
+            const int slotsL = b.freeRows(-1), slotsR = b.freeRows(1);
             auto fit = [&](int k) { return fits(left, slotsL, k) && fits(left2, slotsL, k) && fits(right, slotsR, k); };
             int m = b.count;
             while (m < 8 * b.count && !fit(m)) ++m;
@@ -1292,7 +1340,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         // Pipes must stay off the chest side: the producer's pipes go left, the
         // consumer's right. Re-plans the rotation if needed (keeps port rates).
         auto fitPorts = [&](Block& b, int forbid, int leftNeed, int rightNeed) {
-            bool ok = true;
+            bool ok = b.pipeRow == 0;
             for (const auto& p : b.fluidPorts) ok &= (p.side == -forbid);
             return ok || replanPorts(b, leftNeed, rightNeed, forbid, Want{});
         };
@@ -1812,7 +1860,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             const json& rec = *b.recipe;
             double self = 0.0; // what the machine takes back off Out
             if (rec.contains("in") && rec["in"].contains(b.stage->itemId)) self = crafts * rec["in"][b.stage->itemId].get<double>();
-            const int rows = b.h - b.portsOn(1) - (self > 0.0 ? std::max(1, static_cast<int>(std::ceil(self / best - 1e-9))) : 0);
+            const int rows = b.freeRows(1) - (self > 0.0 ? std::max(1, static_cast<int>(std::ceil(self / best - 1e-9))) : 0);
             b.outByLoader = b.outNear && !b.hasByBelt() && !outLoader.empty() &&
                             crafts * netYield(rec, b.stage->itemId) > std::max(1, rows) * best * 1.0001;
         }
@@ -2897,7 +2945,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                          fmt(selfInPerCraft) + " into each machine once to start it");
         }
         std::vector<int> freeL, freeR; // inserter rows not taken by pipes
-        for (int y = 0; y < b.h; ++y) {
+        for (int y = 0; y < b.bodyH(); ++y) {
             bool l = true, rr = true;
             for (const auto& p : b.fluidPorts)
                 if (p.side != 0 && p.localRow == y) (p.side < 0 ? l : rr) = false;
@@ -2993,8 +3041,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
 
         for (int i = 0; i < b.count; ++i) {
             int top = b.top + b.machineOff(i);
-            BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.h / 2.0, b.direction,
-                                     b.x0 + 3, top, b.w, b.h);
+            BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.bodyH() / 2.0, b.direction,
+                                     b.x0 + 3, top, b.w, b.bodyH());
             m.recipe = b.stage->recipeId;
             if (b.machine.moduleSlots > 0 && !b.stage->modules.modules.empty()) {
                 bool allowProd = recipeAllowsProductivity(b.stage->recipeId);
@@ -3056,6 +3104,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             // A pipe-to-ground's direction is the side of its above-ground connection.
             for (const auto& p : b.fluidPorts) {
                 int y = top + p.localRow;
+                if (p.underCol >= 0)
+                    for (int c = p.side < 0 ? 0 : p.underCol; c <= (p.side < 0 ? p.underCol : b.w - 1); ++c)
+                        add1(pipeName, b.x0 + 3 + c, y, Direction::North);
                 if (p.side == 0 || p.inColumn) continue; // chained through the column / line in the inserter column
                 if (p.side > 0) {
                     add1(pipeToGround, b.x0 + 3 + b.w, y, Direction::West);

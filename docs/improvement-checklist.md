@@ -84,9 +84,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Impulse rifle ammo was item 28.
   - Speed module 2 @0.2: 71% → 104% (mode 5), 46% → 112% (mode 2). Two causes. The machine estimate assumed the lightest ingredient beside the output, but the layout put copper cable there; the lightest one now really goes there. And K2 loaders fill the near lane of a belt, inserters the far one, but the lane planning only knew inserters: two cable columns shared one lane.
 
-- [ ] **30. Boilers and core fragment crushers are left for the player to pipe** (measured)
-  - 115 of 921 realistic lines warn that steam, and 113 that pyroflux, must be connected by hand: no rotation puts the pipes beside the inserters. These lines deliver nothing until the player does it (centrifuge, advanced steam turbine).
-  - Fix: allow pipes on the north and south sides with a gap between machines. Check whether the planner should prefer the `se-pyroflux` recipe over core fragments, which make nine other products.
+- [x] **30. Boilers and core fragment crushers were left for the player to pipe** (measured, fixed)
+  - 115 of 921 realistic lines warned that steam, and 113 that pyroflux, must be connected by hand. Now one line does (decompressing steam from the big turbine): water runs through a column of turned boilers, and ports on the bottom of a machine get a pipe row between the machines when no rotation fits without one.
+  - Found on the way: fluid was passed from machine to machine through plain outputs or inputs, which the game does not connect. Only one machine of the column was joined, e.g. one of three molten iron furnaces. About 10% of the sampled layouts had this, in every mode tested, and the validator did not see it. `fluid-ports.json` now marks the boxes that do pass fluid (`through`: boilers, greenhouse, casting machine and others); layouts, load analysis, validator and sync use it.
+  - In game: iron ingot @1 40% -> 108% (mode 5), 101% (mode 4); centrifuge @0.05 83% -> 108%; steam @600 106% (mode 5), 100% (mode 4); iridium ingot @0.1 92% after 25 min (11 of 12 items, one short measurement).
+  - Pyroflux stays with core fragments: they are mined on Nauvis, the `se-pyroflux` recipe needs vulcanite from another planet.
 
 ## P2: tests and tools
 
@@ -148,5 +150,4 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Item 30: some lines deliver nothing without hand-made pipes.
-2. The rest of item 8, supported by item 14.
+1. The rest of item 8, supported by item 14.

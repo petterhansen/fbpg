@@ -651,9 +651,9 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         return true;
     };
     std::unordered_set<std::string> unpiped(layout.unpipedRecipes.begin(), layout.unpipedRecipes.end());
-    struct Port { int node; bool input; std::string fluid; int ent; };
+    struct Port { std::vector<int> nodes; bool input; std::string fluid; int ent; };
     std::vector<Port> ports;
-    std::unordered_map<int, std::vector<std::tuple<Key, int, int>>> entPorts; // entity -> (tile, dir, node)
+    std::unordered_map<int, std::vector<std::tuple<Key, int, int, int>>> entPorts; // entity -> (tile, dir, node, flow)
     for (size_t i = 0; i < ents.size(); ++i) {
         const Ent& e = ents[i];
         if (e.k != Machine || e.e->recipe.empty() || unpiped.count(e.e->recipe)) continue;
@@ -668,8 +668,15 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         bool game = false;
         const json& boxes = boxesFor(e.e->name, e.e->recipe, game);
         for (size_t b = 0; b < boxes.size(); ++b) {
-            int node = uf.add();
+            // A node per connection, one for all where the box passes fluid through. Plain
+            // inputs (outputs) do not connect to each other.
+            bool through = false;
+            for (const auto& c : sub(boxes[b], "conns")) through |= data.connPassesThrough(e.e->name, c);
+            const int flow = through ? 2 : bf[b].second.empty() ? (boxes[b].value("type", "input") == "input") : bf[b].first;
+            std::vector<int> nodes;
             for (const auto& c : sub(boxes[b], "conns")) {
+                if (nodes.empty() || !through) nodes.push_back(uf.add());
+                const int node = nodes.back();
                 double cx = c[0].get<double>(), cy = c[1].get<double>();
                 int cd = c[2].get<int>();
                 if (e.e->mirror) { cx = -cx; if (cd == 4 || cd == 12) cd = (cd + 8) % 16; } // mirrored first, then rotated
@@ -686,28 +693,40 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
                 if (ot != tiles.end() && ot->second != static_cast<int>(i) && ents[ot->second].k == Machine) {
                     auto op = entPorts.find(ot->second);
                     if (op != entPorts.end())
-                        for (const auto& [otile, od, onode] : op->second)
-                            if (otile == tgt && od == (cd + 8) % 16) uf.join(node, onode);
+                        for (const auto& [otile, od, onode, oflow] : op->second)
+                            if (otile == tgt && od == (cd + 8) % 16 && (flow != oflow || flow == 2)) uf.join(node, onode);
                 }
-                entPorts[static_cast<int>(i)].push_back({tile, cd, node});
+                entPorts[static_cast<int>(i)].push_back({tile, cd, node, flow});
             }
-            ports.push_back({node, bf[b].first, bf[b].second, static_cast<int>(i)});
+            ports.push_back({nodes, bf[b].first, bf[b].second, static_cast<int>(i)});
         }
     }
     // Per network and fluid: what producers put in and consumers take out.
     std::unordered_map<int, std::map<std::string, std::pair<double, double>>> fl; // root -> fluid -> (supply, demand)
-    for (const auto& p : ports) {
-        if (p.fluid.empty()) continue;
+    auto portRate = [&](const Port& p) {
         const Ent& e = ents[p.ent];
-        double rate = net(recipe(e.e->recipe), "fluid-" + p.fluid, p.input) * crafts(e);
-        auto& sd = fl[uf.find(p.node)][p.fluid];
-        (p.input ? sd.second : sd.first) += rate;
+        return net(recipe(e.e->recipe), "fluid-" + p.fluid, p.input) * crafts(e);
+    };
+    for (const auto& p : ports) {
+        if (p.fluid.empty() || p.input) continue;
+        std::set<int> roots;
+        for (int n : p.nodes) roots.insert(uf.find(n));
+        for (int root : roots) fl[root][p.fluid].first += portRate(p);
     }
     for (const auto& c : layout.connections) {
         if (!c.external || c.itemId.rfind("fluid-", 0) != 0) continue;
         Key f = key(c.from.first, c.from.second);
         if (!tiles.count(f)) continue;
         fl[uf.find(tnode(f))][strip(c.itemId)].first = inf;
+    }
+    for (const auto& p : ports) { // an input draws from a network that has its fluid
+        if (p.fluid.empty() || !p.input || p.nodes.empty()) continue;
+        int root = uf.find(p.nodes.front());
+        for (int n : p.nodes) {
+            auto it = fl.find(uf.find(n));
+            if (it != fl.end() && it->second.count(p.fluid) && it->second[p.fluid].first > 0.0) { root = it->first; break; }
+        }
+        fl[root][p.fluid].second += portRate(p);
     }
     auto networkLoad = [&](int root, LoadEntry& le) {
         auto it = fl.find(root);

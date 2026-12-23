@@ -426,6 +426,15 @@ public:
     // Recipes as planned: data.json's, with burner fuel added (setBurnerFuel).
     const std::unordered_map<std::string, nlohmann::json>& recipeData() const { return m_recipes; }
     const nlohmann::json& fluidPortData() const { return m_fluidPorts; }
+    // Whether a machine's fluid connection [x, y, direction] passes fluid on to the box's
+    // other connections. Recipe boxes join prototype boxes, so this looks up the prototype.
+    bool connPassesThrough(const std::string& machine, const nlohmann::json& conn) const {
+        if (!m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(machine)) return false;
+        for (const auto& b : m_fluidPorts["machines"][machine]["boxes"])
+            for (const auto& c : b["conns"])
+                if (c == conn) return b.value("through", false);
+        return false;
+    }
     // Fuel for burner machines (base boilers): a recipe only burner machines can run
     // (heat-powered ones aside) gets the fuel it burns per craft as an ingredient,
     // so planning and layouts feed it like any input. Default: solid fuel.

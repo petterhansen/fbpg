@@ -85,6 +85,11 @@ def boxes_for(machine, recipe_id):
     m = fports["machines"].get(machine)
     return (m["boxes"], False) if m else (None, False)
 
+def passes_through(machine, box):
+    """Whether the box passes fluid from one connection to another. Plain inputs (outputs)
+    do not, and do not connect to each other either."""
+    return any(b.get("through") for b in fports["machines"][machine]["boxes"] for c in b["conns"] if c in box["conns"])
+
 def box_fluids(machine, recipe_id):
     """fluid per box index (None if unused), as the game assigns them."""
     m = fports["machines"].get(machine)
@@ -387,7 +392,7 @@ def validate(line):
         elif pipe_side(bt, e["_d"]) and pipe_side(ft, (e["_d"] + 8) % 16): union(("t", bt), ("t", ft))
         elif not pipe_side(bt, e["_d"]) or not pipe_side(ft, (e["_d"] + 8) % 16):
             problems.append(f"pump at {a}: not between two pipes")
-    ports = []  # (node, kind, fluid, machine tile)
+    ports = []  # (nodes, (kind, fluid), machine): a node per connection, one for all if the box passes fluid through
     for e in ents:
         if e["_k"] != "machine" or "recipe" not in e: continue
         if e["recipe"] in rec.get("unpiped", []): continue  # declared manual
@@ -398,9 +403,13 @@ def validate(line):
         m = fports["machines"][e["name"]]
         x, y = e["position"]["x"], e["position"]["y"]
         for i, b in enumerate(boxes_for(e["name"], e["recipe"])[0]):
-            node = ("box", e["entity_number"], i)
-            find(node)
-            for cx, cy, cd in b["conns"]:
+            thr = passes_through(e["name"], b)
+            flow = "both" if thr else (bf[i][0] if bf[i] else b.get("type", "input")[:3].replace("inp", "in"))
+            nodes = []
+            for ci, (cx, cy, cd) in enumerate(b["conns"]):
+                node = ("box", e["entity_number"], i, 0 if thr else ci)
+                find(node)
+                if node not in nodes: nodes.append(node)
                 if e.get("mirror"): cx, cd = -cx, {4: 12, 12: 4}.get(cd, cd)  # mirrored first, then rotated
                 for _ in range(e["_d"] // 4): cx, cy, cd = -cy, cx, (cd + 4) % 16
                 tile = (math.floor(x + cx), math.floor(y + cy))
@@ -408,34 +417,36 @@ def validate(line):
                 if pipe_side(tgt, (cd + 8) % 16): union(node, ("t", tgt))
                 o = tiles.get(tgt)
                 if o and o["_k"] == "machine" and o is not e and "_ports" in o:
-                    for (otile, od, onode) in o["_ports"]:
-                        if otile == tgt and od == (cd + 8) % 16: union(node, onode)
-                e.setdefault("_ports", []).append((tile, cd, node))
-            ports.append((node, bf[i], e))
+                    for (otile, od, onode, oflow) in o["_ports"]:
+                        if otile == tgt and od == (cd + 8) % 16 and (flow != oflow or flow == "both"): union(node, onode)
+                e.setdefault("_ports", []).append((tile, cd, node, flow))
+            ports.append((nodes, bf[i], e))
     fluids_of = {}
-    for node, f, e in ports:
-        if f: fluids_of.setdefault(find(node), set()).add(f[1])
+    for nodes, f, e in ports:
+        for node in nodes:
+            if f: fluids_of.setdefault(find(node), set()).add(f[1])
     for c in fluid_conns:
         if c["external"]:
             if tuple(c["from"]) not in tiles: problems.append(f"external {c['item']} starts at an empty tile {c['from']}"); continue
             fluids_of.setdefault(find(("t", tuple(c["from"]))), set()).add(strip(c["item"]))
     sources = {}
-    for node, f, e in ports:
-        if f and f[0] == "out": sources.setdefault(find(node), set()).add(f[1])
+    for nodes, f, e in ports:
+        for node in nodes:
+            if f and f[0] == "out": sources.setdefault(find(node), set()).add(f[1])
     for c in fluid_conns:
         if c["external"] and tuple(c["from"]) in tiles: sources.setdefault(find(("t", tuple(c["from"]))), set()).add(strip(c["item"]))
     for root, fl in fluids_of.items():
         if len(fl) > 1:
-            where = sorted({(e["name"], e["position"]["x"], e["position"]["y"]) for node, f, e in ports if f and find(node) == root})
+            where = sorted({(e["name"], e["position"]["x"], e["position"]["y"]) for nodes, f, e in ports if f and any(find(n) == root for n in nodes)})
             problems.append(f"pipes mix fluids {sorted(fl)} at {where[:4]}")
     piped = set(t for t, e in tiles.items() if e["_k"] in ("pipe", "ptg"))
-    for node, f, e in ports:
-        root = find(node)
+    for nodes, f, e in ports:
+        roots = [find(n) for n in nodes]
         if f is None:
             # unused box: must not touch a network carrying fluid
-            if root in fluids_of: problems.append(f"unused fluid box of {e['name']} at {e['_occ'][0]} is connected to {sorted(fluids_of[root])}")
+            for root in (r for r in roots if r in fluids_of): problems.append(f"unused fluid box of {e['name']} at {e['_occ'][0]} is connected to {sorted(fluids_of[root])}")
             continue
-        if f[0] == "in" and f[1] not in sources.get(root, set()):
+        if f[0] == "in" and not any(f[1] in sources.get(root, set()) for root in roots):
             problems.append(f"{e['name']} ({e['recipe']}) at {e['_occ'][0]}: input {f[1]} has no source")
     for st in stations:
         if st["fluid"] and not st["loading"]:
@@ -445,8 +456,8 @@ def validate(line):
     # an output port alone on its network counts as 'goes nowhere'
     net_size = {}
     for t in piped: net_size[find(("t", t))] = net_size.get(find(("t", t)), 0) + 1
-    for node, f, e in ports:
-        if f and f[0] == "out" and net_size.get(find(node), 0) == 0:
+    for nodes, f, e in ports:
+        if f and f[0] == "out" and not any(net_size.get(find(n), 0) for n in nodes):
             problems.append(f"{e['name']} ({e['recipe']}) at {e['_occ'][0]}: output {f[1]} not piped")
 
     # ---- power: every electric entity inside a pole's supply area, one wired network

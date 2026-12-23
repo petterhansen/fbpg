@@ -635,6 +635,15 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
     // -------------------------------------------------------------------------
     // 2. Build fluid-ports.json (fluid boxes, pumps, poles, electric, surface rules, resources)
     // -------------------------------------------------------------------------
+    // Connections of a box with flow_direction "input-output" pass fluid on through the
+    // machine; plain inputs (outputs) do not even connect to each other.
+    auto passesThrough = [](const json& fb) {
+        if (fb.contains("pipe_connections") && fb["pipe_connections"].is_array())
+            for (const auto& pc : fb["pipe_connections"])
+                if (pc.is_object() && pc.value("connection_type", "normal") == "normal" &&
+                    pc.value("flow_direction", "input-output") == "input-output") return true;
+        return false;
+    };
     json fpMachines = json::object();
     for (const char* kind : {"assembling-machine", "furnace"}) {
         if (!d.contains(kind) || !d[kind].is_object()) continue;
@@ -653,6 +662,7 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
                 }
                 json box = {{"type", fb.value("production_type", "input")}, {"conns", conns}};
                 if (fb.contains("filter") && fb["filter"].is_string()) box["filter"] = fb["filter"];
+                if (passesThrough(fb)) box["through"] = true;
                 boxes.push_back(std::move(box));
             }
             if (!boxes.empty())
@@ -677,6 +687,7 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
                 if (conns.empty()) continue;
                 json box = {{"type", std::string(key) == "fluid_box" ? "input" : "output"}, {"conns", conns}};
                 if (fb.contains("filter") && fb["filter"].is_string()) box["filter"] = fb["filter"];
+                if (passesThrough(fb)) box["through"] = true;
                 boxes.push_back(std::move(box));
             }
             if (boxes.size() == 2)

@@ -29,6 +29,12 @@ import json, sys
 src, dst = sys.argv[1], sys.argv[2]
 d = json.load(open(src, encoding="utf-8"))
 
+def passes_through(fb):
+    """Connections with flow_direction input-output pass fluid on through the machine;
+    plain inputs (outputs) do not even connect to each other."""
+    return any(pc.get("flow_direction", "input-output") == "input-output"
+               for pc in fb.get("pipe_connections", []) or [] if pc.get("connection_type", "normal") == "normal")
+
 machines = {}
 for kind in ("assembling-machine", "furnace"):
     for name, e in d.get(kind, {}).items():
@@ -42,6 +48,8 @@ for kind in ("assembling-machine", "furnace"):
             box = {"type": fb.get("production_type", "input"), "conns": conns}
             if fb.get("filter"):
                 box["filter"] = fb["filter"]
+            if passes_through(fb):
+                box["through"] = True
             boxes.append(box)
         if boxes:
             machines[name] = {"boxes": boxes, "off_when_no_fluid": bool(e.get("fluid_boxes_off_when_no_fluid_recipe", False))}
@@ -61,6 +69,8 @@ for name, e in d.get("boiler", {}).items():
         box = {"type": "input" if key == "fluid_box" else "output", "conns": conns}
         if fb.get("filter"):
             box["filter"] = fb["filter"]
+        if passes_through(fb):
+            box["through"] = True
         boxes.append(box)
     if len(boxes) == 2:
         machines[name] = {"boxes": boxes, "off_when_no_fluid": False, "target_temperature": e.get("target_temperature")}
