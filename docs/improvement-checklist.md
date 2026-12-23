@@ -63,7 +63,7 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - The validator counts "starved machines": machines whose belts cannot bring enough even though the producers could make it. Realistic targets in mode 4: 46 of 921 layouts, now 10. A split step now gets as many parts as its consumers need, and parts that feed one consumer merge into one belt; parts loaded on the same lane join from the side, onto the other one (a splitter keeps the lanes: two parts made 45/s instead of 64/s).
   - Machines without power, the largest cause and never reported as a fault: 125 of 921 mode 4 layouts had 4,753 machines and inserters out of every pole's reach, and 62 had poles that were not joined. Columns were filled with spare inserters until no tile was left for a pole. One slot stays free now, and all of them are powered and joined. The validator fails a layout otherwise.
   - Parts of a split fluid step were recorded as fluids that leave the layout, so the in-game test drained them.
-  - In game, mode 4: steel plate capsules @0.5 14% -> 101%, holmium chloride capsules @0.5 0% -> 101% after 1 h (0% was partly the test's own drain), beryllium sulfate capsules @2 30% -> 81% after 30 min, vitalic epoxy @0.1 30% -> 63-67% after 90 min.
+  - In game, mode 4: steel plate capsules @0.5 14% -> 101%, holmium chloride capsules @0.5 0% -> 101% after 1 h (0% was partly the test's own drain), beryllium sulfate capsules @2 30% -> 100%, vitalic epoxy @0.1 30% -> 63-67% after 90 min.
   - Left over: 10 layouts with starved machines (3 of them single 2D blocks where a machine beside a direct feed is short), and vitalic epoxy.
   - Slow start: machines planned at 100% load fill the belts slowly. Mode 5 plans 4% headroom (`dutyCap` 0.96); mode 4 does not, to stay dense.
   - Not looked into: advanced splitter @0.1 in mode 5 reaches 25% after 25 min.
@@ -110,6 +110,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 - [x] **14. In-game coverage is a handful of targets** (fixed)
   - `tools/ingame_batch.py` measures the fixed list `tools/ingame_targets.txt` (40 targets, modes 4 and 5) with several games side by side, keeps the results as JSON, goes on after an interruption and compares with `tools/ingame_baseline.json`. A target that is short is measured again after a longer warm-up: low-rate lines need more than 15 minutes to fill their belts.
   - The in-game test now also fails inserters without power.
+  - First baseline (2026-12-23), after up to 90 minutes of warm-up: mode 4 delivers at least 95% on 34 of 40 targets, mode 5 on 32 of 40. Short ones to look into:
+    - Iridium ingot @0.1 in mode 4 and vitalic epoxy @0.1 in mode 5 deliver nothing. Both make enriched vulcanite, whose recipe needs some of itself; its machines stand still for lack of an ingredient although the test puts the starting amount in. Probably the starting amount leaves the machines and does not come back; not confirmed.
+    - Methane ice capsules @2: 12% in both modes. One capsule takes 200 ice, inserters bring 4.8/s of the 40/s each machine needs. The layout warns, but does not add machines as it does for other steps.
+    - Mode 4: superior solar panel equipment 56%, vitalic epoxy 67%, electric furnace 83%, rocket control unit 94%.
+    - Mode 5: mining drill area 56%, vulcanite ion exchange beads 75%, steel gate 78%, beryllium sulfate capsules 85%, cargo pod 89%, holmium chloride capsules 89%. At rates of 0.05/s and less one item is 7% or more of the measurement.
 
 - [ ] **15. No automated tests or CI**
   - Fix: a GitHub Actions build plus the quick sample for modes 0, 1, 2 and 5, and unit tests for `LpSolver`, `PlannerImport` and the sync converter.
