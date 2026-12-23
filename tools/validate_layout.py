@@ -744,3 +744,4 @@ if __name__ == "__main__":
     if stats: print(f"layouts {n} area {int(area)} max height {maxh} entities {ents}")
     for target, notes in fails[:15]:
         print("FAIL", target); [print("   ", n_) for n_ in [n_ for n_ in notes if not n_.startswith("warning")][:6]]
+    sys.exit(1 if fails else 0)

@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <set>
@@ -150,40 +151,15 @@ bool sealMacroVariant(MacroVariant& v, const std::vector<ProductionStage>& modSt
         return -1;
     };
 
-    std::unordered_set<std::string> modProds;
-    for (const auto& st : modStages) modProds.insert(st.itemId);
-    std::unordered_set<std::string> exportedItems;
-    std::set<std::pair<int, int>> seenExp;
-
-    for (auto& c : v.layout.connections) {
-        if (c.external && modOfItem.count(c.itemId) && modOfItem.at(c.itemId) != myModIdx) {
-            int pi = findPanelNear(c.from.first, c.from.second);
-            v.imports.push_back({c.itemId, c.from.first, c.from.second, pi});
-        } else if (!c.external && modProds.count(c.itemId) && needExport.count(c.itemId) && !c.to.empty()) {
-            auto endPt = c.to.back();
-            if (seenExp.insert(endPt).second) {
-                v.exports.push_back({c.itemId, endPt.first, endPt.second, -1});
-                exportedItems.insert(c.itemId);
-            }
-        }
-    }
-    // Single-stage modules: pick the rightmost output belt tile for any unexported product.
-    for (const auto& st : modStages) {
-        if (exportedItems.count(st.itemId) || !needExport.count(st.itemId) || !isSolidItemId(st.itemId)) continue;
-        int bestX = INT_MIN, bestY = 0;
-        bool found = false;
-        for (size_t ei = 0; ei < v.layout.entities.size(); ++ei) {
-            if (v.layout.entities[ei].name.find("transport-belt") == std::string::npos) continue;
-            const auto& fp = v.layout.footprints[ei];
-            if (!found || fp[0] > bestX || (fp[0] == bestX && fp[1] > bestY)) {
-                bestX = fp[0]; bestY = fp[1]; found = true;
-            }
-        }
-        if (found && seenExp.insert({bestX, bestY}).second) {
-            v.exports.push_back({st.itemId, bestX, bestY, -1});
-            exportedItems.insert(st.itemId);
-        }
-    }
+    for (const auto& c : v.layout.connections)
+        if (c.external && modOfItem.count(c.itemId) && modOfItem.at(c.itemId) != myModIdx)
+            v.imports.push_back({c.itemId, c.from.first, c.from.second, findPanelNear(c.from.first, c.from.second)});
+    // Each item others need leaves on its own export row at the right edge.
+    std::unordered_set<std::string> exported;
+    for (const auto& p : v.layout.ports)
+        if (!p.import && !p.fluid && exported.insert(p.item).second) v.exports.push_back({p.item, p.x - 1, p.y, -1});
+    for (const auto& st : modStages)
+        if (needExport.count(st.itemId) && isSolidItemId(st.itemId) && !exported.count(st.itemId)) return false;
 
     // Remove temporary display-panels on imported pins so West stubs have clear runways.
     std::set<int> dropPanels;
@@ -454,79 +430,110 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
     const double chosenBeltSpeed = getBeltSpeed(chosenBelt);
 
     // Wrap a validated, unfinalized Mode 5 layout with:
-    //  1. Continuous North->South West pass-through input rails (with 2x1 splitters tapping in)
-    //  2. Continuous North->South East pass-through output collector rails (with OUT: labels)
+    //  1. Continuous North->South pass-through input rails in the West: belts (2x1 splitters
+    //     tap in) and pipes (one pump per copy, so the stack stays under the game's 320-tile
+    //     limit for a pipe network)
+    //  2. Continuous North->South collector rails in the East for every product and every
+    //     fluid that has to leave (with OUT: labels)
     //  3. Seam-aligned electric pole spine so stamped copies at (0, +H) auto-wire power
     //  4. Factorio 2.0 relative snap-to-grid (tileW x tileH) and max repeat count badge.
-    auto tryWrapVerticalTileable = [&](LayoutInfo base, const std::string& prefix) -> LayoutInfo {
+    // Returns the layout unchanged when something the line needs or makes gets no rail:
+    // copies would then not work by stacking alone. pumpRuns: pumps in the pipes between
+    // rail and core as well, for lines too wide for one pipe network.
+    auto wrapTileable = [&](const LayoutInfo& base, const std::string& prefix, bool pumpRuns) -> LayoutInfo {
+        std::string why;
+        auto giveUp = [&](const std::string& reason) -> const LayoutInfo& {
+            if (std::getenv("FBPG_TILE_DEBUG")) std::fprintf(stderr, "TILE %s no: %s\n", stages.empty() ? "" : stages.back().itemId.c_str(), reason.c_str());
+            return base;
+        };
+        if (settings.trainStations) return giveUp("train stations");
         LayoutInfo tiled = base;
         int coreX0 = 0, coreY0 = 0, coreX1 = 0, coreY1 = 0;
         computeBounds(tiled, coreX0, coreY0, coreX1, coreY1);
-        if (tiled.footprints.empty() || coreX1 <= coreX0 || coreY1 <= coreY0) return base;
+        if (tiled.footprints.empty() || coreX1 <= coreX0 || coreY1 <= coreY0) return giveUp("empty");
 
         std::set<std::pair<int, int>> occ;
-        std::vector<int> panelIdxs;
+        std::map<std::pair<int, int>, int> panelAt;
         for (size_t i = 0; i < tiled.footprints.size(); ++i) {
             const auto& fp = tiled.footprints[i];
             for (int dx = 0; dx < fp[2]; ++dx)
                 for (int dy = 0; dy < fp[3]; ++dy) occ.insert({fp[0] + dx, fp[1] + dy});
-            if (tiled.entities[i].name == "display-panel") panelIdxs.push_back(static_cast<int>(i));
+            if (tiled.entities[i].name == "display-panel") panelAt[{fp[0], fp[1]}] = static_cast<int>(i);
         }
 
-        // Collect external solid input connections (deduped by item).
-        struct InRail { std::string item; int connIdx; int sx, sy; bool fromWest; int panelIdx; int rx = 0; int tapY = 0; };
-        std::vector<InRail> inRails;
-        std::unordered_set<std::string> seenIn;
+        // What one copy takes from each input (items/s at the tile where it enters).
+        std::map<std::pair<int, int>, double> flowAt;
+        {
+            const LoadReport rep = analyzeLoad(base, stages, *this);
+            for (const auto& b : rep.belts) flowAt[{b.x, b.y}] = b.flow;
+            for (const auto& p : rep.pipes) flowAt[{p.x, p.y}] = p.flow;
+        }
+
+        // Inputs, one entry per place they enter. Belts get a rail each; all entries of
+        // a fluid share one.
+        struct Entry {
+            std::string item;
+            bool fluid = false;
+            int connIdx = -1, sx = 0, sy = 0; // the core's first tile
+            bool fromWest = true;
+            double rate = 0.0;
+            int rx = 0, tapY = 0;
+        };
+        std::vector<Entry> ins;
+        std::set<int> dropPanels;
+        std::set<std::pair<int, int>> seenFrom;
         for (size_t ci = 0; ci < tiled.connections.size(); ++ci) {
             const auto& c = tiled.connections[ci];
-            if (!c.external || !isSolidItemId(c.itemId)) continue;
-            if (!seenIn.insert(c.itemId).second) return base; // multiple separate raw belts of same item: skip wrapping
-            int sx = c.from.first, sy = c.from.second;
-            int pi = -1;
-            for (int p : panelIdxs) {
-                const auto& fp = tiled.footprints[p];
-                if (std::abs(fp[0] - sx) + std::abs(fp[1] - sy) <= 2) { pi = p; break; }
+            if (!c.external || !seenFrom.insert(c.from).second) continue;
+            Entry e;
+            e.item = c.itemId;
+            e.fluid = !isSolidItemId(c.itemId);
+            e.connIdx = static_cast<int>(ci);
+            e.sx = c.from.first;
+            e.sy = c.from.second;
+            e.rate = flowAt.count(c.from) ? flowAt[c.from] : 0.0;
+            for (auto at : {std::make_pair(e.sx - 1, e.sy), std::make_pair(e.sx, e.sy + 1)}) {
+                auto p = panelAt.find(at);
+                if (p == panelAt.end()) continue;
+                dropPanels.insert(p->second);
+                occ.erase(at);
+                break;
             }
-            bool westClear = true;
-            for (int x = sx - 1; x >= coreX0; --x) {
-                if (occ.count({x, sy}) && !(pi >= 0 && tiled.footprints[pi][0] == x && tiled.footprints[pi][1] == sy)) {
-                    westClear = false;
-                    break;
-                }
-            }
-            inRails.push_back({c.itemId, static_cast<int>(ci), sx, sy, westClear, pi, 0, 0});
+            ins.push_back(std::move(e));
         }
-        // Collect final solid product exits (deduped by item).
-        struct OutRail { std::string item; int tx, ty; double rate; int ex = 0; };
-        std::vector<OutRail> outRails;
-        std::unordered_set<std::string> prodSet(tiled.products.begin(), tiled.products.end());
-        std::unordered_set<std::string> seenOut;
-        for (const auto& c : tiled.connections) {
-            if (c.external || !isSolidItemId(c.itemId) || !prodSet.count(c.itemId) || c.to.empty()) continue;
-            if (!seenOut.insert(c.itemId).second) continue;
-            int tx = c.to.back().first, ty = c.to.back().second;
-            bool eastClear = true;
-            for (int x = tx + 1; x < coreX1; ++x)
-                if (occ.count({x, ty})) { eastClear = false; break; }
-            if (!eastClear) continue;
-            double rate = 0.0;
-            for (const auto& st : stages) if (st.itemId == c.itemId) rate += st.targetRate;
-            outRails.push_back({c.itemId, tx, ty, rate, 0});
-        }
-        if (inRails.empty() && outRails.empty()) return base;
+        for (auto& e : ins)
+            for (int x = e.sx - 1; x >= coreX0 && e.fromWest; --x) e.fromWest = !occ.count({x, e.sy});
 
-        // Remove old input display panels (we'll place clean North-seam labels inside the tile box).
-        std::set<int> dropPanels;
-        for (const auto& ir : inRails) if (ir.panelIdx >= 0) dropPanels.insert(ir.panelIdx);
+        // Outputs: every solid product on its export belt, every fluid left over.
+        struct Exit { std::string item; bool fluid = false, down = false; int tx = 0, ty = 0; double rate = 0.0; int ex = 0, rowY = 0; };
+        std::vector<Exit> outs;
+        std::set<std::string> solidOut;
+        for (const auto& p : tiled.ports) {
+            if (p.import) continue;
+            Exit x{p.item, p.fluid, p.down, p.x, p.y, p.rate, 0, p.y};
+            if (p.fluid) {
+                auto pl = panelAt.find({p.x, p.y});
+                if (pl != panelAt.end()) { dropPanels.insert(pl->second); occ.erase({p.x, p.y}); }
+            } else {
+                if (!solidOut.insert(p.item).second) continue;
+                x.tx = p.x - 1; // the belt's last tile
+                for (const auto& st : stages) if (st.itemId == p.item) x.rate += st.targetRate;
+                if (2.0 * x.rate > chosenBeltSpeed + 1e-6) return giveUp("product over one lane");
+            }
+            outs.push_back(std::move(x));
+        }
+        for (const auto& item : tiled.products) {
+            if (isSolidItemId(item) ? !solidOut.count(item)
+                                    : std::none_of(outs.begin(), outs.end(), [&](const Exit& x) { return x.item == item; }))
+                return giveUp("no exit for " + item);
+        }
+        if (ins.empty() && outs.empty()) return giveUp("nothing to connect");
+
         if (!dropPanels.empty()) {
             std::vector<BlueprintEntity> keepE;
             std::vector<std::array<int, 4>> keepF;
             for (size_t i = 0; i < tiled.entities.size(); ++i) {
-                if (dropPanels.count(static_cast<int>(i))) {
-                    occ.erase({tiled.footprints[i][0], tiled.footprints[i][1]});
-                    continue;
-                }
-                tiled.entities[i].entity_number = static_cast<int>(keepE.size()) + 1;
+                if (dropPanels.count(static_cast<int>(i))) continue;
                 keepE.push_back(std::move(tiled.entities[i]));
                 keepF.push_back(tiled.footprints[i]);
             }
@@ -534,16 +541,49 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
             tiled.footprints = std::move(keepF);
         }
 
-        // Count bottom-entering inputs to size bottom tap manifold cleanly.
-        int nBottom = 0;
-        for (const auto& ir : inRails) if (!ir.fromWest) ++nBottom;
-        const int tileY0 = coreY0 - 2; // 2 clear rows at North seam for labels + splitter head
-        const int tileY1 = coreY1 + std::max(2, nBottom * 2 + 2);
+        // How many copies a rail supplies. Products are side-loaded onto their rail and fill
+        // one lane only.
+        double copies = 1e9;
+        std::string limitItem;
+        auto limit = [&](double cap, double rate, const std::string& item) {
+            if (rate <= 1e-9 || cap / rate >= copies) return;
+            copies = cap / rate;
+            limitItem = item;
+        };
+        for (const auto& e : ins) if (!e.fluid) limit(chosenBeltSpeed, e.rate, e.item);
+        for (const auto& x : outs) if (!x.fluid) limit(chosenBeltSpeed / 2.0, x.rate, x.item);
+        std::map<std::string, double> fluidIn, fluidOut;
+        for (const auto& e : ins) // the load of a network, not of one entry into it
+            if (e.fluid) fluidIn[e.item] += e.rate;
+        for (const auto& x : outs) if (x.fluid) fluidOut[x.item] += x.rate;
+        const double beltCopies = std::max(1.0, std::floor(std::min(copies, 1e4) + 1e-6));
+        auto pumpFor = [&](double rate) { return selectPumpForRate(rate * beltCopies); };
+        for (const auto* m : {&fluidIn, &fluidOut})
+            for (const auto& [item, rate] : *m) limit(std::min(pumpRateOf(pumpFor(rate)), kPipeCapacity), rate, item);
+
+        if (copies < 1.0 - 1e-6) return giveUp("one copy already needs more than a rail of " + limitItem);
+
+        // Rows below the core for what enters or leaves there. Inputs leftmost first and
+        // exits rightmost first: then no riser crosses a row of its own group.
+        std::vector<Entry*> below;
+        for (auto& e : ins) if (!e.fromWest) below.push_back(&e);
+        std::sort(below.begin(), below.end(), [](const Entry* a, const Entry* b) { return a->sx < b->sx; });
+        std::vector<Exit*> down;
+        for (auto& x : outs) if (x.down) down.push_back(&x);
+        std::sort(down.begin(), down.end(), [](const Exit* a, const Exit* b) { return a->tx > b->tx; });
+        int row = coreY1 + 1;
+        for (auto& e : ins) e.tapY = e.sy;
+        for (auto* e : below) { e->tapY = row; row += 2; }
+        for (auto* x : down) { x->rowY = row; row += 2; }
+        // North seam: labels and splitter heads; with fluids also the inlet pipe and its pump.
+        const int tileY0 = coreY0 - (fluidIn.empty() ? 2 : 3);
+        const int tileY1 = std::max(row + 1, coreY1 + 2) + (fluidOut.empty() ? 0 : 2);
         const int H = tileY1 - tileY0;
 
         int ugMax = 5;
         if (m_fluidPorts.contains("underground_max") && m_fluidPorts["underground_max"].contains(chosenUg))
             ugMax = m_fluidPorts["underground_max"][chosenUg].get<int>();
+        const PipeNames pn = pipesFor(settings.surface);
 
         // Pole parameters for seam-aligned power spine (match finishLayout's pole selection).
         std::string poleName;
@@ -563,59 +603,54 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
         }
         const int poleGap = poleSize + 1; // dedicated seam-pole column just West of coreX0
 
-        auto placeBelt = [&](const std::string& name, int x, int y, int dir, const std::string& ugType = "") {
+        std::set<std::pair<int, int>> pipeTiles; // every pipe-like tile, for the neighbour check
+        for (size_t i = 0; i < tiled.entities.size(); ++i)
+            if (tiled.entities[i].name.find("pipe") != std::string::npos)
+                pipeTiles.insert({tiled.footprints[i][0], tiled.footprints[i][1]});
+        auto place = [&](const std::string& name, int x, int y, int w, int h, int dir, const std::string& ugType = "") -> BlueprintEntity& {
             BlueprintEntity be;
-            be.entity_number = static_cast<int>(tiled.entities.size()) + 1;
             be.name = name;
-            be.x = x + 0.5;
-            be.y = y + 0.5;
+            be.x = x + w / 2.0;
+            be.y = y + h / 2.0;
             be.direction = dir;
             be.undergroundType = ugType;
             tiled.entities.push_back(std::move(be));
-            tiled.footprints.push_back({x, y, 1, 1});
-            occ.insert({x, y});
-        };
-        auto placeSplitter = [&](int x, int y, int dir) {
-            BlueprintEntity be;
-            be.entity_number = static_cast<int>(tiled.entities.size()) + 1;
-            be.name = chosenSpl;
-            be.x = x + 1.0;
-            be.y = y + 0.5;
-            be.direction = dir;
-            tiled.entities.push_back(std::move(be));
-            tiled.footprints.push_back({x, y, 2, 1});
-            occ.insert({x, y});
-            occ.insert({x + 1, y});
+            tiled.footprints.push_back({x, y, w, h});
+            for (int dx = 0; dx < w; ++dx)
+                for (int dy = 0; dy < h; ++dy)
+                    if (!occ.insert({x + dx, y + dy}).second)
+                        why = name + " on a taken tile at " + std::to_string(x + dx) + ", " + std::to_string(y + dy);
+            if (name == pn.pipe || name == pn.toGround) pipeTiles.insert({x, y});
+            return tiled.entities.back();
         };
         auto placePanel = [&](int x, int y, const std::string& text, const std::string& itemId) {
             if (occ.count({x, y})) return;
-            BlueprintEntity lbl;
-            lbl.entity_number = static_cast<int>(tiled.entities.size()) + 1;
-            lbl.name = "display-panel";
-            lbl.x = x + 0.5;
-            lbl.y = y + 0.5;
-            lbl.direction = Direction::North;
+            BlueprintEntity& lbl = place("display-panel", x, y, 1, 1, Direction::North);
             lbl.text = text;
             size_t dash = itemId.find('-');
             lbl.iconName = dash != std::string::npos ? itemId.substr(dash + 1) : itemId;
             lbl.iconType = isSolidItemId(itemId) ? "item" : "fluid";
-            tiled.entities.push_back(std::move(lbl));
-            tiled.footprints.push_back({x, y, 1, 1});
-            occ.insert({x, y});
+        };
+        auto outText = [&](const std::string& item, double rate) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(item).c_str(), rate);
+            return std::string(buf);
         };
 
-        // Reserve rail columns (each West input rail is 3 tiles wide: rx, rx+1, rx+2).
+        // Reserve rail columns: belts 3 tiles each (rail, splitter, gap), pipes 2, further out.
         const int poleX = coreX0 - poleGap;
-        const int nIn = static_cast<int>(inRails.size());
         std::set<int> railCols;
-        for (int i = 0; i < nIn; ++i) {
-            inRails[i].rx = poleX - 2 - 3 * (nIn - i);
-            railCols.insert(inRails[i].rx);
-        }
-        int bIdx = 0;
-        for (auto& ir : inRails) {
-            ir.tapY = ir.fromWest ? ir.sy : (coreY1 + 1 + 2 * bIdx++);
-        }
+        std::set<std::pair<int, int>> splitterTiles; // of rails still to come
+        int west = poleX - 2;
+        std::vector<Entry*> beltIns;
+        for (auto& e : ins) if (!e.fluid) beltIns.push_back(&e);
+        for (size_t i = beltIns.size(); i-- > 0;) { west -= 3; beltIns[i]->rx = west; railCols.insert(west); }
+        std::map<std::string, int> fluidInX, fluidOutX;
+        for (const auto& [item, rate] : fluidIn) { west -= 2; fluidInX[item] = west; }
+        int east = coreX1;
+        std::set<int> outCols;
+        for (auto& x : outs) if (!x.fluid) { east += 2; x.ex = east; outCols.insert(east); }
+        for (const auto& [item, rate] : fluidOut) { east += 2; fluidOutX[item] = east; }
 
         // Place seam-aligned electric pole spine along poleX (top seam, bottom seam, and intermediate).
         if (!poleName.empty() && poleWire >= 3.0) {
@@ -624,118 +659,255 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
             for (int y = tileY0; y < tileY1 - poleSize; y += stepY) poleYs.push_back(y);
             if (poleYs.empty() || poleYs.back() != tileY1 - poleSize) poleYs.push_back(tileY1 - poleSize);
             for (int py : poleYs) {
-                bool free = true;
+                bool isFree = true;
                 for (int dx = 0; dx < poleSize; ++dx)
                     for (int dy = 0; dy < poleSize; ++dy)
-                        if (occ.count({poleX + dx, py + dy})) free = false;
-                if (!free) continue;
-                BlueprintEntity pe;
-                pe.entity_number = static_cast<int>(tiled.entities.size()) + 1;
-                pe.name = poleName;
-                pe.x = poleX + poleSize / 2.0;
-                pe.y = py + poleSize / 2.0;
-                pe.direction = Direction::North;
-                tiled.entities.push_back(std::move(pe));
-                tiled.footprints.push_back({poleX, py, poleSize, poleSize});
-                for (int dx = 0; dx < poleSize; ++dx)
-                    for (int dy = 0; dy < poleSize; ++dy) occ.insert({poleX + dx, py + dy});
+                        if (occ.count({poleX + dx, py + dy})) isFree = false;
+                if (isFree) place(poleName, poleX, py, poleSize, poleSize, Direction::North);
             }
         }
 
         // Helper: lay straight East belt from x0..x1 at row y, hopping underground over occupied tiles.
         auto layEastHop = [&](int x0, int x1, int y) -> bool {
             for (int x = x0; x <= x1; ++x) {
-                if (!occ.count({x, y}) && !railCols.count(x)) {
-                    placeBelt(chosenBelt, x, y, Direction::East);
+                auto blocked = [&](int c) { return occ.count({c, y}) || railCols.count(c) || splitterTiles.count({c, y}); };
+                if (!blocked(x)) {
+                    place(chosenBelt, x, y, 1, 1, Direction::East);
                 } else {
                     int inX = x - 1;
                     int outX = x + 1;
-                    while (outX <= x1 && (occ.count({outX, y}) || railCols.count(outX))) ++outX;
+                    while (outX <= x1 && blocked(outX)) ++outX;
                     if (inX < x0 || outX > x1 || outX - inX > ugMax) return false;
                     for (size_t i = tiled.entities.size(); i-- > 0;) {
                         if (tiled.footprints[i][0] == inX && tiled.footprints[i][1] == y) {
+                            if (tiled.entities[i].name != chosenBelt) return false; // no tile between two hops
                             tiled.entities[i].name = chosenUg;
                             tiled.entities[i].undergroundType = "input";
                             tiled.entities[i].direction = Direction::East;
                             break;
                         }
                     }
-                    placeBelt(chosenUg, outX, y, Direction::East, "output");
+                    place(chosenUg, outX, y, 1, 1, Direction::East, "output");
                     x = outX;
                 }
             }
             return true;
         };
-
-        // Build West pass-through input rails + splitter taps.
-        for (const auto& ir : inRails) {
-            const int rx = ir.rx;
-            const int splY = ir.tapY - 1;
-            if (splY < tileY0 || splY + 1 >= tileY1) return base;
+        // Helper: lay a belt North from y0 up to y1, hopping underground over occupied tiles.
+        // Both ends stay plain belt: the first is fed from the side.
+        auto layNorthHop = [&](int x, int y0, int y1) -> bool {
+            for (int y = y0; y >= y1; --y) {
+                if (occ.count({x, y})) return false;
+                if (y == y1 || !occ.count({x, y - 1})) {
+                    place(chosenBelt, x, y, 1, 1, Direction::North);
+                    continue;
+                }
+                if (y == y0) return false;
+                int o = y - 1;
+                while (o >= y1 && occ.count({x, o})) --o;
+                if (o < y1 || y - o > ugMax) return false;
+                place(chosenUg, x, y, 1, 1, Direction::North, "input");
+                place(chosenUg, x, o, 1, 1, Direction::North, "output");
+                y = o;
+            }
+            return true;
+        };
+        // Helper: pipe from a to b (a < b) along a row or column, underground pair after
+        // pair: open only at its two ends, passing under whatever else is there.
+        constexpr int kShortRun = 24;
+        auto layPipeRun = [&](bool horizontal, int fixed, int a, int b, const std::string& pump) -> bool {
+            auto taken = [&](int v) { return occ.count(horizontal ? std::make_pair(v, fixed) : std::make_pair(fixed, v)) > 0; };
+            struct Piece { int at, len; bool pump; };
+            std::vector<Piece> pieces;
+            // Fewest pairs covering s..e; false when no chain of free tiles does.
+            auto cover = [&](int s, int e, bool keep) -> bool {
+                const int n = e - s + 1;
+                if (n < 2) return n == 0;
+                std::vector<int> cost(n + 1, INT_MAX), from(n + 1, -1); // cost[k]: pairs that cover the first k tiles
+                cost[0] = 0;
+                for (int k = 0; k < n; ++k) {
+                    if (cost[k] == INT_MAX || taken(s + k)) continue;
+                    for (int q = k + 1; q < n && q - k <= pn.toGroundMax; ++q)
+                        if (!taken(s + q) && cost[k] + 1 < cost[q + 1]) { cost[q + 1] = cost[k] + 1; from[q + 1] = k; }
+                }
+                if (cost[n] == INT_MAX) return false;
+                for (int k = n; k > 0 && keep; k = from[k]) pieces.push_back({s + from[k], k - from[k], false});
+                return true;
+            };
+            int s = a;
+            if (horizontal && pumpRuns && b - a + 1 > kShortRun) {
+                // One pump beside each end, so neither the rail nor the core has to carry the
+                // run in its own network, and more in between on a very long one.
+                auto pumpIn = [&](int first, int last) { // the first place from `first` towards `last`
+                    const int step = first <= last ? 1 : -1;
+                    for (int p = first; p != last + step; p += step) {
+                        if (p < s + 2 || p + 1 > b - 2 || taken(p) || taken(p + 1) || !cover(s, p - 1, false)) continue;
+                        cover(s, p - 1, true);
+                        pieces.push_back({p, 2, true});
+                        s = p + 2;
+                        return true;
+                    }
+                    return false;
+                };
+                if (!pumpIn(a + 2, a + 200)) return false;
+                while (b - s > 240)
+                    if (!pumpIn(s + 200, s + 40)) return false;
+                pumpIn(b - 3, std::max(s + 2, b - kShortRun)); // short of it the last stretch counts to the core
+            }
+            if (!cover(s, b, true)) return false;
+            for (const auto& p : pieces) {
+                if (p.pump) { place(pump, p.at, fixed, 2, 1, Direction::East); continue; }
+                for (auto [v, first] : {std::make_pair(p.at, true), std::make_pair(p.at + p.len - 1, false)})
+                    place(pn.toGround, horizontal ? v : fixed, horizontal ? fixed : v, 1, 1,
+                          horizontal ? (first ? Direction::West : Direction::East) : (first ? Direction::North : Direction::South));
+            }
+            return true;
+        };
+        std::vector<std::pair<int, int>> elbows; // plain pipes that turn a run: only their own run may touch them
+        auto layRail = [&](int x, const std::string& pump, int pumpY) {
             for (int y = tileY0; y < tileY1; ++y) {
-                if (y == splY) placeSplitter(rx, y, Direction::South);
-                else placeBelt(chosenBelt, rx, y, Direction::South);
+                if (y == pumpY) { place(pump, x, y, 1, 2, Direction::South); ++y; }
+                else place(pn.pipe, x, y, 1, 1, Direction::North);
+            }
+        };
+
+        // West belt rails + splitter taps.
+        for (const auto* e : beltIns) {
+            splitterTiles.insert({e->rx + 1, e->tapY - 1});
+            splitterTiles.insert({e->rx + 1, e->tapY});
+        }
+        for (const auto* e : beltIns) {
+            const int rx = e->rx;
+            const int splY = e->tapY - 1;
+            if (splY < tileY0 || splY + 1 >= tileY1) return giveUp("no row for a splitter");
+            for (int y = tileY0; y < tileY1; ++y) {
+                if (y == splY) place(chosenSpl, rx, y, 2, 1, Direction::South);
+                else place(chosenBelt, rx, y, 1, 1, Direction::South);
             }
             // North seam label inside tile box
-            placePanel(rx + 1, tileY0, "IN: " + getItemName(ir.item), ir.item);
+            placePanel(rx + 1, tileY0, "IN: " + getItemName(e->item), e->item);
             // Tap right output of splitter (rx+1, tapY) moving East to core input
-            placeBelt(chosenBelt, rx + 1, ir.tapY, Direction::East);
-            if (ir.fromWest) {
-                if (rx + 2 <= ir.sx - 1 && !layEastHop(rx + 2, ir.sx - 1, ir.tapY)) return base;
-            } else {
-                // Bottom-entering input: run East to ir.sx - 1 along ir.tapY, then turn North into (ir.sx, ir.sy).
-                if (rx + 2 <= ir.sx - 1 && !layEastHop(rx + 2, ir.sx - 1, ir.tapY)) return base;
-                for (int y = ir.tapY; y > ir.sy; --y) {
-                    if (occ.count({ir.sx, y})) return base;
-                    placeBelt(chosenBelt, ir.sx, y, Direction::North);
-                }
-            }
-            tiled.connections[ir.connIdx].from = {rx, tileY0};
+            place(chosenBelt, rx + 1, e->tapY, 1, 1, Direction::East);
+            if (rx + 2 <= e->sx - 1 && !layEastHop(rx + 2, e->sx - 1, e->tapY)) return giveUp("belt tap blocked");
+            // Entering from below: turn North into the core's first tile.
+            if (!e->fromWest && !layNorthHop(e->sx, e->tapY, e->sy + 1)) return giveUp("belt riser blocked");
+            tiled.connections[e->connIdx].from = {rx, tileY0};
         }
 
-        // Build East pass-through output collector rails.
-        std::set<int> outCols;
-        for (size_t j = 0; j < outRails.size(); ++j) {
-            outRails[j].ex = coreX1 + 2 + 2 * static_cast<int>(j);
-            outCols.insert(outRails[j].ex);
-        }
-        railCols = outCols; // reuse layEastHop against inner output rails
-        for (const auto& orl : outRails) {
-            for (int y = tileY0; y < tileY1; ++y)
-                placeBelt(chosenBelt, orl.ex, y, Direction::South);
-            // Ensure core's exit belt faces East, then extend straight East to (ex - 1, ty).
+        // East belt rails: extend each export belt straight East, side-loading its rail.
+        railCols = outCols;
+        splitterTiles.clear();
+        for (const auto& x : outs) {
+            if (x.fluid) continue;
+            for (int y = tileY0; y < tileY1; ++y) place(chosenBelt, x.ex, y, 1, 1, Direction::South);
             for (size_t i = 0; i < tiled.footprints.size(); ++i) {
-                if (tiled.footprints[i][0] == orl.tx && tiled.footprints[i][1] == orl.ty &&
+                if (tiled.footprints[i][0] == x.tx && tiled.footprints[i][1] == x.ty &&
                     tiled.entities[i].name.find("transport-belt") != std::string::npos) {
                     tiled.entities[i].direction = Direction::East;
                     break;
                 }
             }
-            if (orl.tx + 1 <= orl.ex - 1 && !layEastHop(orl.tx + 1, orl.ex - 1, orl.ty)) return base;
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "OUT: %s %.1f/s", getItemName(orl.item).c_str(), orl.rate);
-            placePanel(orl.ex + 1, tileY1 - 1, buf, orl.item);
+            if (x.tx + 1 <= x.ex - 1 && !layEastHop(x.tx + 1, x.ex - 1, x.ty)) return giveUp("product belt blocked");
+            placePanel(x.ex + 1, tileY1 - 1, outText(x.item, x.rate), x.item);
         }
+
+        // Pipe rails, all placed before any tap so the taps pass under them.
+        for (const auto& [item, x] : fluidInX) {
+            layRail(x, pumpFor(fluidIn[item]), tileY0 + 1);
+            placePanel(x + 1, tileY0, "IN: " + getItemName(item), item);
+        }
+        for (const auto& [item, x] : fluidOutX) {
+            layRail(x, pumpFor(fluidOut[item]), tileY1 - 3);
+            placePanel(x + 1, tileY1 - 1, outText(item, fluidOut[item]), item);
+        }
+        for (const auto& e : ins) {
+            if (!e.fluid) continue;
+            if (e.tapY < tileY0 + 3) return giveUp("fluid enters beside the pump");
+            if (!layPipeRun(true, e.tapY, fluidInX[e.item] + 1, e.sx - 1, selectPumpForRate(e.rate))) return giveUp("pipe tap blocked");
+            if (!e.fromWest) {
+                place(pn.pipe, e.sx, e.tapY, 1, 1, Direction::North);
+                elbows.push_back({e.sx, e.tapY});
+                if (!layPipeRun(false, e.sx, e.sy + 1, e.tapY - 1, "")) return giveUp("pipe riser blocked");
+            }
+            tiled.connections[e.connIdx].from = {fluidInX[e.item], tileY0};
+        }
+        for (const auto& x : outs) {
+            if (!x.fluid) continue;
+            int startX = x.tx;
+            if (x.down) {
+                if (!layPipeRun(false, x.tx, x.ty, x.rowY - 1, "")) return giveUp("drain riser blocked");
+                place(pn.pipe, x.tx, x.rowY, 1, 1, Direction::North);
+                elbows.push_back({x.tx, x.rowY});
+                ++startX;
+            }
+            if (!layPipeRun(true, x.rowY, startX, fluidOutX[x.item] - 1, selectPumpForRate(x.rate))) return giveUp("drain blocked");
+        }
+        for (const auto& [item, x] : fluidOutX) { // where the fluid leaves, instead of its producers' ports
+            auto& cs = tiled.connections;
+            cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const LayoutConnection& c) {
+                return !c.external && c.itemId == item && c.to.empty(); }), cs.end());
+            LayoutConnection c;
+            c.itemId = item;
+            c.from = {x, tileY1 - 1};
+            cs.push_back(std::move(c));
+        }
+        // A plain pipe joins every pipe beside it: an elbow may touch its run's two only.
+        for (const auto& [x, y] : elbows)
+            if (pipeTiles.count({x - 1, y}) + pipeTiles.count({x + 1, y}) + pipeTiles.count({x, y - 1}) + pipeTiles.count({x, y + 1}) != 2)
+                return giveUp("pipe elbow touches another pipe");
+        if (!why.empty()) return giveUp(why);
 
         int finalX0 = 0, finalY0 = 0, finalX1 = 0, finalY1 = 0;
         computeBounds(tiled, finalX0, finalY0, finalX1, finalY1);
+        tiled.ports.clear();
         tiled.tileW = finalX1 - finalX0;
         tiled.tileH = H;
-        finishLayout(tiled, hs);
-        if (tiled.overlaps > 0 || !analyzeLoad(tiled, stages, *this).unreached.empty())
-            return base;
+        GlobalSettings upright = hs;
+        upright.rotation = 0;
+        LayoutInfo check = tiled;
+        finishLayout(check, upright);
+        if (check.overlaps > 0) return giveUp("overlap");
+        computeBounds(check, finalX0, finalY0, finalX1, finalY1);
+        if (finalY0 < tileY0 || finalY1 > tileY1) return giveUp("a pole stands outside the tile");
+        const LoadReport rep = analyzeLoad(check, stages, *this);
+        if (!rep.unreached.empty()) return giveUp("a rail does not arrive");
+        // One more tile: the next copy's inlet pipe belongs to this copy's network.
+        if ((!fluidIn.empty() || !fluidOut.empty()) && rep.maxPipeExtent + 1 > 320)
+            return giveUp("pipe network too long: " + std::to_string(rep.maxPipeExtent));
+        const int tileW = finalX1 - finalX0; // poles may have widened it
+        if (tileW == tiled.tileW && hs.rotation % 4 == 0) {
+            tiled = std::move(check);
+        } else {
+            tiled.tileW = tileW;
+            finishLayout(tiled, hs);
+        }
 
-        double peakIO = std::max(0.01, std::max(peakSolidRate, peakSingleLaneOut));
-        int maxRepeat = std::max(1, static_cast<int>(std::floor(chosenBeltSpeed / peakIO)));
+        const int maxRepeat = std::max(1, static_cast<int>(std::floor(copies + 1e-6)));
         tiled.layoutFallback = false;
-        tiled.layoutBadge = prefix + " · Tileable H=" + std::to_string(H) + " · max " +
-                            std::to_string(maxRepeat) + "× · " + chosenBelt;
+        tiled.layoutBadge = prefix + " · Tileable H=" + std::to_string(H) + " · max " + std::to_string(maxRepeat) +
+                            "×" + (limitItem.empty() ? "" : " (" + getItemName(limitItem) + ")") + " · " + chosenBelt;
         return tiled;
     };
 
+    auto tryWrapVerticalTileable = [&](const LayoutInfo& base, const std::string& prefix) -> LayoutInfo {
+        LayoutInfo tiled = wrapTileable(base, prefix, false);
+        return tiled.tileH > 0 ? tiled : wrapTileable(base, prefix, true);
+    };
+
     auto buildSingleLine = [&]() -> LayoutInfo {
-        LayoutInfo info = generateLayout(stages, machineSelections, hs, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, nullptr);
-        if (!info.error.empty() || info.overlaps > 0 || !analyzeLoad(info, stages, *this).unreached.empty()) {
+        // Products leave on one belt at the right edge, where a rail can pick them up.
+        StripIO io;
+        io.wholeLine = true;
+        for (const auto& item : lineProducts(stages)) {
+            double rate = 0.0;
+            for (const auto& st : stages) if (st.itemId == item) rate += st.targetRate;
+            if (isSolidItemId(item) && 2.0 * rate <= chosenBeltSpeed + 1e-6) io.exports.insert(item); // one lane of it
+        }
+        auto broken = [&](const LayoutInfo& l) {
+            return !l.error.empty() || l.overlaps > 0 || !analyzeLoad(l, stages, *this).unreached.empty();
+        };
+        LayoutInfo info = generateLayout(stages, machineSelections, hs, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, &io);
+        if (broken(info)) {
             GlobalSettings fb = settings;
             fb.layoutMode = 2;
             info = layoutBest(stages, machineSelections, fb, nullptr, true);
@@ -842,7 +1014,11 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                     GlobalSettings ms = hs;
                     ms.maxColumnHeight = maxH;
                     MacroVariant mv;
-                    mv.layout = generateLayout(macros[mi].stages, machineSelections, ms, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, nullptr);
+                    StripIO io;
+                    io.wholeLine = true;
+                    for (const auto& st : macros[mi].stages)
+                        if (needExport.count(st.itemId) && isSolidItemId(st.itemId)) io.exports.insert(st.itemId);
+                    mv.layout = generateLayout(macros[mi].stages, machineSelections, ms, /*useChains=*/true, /*busPitch=*/2, /*finish=*/false, &io);
                     if (!mv.layout.error.empty() || mv.layout.overlaps > 0) continue;
                     if (!sealMacroVariant(mv, macros[mi].stages, modOfItem, needExport, static_cast<int>(mi), chosenBelt)) continue;
                     vars.push_back(std::move(mv));
@@ -1107,6 +1283,14 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
                                     c.external = false;
                                 combined.connections.push_back(std::move(c));
                             }
+                            for (const auto& ep : mv.exports) // the line's products: where they leave
+                                if (std::find(combined.products.begin(), combined.products.end(), ep.item) != combined.products.end()) {
+                                    LayoutPort port;
+                                    port.item = ep.item;
+                                    port.x = ep.x + macros[mi].ox + 1;
+                                    port.y = ep.y + macros[mi].oy;
+                                    combined.ports.push_back(port);
+                                }
                             for (auto mg : mv.layout.merges) {
                                 mg.tile.first += macros[mi].ox;
                                 mg.tile.second += macros[mi].oy;

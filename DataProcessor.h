@@ -242,6 +242,8 @@ struct LayoutPort {
     bool import = false;
     int x = 0, y = 0;
     std::string belt, underground; // the row's belt tier (belts)
+    bool down = false;             // the exit is on the bottom edge, not the right one
+    double rate = 0.0;             // fluid exits: items/s that must leave
 };
 
 // Fold: what one strip receives from earlier strips and hands to later ones.
@@ -254,6 +256,9 @@ struct StripIO {
     // Items/s an export belt must carry beyond the strip's own output: one part of a
     // stage split by machine count leaves on the belt the other parts merge onto.
     std::unordered_map<std::string, double> exportRate;
+    // Mode 5: not a strip but a whole line (or macro) whose exports leave on one belt at
+    // the right edge; unflared fluid exits are listed in LayoutInfo::ports as well.
+    bool wholeLine = false;
 };
 
 // Train stations (GlobalSettings::trainStations): one wagon group per input
@@ -278,7 +283,7 @@ struct LayoutInfo {
     std::vector<std::string> unpipedRecipes; // stages whose fluids were left for the player
     int overlaps = 0; // tiles claimed twice (should always be 0)
     std::vector<std::array<int, 4>> footprints; // per entity: tile x, y, w, h
-    std::vector<LayoutPort> ports;               // fold strips only
+    std::vector<LayoutPort> ports;               // fold strips and mode 5 only
     std::vector<std::array<int, 4>> stageSpans;  // per block, left to right: stage index, zone x0, x1, height
     std::vector<StationFeed> stationFeeds;       // train stations only
     std::vector<std::string> products;           // stage items no other stage uses (what the line delivers)

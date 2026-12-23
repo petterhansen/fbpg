@@ -1588,7 +1588,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             b.zoneStart = b.x0;
         }
         // Track 2: Skyline vertical stacking of short single-input solid stages above the previous short stage.
-        if (settings.layoutMode >= 1 && !io && bi > 0 && !b.southSide && !b.chainPrev && !b.chainNext &&
+        if (settings.layoutMode >= 1 && (!io || io->wholeLine) && bi > 0 && !b.southSide && !b.chainPrev && !b.chainNext &&
             !settings.noStack.count(b.stage->itemId) &&
             !b.mirror && !b.pairedWithPrev && b.fluidPorts.empty() && b.mixedCount() == 0 &&
             b.groups.size() == 1 && b.solidOutput) {
@@ -2975,6 +2975,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
     if (!flareName.empty()) {
         auto plan = [&](int r) {
             const Row& row = rows[r];
+            // Never what the line is built to make.
+            if (std::find(info.products.begin(), info.products.end(), row.item) != info.products.end()) return false;
             auto it = voidRecipes.find(row.item);
             if (it == voidRecipes.end() || !it->second->contains("in")) return false;
             auto num = [](const json& j, double d) { return j.is_number() ? j.get<double>() : d; };
@@ -3048,8 +3050,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             conn.itemId = row.item;
             conn.from = {row.start, row.lineTop};
             auto fl = flares.find(r);
-            if (fl == flares.end()) addLabel(row.item, row.rate, row.start, busBottom + 1, " out");
-            else {
+            if (fl == flares.end()) {
+                addLabel(row.item, row.rate, row.start, busBottom + 1, " out");
+                if (io && io->wholeLine) info.ports.push_back({row.item, true, false, row.start, busBottom + 1, "", "", true, row.rate});
+            } else {
                 const Flares& f = fl->second;
                 undergroundRun(false, row.start, busBottom + 1, f.start - 1);
                 for (int i = 0; i < f.n; ++i) {
@@ -3156,7 +3160,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 // facing north: its one connection is the lower right tile's south side
                 add(flareName, x + 1.0, rowY(r) - 1.0, Direction::North, x, rowY(r) - 2, 2, 2);
             }
-        } else if (row.drain) addLabel(row.item, row.rate, end + 1, rowY(r), " out");
+        } else if (row.drain) {
+            addLabel(row.item, row.rate, end + 1, rowY(r), " out");
+            if (io && io->wholeLine) info.ports.push_back({row.item, true, false, end + 1, rowY(r), "", "", false, row.rate});
+        }
         info.connections.push_back(conn);
     }
 
@@ -3322,6 +3329,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         if (row.exportRight) info.ports.push_back({row.item, false, false, rightEdge + 1, rowY(r), tier.belt, tier.underground});
         else if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
+        if (row.exportRight && io->wholeLine) conn.to.push_back({rightEdge, rowY(r)});
         if (!row.mixed) {
             rowConns[r].push_back(static_cast<int>(info.connections.size()));
             info.connections.push_back(conn);
@@ -3894,6 +3902,7 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 std::swap(rc.w, rc.h);
                 rc.x = nx; rc.y = ny;
             }
+            std::swap(info.tileW, info.tileH);
             for (auto& c : info.connections) {
                 c.from = {-c.from.second - 1, c.from.first};
                 for (auto& t : c.to) t = {-t.second - 1, t.first};

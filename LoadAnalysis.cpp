@@ -1,4 +1,5 @@
 #include "LoadAnalysis.h"
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <tuple>
@@ -552,9 +553,14 @@ LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionSta
         }
     }
     {
-        std::unordered_set<int> roots;
-        for (Key t : piped) roots.insert(uf.find(tnode(t)));
-        rep.pipeSegments = static_cast<int>(roots.size());
+        std::unordered_map<int, std::array<int, 4>> box; // network -> x0, y0, x1, y1
+        for (Key t : piped) {
+            auto [it, first] = box.try_emplace(uf.find(tnode(t)), std::array<int, 4>{kx(t), ky(t), kx(t), ky(t)});
+            auto& b = it->second;
+            b = {std::min(b[0], kx(t)), std::min(b[1], ky(t)), std::max(b[2], kx(t)), std::max(b[3], ky(t))};
+            rep.maxPipeExtent = std::max({rep.maxPipeExtent, b[2] - b[0] + 1, b[3] - b[1] + 1});
+        }
+        rep.pipeSegments = static_cast<int>(box.size());
     }
     // Pumps pass fluid on: join what is behind to what is in front.
     std::unordered_map<int, Key> pumpBack; // pump entity -> tile behind it

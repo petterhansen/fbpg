@@ -25,7 +25,8 @@ QT_BIN = os.environ.get("FBPG_QT_BIN", r"C:\Users\s3dfe_tfsli9q\6.10.3\msvc2022_
 FACTORIO = os.environ.get("FBPG_FACTORIO", r"E:\SteamLibrary\steamapps\common\Factorio\bin\x64\factorio.exe")
 USER_MODS = os.path.join(os.environ.get("APPDATA", ""), "Factorio", "mods")
 HERE = os.path.join(ROOT, "tools", "ingame")
-RUN = os.path.join(HERE, "run")
+# FBPG_INGAME_RUN: another folder, so several tests can run side by side.
+RUN = os.environ.get("FBPG_INGAME_RUN") or os.path.join(HERE, "run")
 MODS = os.path.join(RUN, "mods")
 TEST_MOD = os.path.join(HERE, "fbpg-test")
 ROOT_MODS = ["space-exploration", "Krastorio2"]
@@ -52,8 +53,14 @@ def strip(i):
     return i
 
 
-def make_job(rec, warmup, measure):
-    bp = json.loads(zlib.decompress(base64.b64decode(rec["bp"][1:])))["blueprint"]
+def make_job(rec, warmup, measure, copies=1):
+    data = json.loads(zlib.decompress(base64.b64decode(rec["bp"][1:])))
+    bp = data["blueprint"]
+    # Built by position, not on the tile grid, which would move it off the cleared area.
+    grid = bp.pop("snap-to-grid", None)
+    bp.pop("absolute-snapping", None)
+    if copies > 1 and not grid: raise SystemExit(f"{rec['target']}: not a tileable blueprint, cannot stack {copies} copies")
+    code = "0" + base64.b64encode(zlib.compress(json.dumps(data, separators=(",", ":")).encode(), 9)).decode()
     ents = bp["entities"]
     xs = [e["position"]["x"] for e in ents]; ys = [e["position"]["y"] for e in ents]
     # Anchors to find the blueprint after building: machines first, then the rest, spread out.
@@ -64,10 +71,12 @@ def make_job(rec, warmup, measure):
                 "x": c["from"][0], "y": c["from"][1]} for c in rec["connections"]
                if c["external"] and (c["to"] or not c["item"].startswith("fluid-"))]
     # A fluid connection that feeds nothing is a drain (the target, a by-product).
-    drains = [{"name": strip(c["item"]), "x": c["from"][0], "y": c["from"][1]}
+    # In a stack they leave below the last copy.
+    drains = [{"name": strip(c["item"]), "x": c["from"][0], "y": c["from"][1] + (copies - 1) * (grid["y"] if grid else 0)}
               for c in rec["connections"] if c["item"].startswith("fluid-") and not c["to"]]
-    return {"bp": rec["bp"], "target": strip(rec["target"]), "planned": PLANNED_RATE,
-            "bbox": [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))],
+    return {"bp": code, "target": strip(rec["target"]), "planned": rec.get("rate", PLANNED_RATE) * copies,
+            "copies": copies, "tile_h": grid["y"] if grid else 0,
+            "bbox": [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys)) + (copies - 1) * (grid["y"] if grid else 0)],
             "anchors": anchors, "sources": sources, "drains": drains, "warmup": int(warmup * 60), "measure": int(measure * 60),
             "entity_count": len(ents), "names": {e["name"]: True for e in ents}}
 
@@ -248,9 +257,10 @@ def report(target, mode, fold, rec, job, r):
     if pw["poles"] == 0: problems.append("no electric poles")
     for s in r["sources"]:
         lines.append(f"  source {s['item']} at ({s['pos']['x']}, {s['pos']['y']}): {s['how']}")
+        if s["how"].startswith("MISSING"): problems.append(f"source {s['item']}: {s['how']}")
     for d in r.get("drains", []):
         lines.append(f"  drain {d['fluid']} at ({d['pos']['x']}, {d['pos']['y']}): {d['how']}")
-        if s["how"].startswith("MISSING"): problems.append(f"source {s['item']}: {s['how']}")
+        if d["how"].startswith("MISSING"): problems.append(f"drain {d['fluid']}: {d['how']}")
     if r.get("sink_totals"):
         lines.append("  drained at belt ends: " + ", ".join(f"{k} {v}" for k, v in r["sink_totals"].items()))
     # Per recipe: planned load vs measured utilization, main non-working states.
@@ -263,6 +273,7 @@ def report(target, mode, fold, rec, job, r):
         n = len(ms)
         got = sum(x.get("utilization", 0) for x in ms) / n
         plan = load.get(rid, load.get(rid + "-alt"))
+        if plan is not None: plan *= job["copies"]
         pl = (plan / n) if plan is not None else None
         states = {}
         for x in ms:
@@ -278,10 +289,10 @@ def report(target, mode, fold, rec, job, r):
     # Machines well below plan: what their inserters spend the time doing.
     inside = lambda p, bx: bx and bx[0]["x"] <= p["x"] <= bx[1]["x"] and bx[0]["y"] <= p["y"] <= bx[1]["y"]
     slow = sorted((mr for mr in r["machine_report"] if mr.get("box") and mr.get("utilization", 1) < 0.9 * min(
-        (load.get(mr.get("recipe") or "", 0) / max(1, len(by.get(mr.get("recipe") or "", [1])))) or 0, 1.0)),
+        (load.get(mr.get("recipe") or "", 0) * job["copies"] / max(1, len(by.get(mr.get("recipe") or "", [1])))) or 0, 1.0)),
         key=lambda mr: mr.get("utilization", 0))[:4]
     for mr in slow:
-        lines.append(f"  inserters of {mr['recipe']} at ({mr['pos']['x']}, {mr['pos']['y']}), working {100 * mr.get('utilization', 0):.0f}%:")
+        lines.append(f"  inserters of {mr.get('recipe') or mr['name']} at ({mr['pos']['x']}, {mr['pos']['y']}), working {100 * mr.get('utilization', 0):.0f}%:")
         for ir in r.get("inserter_report", []):
             role = "in " if inside(ir["drop"], mr["box"]) else "out" if inside(ir["pickup"], mr["box"]) else None
             if not role: continue
@@ -293,7 +304,7 @@ def report(target, mode, fold, rec, job, r):
         s = mr["status"]; tot = sum(s.values()) or 1
         starve = sum(v for k, v in s.items() if "shortage" in k or k == "no_ingredients" or k == "no_input_fluid")
         if mr.get("utilization", 0) < 0.05 and starve / tot > 0.9:
-            e = stuck.setdefault(mr["recipe"], [0, mr["pos"], set()])
+            e = stuck.setdefault(mr.get("recipe") or mr["name"] + " (no recipe yet)", [0, mr["pos"], set()])
             e[0] += 1
             if isinstance(mr.get("short"), list): e[2].update(mr["short"])
     if stuck:
@@ -305,7 +316,7 @@ def report(target, mode, fold, rec, job, r):
     for mr in r["machine_report"]:  # fluid-starved machines: what each fluid box is hooked to
         if not isinstance(mr.get("boxes"), list) or shown >= 6: continue
         shown += 1
-        lines.append(f"  fluid boxes of {mr['recipe']} ({mr['name']}) at ({mr['pos']['x']}, {mr['pos']['y']}), lacks {mr.get('short')}:")
+        lines.append(f"  fluid boxes of {mr.get('recipe') or '(no recipe)'} ({mr['name']}) at ({mr['pos']['x']}, {mr['pos']['y']}), lacks {mr.get('short')}:")
         for b in mr["boxes"]:
             conns = ", ".join(f"({c['at']['x']}, {c['at']['y']})->{c.get('to') or '-'}" for c in (b.get("conns") or []))
             lines.append(f"    {b.get('filter') or b.get('fluid') or '?'}: {b.get('amount', 0):.0f} [{conns}]")
@@ -353,6 +364,8 @@ def main():
     ap.add_argument("--user-mods", action="store_true",
                     help="also load every mod enabled in the user's mod-list.json (data.json may need them)")
     ap.add_argument("--max-entities", type=int, default=60000, help="--sample: skip layouts bigger than this")
+    ap.add_argument("--copies", type=int, default=1,
+                    help="mode 5: stack this many copies of a tileable blueprint and expect that many times the rate")
     ap.add_argument("--json", help="write all raw results here")
     a = ap.parse_args()
     if a.user_mods:
@@ -376,7 +389,7 @@ def main():
             if n > a.max_entities:
                 print(f"== {t}: skipped, {n} entities > --max-entities {a.max_entities}"); continue
             sampled += 1
-        job = make_job(rec, a.warmup, a.measure)
+        job = make_job(rec, a.warmup, a.measure, a.copies)
         job["inserter_bonus"] = a.inserter_bonus
         if a.inserter_research is not None: job["inserter_research"] = a.inserter_research
         r = run_game(job, a.extra_mod)

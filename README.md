@@ -174,6 +174,9 @@ $env:FBPG_BEACONS="1"; python tools/run_checks.py --quick --modes 4
 # about 300 machines), instead of 1/s each
 python tools/run_checks.py --realistic --modes "0 1 2 4"
 
+# Mode 5: stack two copies of each tileable blueprint (or "max", as many as the badge says) and check them
+$env:FBPG_MODE="5"; .\build\Release\layout_check.exe item-concrete | python tools/stack_copies.py 2 | python tools/validate_layout.py game-json/data.json
+
 # Single target inspection (e.g., Electric Furnace or LP-balanced Biomatter)
 $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-electric-furnace | python tools/validate_layout.py game-json/data.json --stats
 $env:FBPG_LP="1"; $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-kr-biomass | python tools/validate_layout.py game-json/data.json --stats
@@ -182,13 +185,17 @@ $env:FBPG_LP="1"; $env:FBPG_MODE="4"; .\build\Release\layout_check.exe item-kr-b
 .\build\Release\overlay_shot.exe item-advanced-circuit 1 docs\images\load-overlay-mode4.png 4
 ```
 
+`run_checks.py` exits with 1 when a layout fails or when more layouts than recorded in
+`tools/fallback_baseline.json` fell back to a simpler mode.
+
 ### In-game tests
 
 `tools/ingame_test.py TARGET --mode M` builds a layout in a headless Factorio (its own
 setup in `tools/ingame/run`) and measures delivered output, every machine's state, the
 inserters of machines below plan, and belt contents (`--json` keeps them). Mode 4 lines
 fill long belts first: judge a shortfall with a long `--warmup` (e.g. 10800) before
-calling it a layout fault. `tools/ingame_inserter_probe.py` measures real inserter speeds.
+calling it a layout fault. With `--mode 5 --copies N` it stacks N copies of a tileable
+blueprint; `FBPG_INGAME_RUN` picks another run folder, so tests can run side by side. `tools/ingame_inserter_probe.py` measures real inserter speeds.
 `tools/ingame_resource_probe.py` records every resource's products and which ones Nauvis
 generates (`resource_products`, `nauvis_resources`, `offworld_items` in
 `game-json/fluid-ports.json`); rerun it after changing the mod set.

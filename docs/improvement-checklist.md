@@ -1,6 +1,6 @@
 # Improvement checklist
 
-Review of `27c86fb` (2026-12-22, items 1–4, 9 and 25 fixed since), focused on the 34 commits after `1b3ccfc`.
+Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), focused on the 34 commits after `1b3ccfc`.
 
 - **Measured**: reproduced by a run. **Read**: follows from the code, not reproduced. **Suspected**: needs a test first.
 - "Sample" is a fixed set of 139 targets, of which 103 give a layout. "Full" is 1,249 targets at realistic rates.
@@ -34,19 +34,20 @@ Review of `27c86fb` (2026-12-22, items 1–4, 9 and 25 fixed since), focused on 
 
 ## P1: wrong results or misleading output
 
-- [ ] **5. Most mode 5 "Tileable" blueprints have no output rail** (measured)
-  - 81 of 90 tileable layouts in the sample have no `OUT:` label or collector rail.
-  - Cause: in 76 of them the final product has no connection entry. `PipelineLayout.cpp:3360` adds one only when the recipe consumes its own product. In the other 5 the product is a fluid or the way east is blocked, and `HumanLayout.cpp:511` skips it without a warning.
-  - Fix: always record the final product's connection, and drop the "Tileable" badge when a product has no rail.
-  - Verify: every tileable layout has one rail per solid product; stack two copies in game.
+- [x] **5. Most mode 5 "Tileable" blueprints had no output rail** (measured, fixed)
+  - 81 of 90 tileable layouts in the sample had none. The final product ran down to the bus edge in one column per machine block and was not recorded.
+  - Now products leave on one belt at the right edge and feed a collector rail; leftover fluids get a pipe rail. A layout is called tileable only when everything it needs and makes has a rail.
+  - Found on the way, in every mode: when the target itself is a fluid, flare stacks burned it. In the sample: chlorine, light oil, contaminated space water, imersium sulfide and molten copper. Fixed.
+  - Full check: 921 ok, 0 FAIL; 879 of 921 are tileable. The rails cost area: mode 5 is now 20% larger than before.
 
-- [ ] **6. "Tileable" ignores fluid inputs** (measured)
-  - 73 of the 90 need an external fluid that no rail carries, so each copy needs its own pipe.
-  - Fix: add a pass-through pipe column with the 320-tile extent rule, or say "fluids per copy" in the badge.
+- [x] **6. "Tileable" ignored fluid inputs** (measured, fixed)
+  - Each external fluid now has a pipe rail with one pump per copy, so the 320-tile limit applies to one copy, not to the stack. Wide lines also get pumps between the rail and the machines.
 
-- [ ] **7. The repeat count can be too high** (measured, rare)
-  - Concrete claims 30 copies; its stone rail carries 21. `HumanLayout.cpp:729` uses the largest single flow, not the total on each rail.
-  - Fix: divide belt speed by the summed flow of each rail and take the smallest result.
+- [x] **7. The repeat count could be too high** (measured, fixed)
+  - The count is now the smallest over all rails of capacity divided by the flow one copy puts on it, and the badge names the limiting item. Product rails count as half a belt, because they are loaded from one side.
+  - Concrete @1: 7 copies, limited by the product rail (it claimed 15 before); @0.5: 15 instead of 30.
+  - In game, stacks at the claimed maximum: concrete 7 copies 107%, advanced circuit 5 copies 108%, processing unit 3 copies 104%, rocket control unit 2 copies 105%. Fluid targets: chlorine 3 copies 120%, light oil 2 copies 206% (more machines than needed).
+  - `tools/stack_copies.py` stacks copies for the validator: 884 stacks of two, 0 FAIL.
 
 - [ ] **8. Mode 4 layouts still miss their rate in game** (measured)
 
@@ -73,19 +74,26 @@ Review of `27c86fb` (2026-12-22, items 1–4, 9 and 25 fixed since), focused on 
   - The tooltip says the same settings always give the same layout. The parallel search stops on elapsed time and shares its best area between threads. Two runs of automation science pack @1 with the same build gave 754 and 780 tiles.
   - Fix: give each attempt a fixed step budget, exchange the best area only between fixed rounds, and break ties by attempt number. Otherwise correct the tooltip.
 
+- [ ] **28. Lines stop when a by-product has nowhere to go** (measured)
+  - Centrifuge @0.2 reaches 8% and advanced steam turbine @0.1 0%, both in mode 5 and the same before items 5–7. The core fragment crushers stand at `full_output`: they make ten products and only some are used. 129 of 921 mode 5 layouts contain core fragments, so other lines are probably affected; other modes were not tested.
+  - Fix: give each unused solid by-product an exit (or a void recipe where the mods have one), or warn in the badge. The static validator should fail a machine with an unconnected solid output.
+
+- [ ] **29. Two mode 5 lines miss their rate in game** (measured, the same before items 5–7)
+  - Speed module 2 @0.2: 71–75%. The rare metal electric motors lack items 85% of the time.
+  - Impulse rifle ammo @0.5: 0%. The catalysed water electrolysis stands at `full_output` while its hydrogen users get none. Look for a circular dependency first.
+
 ## P2: tests and tools
 
-- [ ] **11. The in-game harness fails tileable blueprints by mistake** (measured)
-  - Snap-to-grid appears to shift the blueprint off the cleared area. Three mode 5 targets measured 0% with unbuilt entities; with the snap fields removed they reached 103–124%.
-  - Fix: remove `snap-to-grid` in `make_job`, and test tiling separately.
+- [x] **11. The in-game harness failed tileable blueprints by mistake** (measured, fixed)
+  - `make_job` removes the snap fields. `--copies N` stacks a tileable blueprint and expects N times the rate.
+  - `FBPG_INGAME_RUN` picks another run folder, so several tests can run side by side.
 
-- [ ] **12. The harness crashes on machines without a recipe** (measured)
-  - `ingame_test.py:294` raises `KeyError: 'recipe'` for a furnace that never received an item (seen on rocket fuel). Lines 283 and 313 have the same pattern.
-  - Fix: use `mr.get("recipe")`.
+- [x] **12. The harness crashed on machines without a recipe** (measured, fixed)
+  - Such machines are now listed as "(no recipe yet)". Missing sources were also never reported as a failure, because the check sat in the loop over drains.
 
-- [ ] **13. No regression gate for fallbacks** (measured: item 1 passed as "0 FAIL")
-  - `run_checks.py` does not count badges.
-  - Fix: print 2D / hierarchical / fallback counts per mode, store a baseline, and fail when fallbacks rise. The sample takes about 80 s.
+- [x] **13. No regression gate for fallbacks** (measured, fixed)
+  - `run_checks.py` prints the badge counts per mode and exits with 1 on a FAIL or when fallbacks rise above `tools/fallback_baseline.json`. `--update-baseline` accepts new counts.
+  - The mode 4 count for `--realistic` (12) comes from the full check after item 1; it was not run again.
 
 - [ ] **14. In-game coverage is a handful of targets**
   - The static validator misses throughput faults such as those in item 8.
@@ -134,7 +142,6 @@ Review of `27c86fb` (2026-12-22, items 1–4, 9 and 25 fixed since), focused on 
 
 ## Suggested order
 
-1. Item 13, so the regression fixed in item 1 cannot return unnoticed.
-2. Items 3, 2, 4 and 9: make sync safe, or hide the button until it is.
-3. Items 11 and 12, then 5, 6 and 7: mode 5 tiling with a harness that can test it.
-4. Item 8, supported by item 14.
+1. Items 28 and 29: some lines deliver nothing.
+2. Item 8, supported by item 14.
+3. Item 10.

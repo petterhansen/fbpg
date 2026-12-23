@@ -33,6 +33,7 @@ struct LoadReport {
     std::vector<std::string> unreached;
     std::vector<MachineLoad> machines;
     int pipeSegments = 0; // pipe networks before pumps join them
+    int maxPipeExtent = 0; // longest side of a pipe network's box in tiles (the game allows 320)
     // Worst spots at or above minRatio, at most one per stretch of belt or pipe.
     std::vector<LoadEntry> bottlenecks(double minRatio = 0.9, int max = 8) const;
 };

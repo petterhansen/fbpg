@@ -26,7 +26,7 @@ end
 
 local function product_amount(p)
   local a = p.amount or ((p.amount_min or 0) + (p.amount_max or 0)) / 2
-  return a * (p.probability or 1) + (p.extra_count_fraction or 0)
+  return a * (p.independent_probability or p.probability or 1) + (p.extra_count_fraction or 0)
 end
 
 -- Lab tiles over the area, nothing else on it.
@@ -152,12 +152,20 @@ local function setup()
   local unknown = {}
   for n in pairs(job.names) do if not known[n] then unknown[#unknown + 1] = n end end
   storage.unknown = unknown
-  local ghosts = stack.build_blueprint({ surface = surface, force = force, position = { 0, 0 },
+  -- A stack is centred on the cleared area.
+  local first_y = -math.floor(((job.copies or 1) - 1) * (job.tile_h or 0) / 2)
+  local ghosts = stack.build_blueprint({ surface = surface, force = force, position = { 0, first_y },
     build_mode = defines.build_mode.forced, skip_fog_of_war = false })
-  inv.destroy()
   if not ghosts or #ghosts == 0 then return fail("build_blueprint placed nothing") end
   local off, hits = find_offset(ghosts)
   if not off then return fail("could not locate the blueprint after building it") end
+  -- Further copies of a tileable blueprint, stamped one below the other as a player would.
+  for i = 1, (job.copies or 1) - 1 do
+    stack.import_stack(job.bp)
+    for _, g in pairs(stack.build_blueprint({ surface = surface, force = force, position = { 0, first_y + i * job.tile_h },
+      build_mode = defines.build_mode.forced, skip_fog_of_war = false })) do ghosts[#ghosts + 1] = g end
+  end
+  inv.destroy()
   storage.off = off
 
   local r = { target = job.target, planned = job.planned, entities = #ghosts, anchors_matched = hits,
