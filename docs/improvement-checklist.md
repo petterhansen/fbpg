@@ -64,7 +64,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Machines without power, the largest cause and never reported as a fault: 125 of 921 mode 4 layouts had 4,753 machines and inserters out of every pole's reach, and 62 had poles that were not joined. Columns were filled with spare inserters until no tile was left for a pole. One slot stays free now, and all of them are powered and joined. The validator fails a layout otherwise.
   - Parts of a split fluid step were recorded as fluids that leave the layout, so the in-game test drained them.
   - In game, mode 4: steel plate capsules @0.5 14% -> 101%, holmium chloride capsules @0.5 0% -> 101% after 1 h (0% was partly the test's own drain), beryllium sulfate capsules @2 30% -> 100%, vitalic epoxy @0.1 30% -> 63-67% after 90 min.
-  - Left over: 10 layouts with starved machines (3 of them single 2D blocks where a machine beside a direct feed is short), and vitalic epoxy.
+  - Iridium ingot @0.1 delivered nothing: the vulcanite handed back by the machines joined the input belt on the lane of the other ingredient and blocked it. It now joins on its own lane: 100%.
+  - Methane ice capsules @2: one capsule takes 200 ice. The count of extra machines for slow inserters was capped at 8 times, one step needed 8.3 times and so got none. The cap now follows from the recipe: 12% -> 93%.
+  - Vitalic epoxy @0.1 is not broken, only slow to fill: 67% after 90 min, 100% after 4 h of game time. Superior solar panel equipment @0.02: 93% after 4 h.
+  - A pipe between two blocks could take the last free tile for a pole (compact beacon 2: 4 inserters without power). Such tiles are now kept clear and the routes laid again.
+  - Left over: 10 layouts with starved machines (3 of them single 2D blocks where a machine beside a direct feed is short).
   - Slow start: machines planned at 100% load fill the belts slowly. Mode 5 plans 4% headroom (`dutyCap` 0.96); mode 4 does not, to stay dense.
   - Not looked into: advanced splitter @0.1 in mode 5 reaches 25% after 25 min.
 
@@ -126,20 +130,24 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Mode 5 needs 42% more area than mode 2 on the sample (2.80M against 1.97M tiles).
   - Fix: allow fluid stages inside a macro first, then route fluids between macros. Log why the other 5 fail.
 
-- [ ] **17. Remaining mode 4 routing failures** (measured)
+- [x] **17. Remaining mode 4 routing failures** (measured, fixed)
   - Now again 12 fallbacks: 5 failed between clusters, 4 used up all attempts, 3 could not route an export. Space elevator is new on the list.
   - Update: 11 fallbacks. The routing search may take more steps on a large board; it used to stop after 400,000 with a free way left. Seven of the lines end with a belt nobody takes; the four examined have a recipe with 8 solid inputs, of which only 6 fit on belts, so the block has no port for the other two.
-  - Wide beacon 2 ran out of search budget on a 123x1731 layout, so try squarer cluster packing first.
+  - Now 1 fallback, and mode 4 takes 5% less area on the realistic targets (18.61M against 19.62M tiles). Steps with more than 6 solid inputs get a 2D block of their own, with every second inserter a long one; they stay out of direct-feed rows, their input belts start clear of the machine, and routing between blocks may take 16 rounds instead of 6.
+  - Left: decompressing steam @20, an internal recipe of the big turbine.
 
 - [x] **18. Perimeter escape search was slow** (measured, fixed)
   - 480 searches in the sample took 7.0 s, now 0.025 s, with identical blueprints. The arrays it allocated were a small part; the free-tile test went through every entity of the layout for each tile. It now looks at a grid.
 
-- [ ] **19. Inter-cluster pipe routes are scanned linearly** (read; cost not profiled)
-  - `hierPipeRoutes` (`SynthLayout.cpp`). Fix: index it by fluid. Profile first.
+- [x] **19. Large mode 4 layouts are slow** (measured, partly fixed)
+  - The linear scan of pipe routes was not the cost: pipes take 0.2 to 0.5 s of a routing round, belts 5 to 15 s. Building the 2D blocks took 21 to 28 s.
+  - The blocks are now computed side by side, with identical blueprints: productivity module 6 took 97 s in a timing build with a second run beside it, now 69 s.
+  - Left: the belt search. Packing its state closer together gained nothing; it needs fewer steps, not faster ones.
 
-- [ ] **20. Inserter speed model** (measured earlier)
-  - The model uses 0.84 items/s for the basic inserter; the game gave 0.86–0.92 depending on the set-up.
-  - Fix: use measured rates per set-up. This would remove some extra machines.
+- [ ] **20. Inserter speed model** (measured)
+  - Without capacity research the model fits: 0.86/s for the basic inserter against 0.87 to 0.92 in the game, and at most 4% too high for any other. Using the lowest measured rate would change next to nothing.
+  - With research it is far too high for bulk and superior inserters: at level 2 it plans 11.25/s for the superior inserter, the probe gave 5.8 to 9.3; at level 7 41/s against 1.3 to 13.8. The probe uses yellow belts (7.5/s a lane), which explains part of it, not chest to chest.
+  - Fix: probe again on the fastest belts, then use the measured rates per level. Only matters with the research setting above 0.
 
 ## P4: maintenance
 

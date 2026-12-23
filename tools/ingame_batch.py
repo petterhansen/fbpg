@@ -76,9 +76,10 @@ def main():
     ap.add_argument("--jobs", type=int, default=3, help="games at a time (each needs about 3 GB of memory)")
     ap.add_argument("--only", type=int, help="an even pick of this many targets")
     ap.add_argument("--warmup", type=float, default=900)
-    ap.add_argument("--long", type=float, default=5400, help="game seconds before the second look at a target that is short")
+    ap.add_argument("--long", type=float, nargs="*", default=[5400, 14400],
+                    help="game seconds before the second, third... look at a target that is short")
     ap.add_argument("--measure", type=float, default=180)
-    ap.add_argument("--timeout", type=float, default=1800, help="seconds of real time per target")
+    ap.add_argument("--timeout", type=float, default=3600, help="seconds of real time per target")
     ap.add_argument("--tolerance", type=int, default=8, help="points a target may lose against the baseline")
     ap.add_argument("--run-dir", default=os.path.join(TOOLS, "ingame", "run"))
     ap.add_argument("--out", help="results file (default: RUN_DIR/batch-COMMIT.json)")
@@ -97,7 +98,7 @@ def main():
     # By target first, so an interrupted batch has both modes of what it did.
     for t in targets:
         for m in a.modes.replace(",", " ").split():
-            if f"{t} m{m}" not in results or short(results[f"{t} m{m}"], a.long): todo.put((t, int(m)))
+            if f"{t} m{m}" not in results or short(results[f"{t} m{m}"], max(a.long, default=0)): todo.put((t, int(m)))
     total, lock, done = todo.qsize(), threading.Lock(), []
     print(f"{total} measurements, {a.jobs} at a time -> {out}", flush=True)
 
@@ -108,8 +109,11 @@ def main():
             try: t, m = todo.get_nowait()
             except queue.Empty: return
             try:
-                r = results.get(f"{t} m{m}") or measure(t, m, run, exe, a.warmup, a.measure, a.timeout)
-                if short(r, a.long): r = measure(t, m, run, exe, a.long, a.measure, a.timeout)
+                # One item more or less must not decide: measure long enough for 100 of them.
+                seconds = max(a.measure, min(1500, 100 / float(t.split("@")[1])) if "@" in t else 0)
+                r = results.get(f"{t} m{m}") or measure(t, m, run, exe, a.warmup, seconds, a.timeout)
+                for w in sorted(a.long):
+                    if short(r, w): r = measure(t, m, run, exe, w, seconds, a.timeout)
             except Exception as e: r = {"error": repr(e)}
             with lock:
                 results[f"{t} m{m}"] = r

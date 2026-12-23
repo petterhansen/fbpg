@@ -325,7 +325,9 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 return bestRes;
             }
         } else {
-            for (int att = 0; att < maxAtt && work < workBudget * 9 / 10; ++att) {
+            // A whole line has only the dense layout to fall back on: keep trying for longer.
+            const int tries = finish ? std::max(maxAtt, 16) : maxAtt;
+            for (int att = 0; att < tries && work < workBudget * 9 / 10; ++att) {
                 GlobalSettings sub = settings;
                 sub.synthTimeBudget = std::max(1.0, static_cast<double>(workBudget - work) / kSearchStepsPerSecond);
                 long long used = 0;
@@ -356,7 +358,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         LayoutInfo fbInfo = fb.squareFold ? foldLayout(stages, machineSelections, fb)
                                           : layoutBest(stages, machineSelections, fb, nullptr, true);
         fbInfo.layoutFallback = true;
-        fbInfo.layoutBadge = "Dense fallback (all " + std::to_string(maxAtt) + " attempts)";
+        fbInfo.layoutBadge = "Dense fallback (all attempts)";
         return fbInfo;
     }
 
@@ -721,6 +723,9 @@ expandStages:
     const int kMaxRowMembers = 5; // measured: 5 beats 8, 12 and 20 on footprint
     std::vector<Cell> cells;
     std::vector<int> cellOf(N, -1);
+    // Machines whose belts need the room all round them. Lines the usual attempts could
+    // not lay out count those with 6 items too.
+    auto crowded = [&](const Macro& m) { return m.inRate.size() > (attempt >= 8 ? 5 : 6); };
     // Every used fluid box has a connection facing north or south in this orientation.
     auto nsOrient = [&](const Macro& m, int d, bool mir) {
         for (const auto& box : m.fluidBoxes) {
@@ -738,6 +743,7 @@ expandStages:
     };
     auto rowOk = [&](int i) {
         const Macro& m = macros[i];
+        if (crowded(m)) return false; // neighbours would take two of its four sides
         if (!m.hasFluids) return true;
         for (int d : {0, 4, 8, 12}) {
             if (m.w != m.h && (d == 4 || d == 12)) continue;
@@ -972,6 +978,8 @@ expandStages:
             // Direct-insertion pairs may sit 1 tile apart; unrelated machines keep basePad.
             const bool closePairs = optimizing ? !(padMode == 0 && attempt >= 4) : attempt % 4 != 2;
             int pad = (closePairs && pairedSet[idx].count(j)) ? 1 : basePad;
+            // Belts end two and three tiles off a crowded machine and have to pass each other.
+            if (crowded(a) || crowded(b)) pad = std::max(pad, crowded(a) && crowded(b) ? 8 : 5);
             if (rectsOverlap(nx, ny, a.w, a.h, b.x, b.y, b.w, b.h, pad)) return false;
         }
         return true;
@@ -1797,12 +1805,17 @@ expandStages:
             int idir = isOutput ? opposite(outDir) : outDir; // inserter points at pickup
             cands.push_back({score, ix, iy, idir, bx, by, reach > 1});
         };
+        // Many belts round one machine only fit in a fixed pattern: every second inserter
+        // is a long one, so no two belt ends touch and each keeps a way in and out.
+        const bool pattern = crowded(m) && !m.hasFluids;
         for (int reach : {1, 2}) {
             for (int dy = 0; dy < m.h; ++dy) {
+                if (pattern && dy % 2 != reach - 1) continue;
                 trySpot(m.x - 1, m.y + dy, Direction::West, reach);
                 trySpot(m.x + m.w, m.y + dy, Direction::East, reach);
             }
             for (int dx = 0; dx < m.w; ++dx) {
+                if (pattern && dx % 2 != reach - 1) continue;
                 trySpot(m.x + dx, m.y - 1, Direction::North, reach);
                 trySpot(m.x + dx, m.y + m.h, Direction::South, reach);
             }
@@ -1991,6 +2004,10 @@ expandStages:
     // Assign external source tiles on the West edge and export tiles on the East edge.
     int extYCursor = 0;
     int expYCursor = 0;
+    // Round a crowded machine the long inserters' belt ends stand 3 tiles out, where the
+    // sources would start: one between them was walled in. Leave a lane for the belts.
+    const bool anyCrowded = std::any_of(macros.begin(), macros.end(), [&](const Macro& m) { return crowded(m); });
+    const int extColumn = anyCrowded ? std::max(bx0 + 3, -6) : (io || !optimizing) ? -3 : -2;
     for (auto& net : nets) {
         double hint = 0.0; // a split stage's part: its export belt carries the whole stage
         if (io && net.itemB.empty() && !net.external) {
@@ -2004,7 +2021,7 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = (io || !optimizing) ? -3 : -2;
+            int ex = extColumn;
             int ey = std::max(by0 + 3, std::min(by1 - 3, avgY));
             auto slotFree = [&](int y) {
                 for (int dy = -1; dy <= 1; ++dy) {
@@ -2033,7 +2050,7 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = (io || !optimizing) ? -3 : -2;
+            int ex = extColumn;
             int ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
             // For standalone tight layouts, prefer tucking the port into an open West edge (x=0 or x=-1).
             bool placedTight = false;
@@ -3617,6 +3634,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     auto byProducts = [&](const std::vector<ProductionStage>& s) {
         return std::any_of(s.begin(), s.end(), [&](const ProductionStage& st) { return hasSolidByProducts(st); });
     };
+    // A dense column feeds a machine 6 solid ingredients at most (3 belts, an item a lane).
+    // A recipe with more only works in the 2D layout, where each has an inserter of its
+    // own; it gets a cluster for itself, so nothing else can make that one fail.
+    auto manyInputs = [&](const ProductionStage& st) {
+        auto rit = m_recipes.find(st.recipeId);
+        if (rit == m_recipes.end() || !rit->second.contains("in") || !rit->second["in"].is_object()) return false;
+        int n = 0;
+        for (auto el = rit->second["in"].begin(); el != rit->second["in"].end(); ++el) n += !isFluid(el.key());
+        return n > 6;
+    };
     auto denseByProducts = [&]() {
         LayoutInfo l = fallbackDense();
         l.layoutFallback = false;
@@ -3734,13 +3761,13 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             // A part of a split stage is a cluster of its own.
             const bool split = (i > 0 && parts[i - 1].itemId == parts[i].itemId && parts[i - 1].recipeId == parts[i].recipeId) ||
                                (i + 1 < parts.size() && parts[i + 1].itemId == parts[i].itemId && parts[i + 1].recipeId == parts[i].recipeId);
-            if (!clusters.back().empty() && (split || curMach + partCounts[i] > kMaxClusterMach)) {
+            if (!clusters.back().empty() && (split || manyInputs(parts[i]) || curMach + partCounts[i] > kMaxClusterMach)) {
                 clusters.emplace_back();
                 curMach = 0;
             }
             clusters.back().push_back(parts[i]);
             curMach += partCounts[i];
-            if (split) curMach = kMaxClusterMach + 1; // nothing joins it
+            if (split || manyInputs(parts[i])) curMach = kMaxClusterMach + 1; // nothing joins it
         }
     }
     nClust = static_cast<int>(clusters.size());
@@ -3888,10 +3915,33 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     GlobalSettings clusterSettings = settings;
     if (clusterSettings.synthKeepBest && nClust > 1)
         clusterSettings.synthTimeBudget = std::max(2.0, settings.synthTimeBudget / static_cast<double>(nClust));
+    auto synthCluster = [&](int ci) {
+        if ((denseClusters && !manyInputs(clusters[ci][0])) || byProducts(clusters[ci])) {
+            LayoutInfo none;
+            none.error = "dense";
+            return none;
+        }
+        GlobalSettings own = clusterSettings;
+        // The dense layout is no way out here, and an attempt at one stage takes little time.
+        if (manyInputs(clusters[ci][0])) own.synthMaxAttempts = std::max(own.synthMaxAttempts, 16);
+        return synthLayoutCore(clusters[ci], machineSelections, own, &ios[ci], false);
+    };
+    // The 2D layouts depend on nothing but their own cluster, so they are computed side
+    // by side. (The optimize search already uses every core for one cluster.)
+    std::vector<LayoutInfo> ahead(nClust);
+    std::vector<char> stale(nClust, 0); // its imports or exports changed since
+    if (!clusterSettings.synthKeepBest) {
+        std::atomic<int> next{0};
+        auto worker = [&] { for (int ci = next.fetch_add(1); ci < nClust; ci = next.fetch_add(1)) ahead[ci] = synthCluster(ci); };
+        std::vector<std::thread> pool;
+        const int nThreads = std::min(nClust, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
+        for (int t = 0; t < nThreads; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
+    } else {
+        std::fill(stale.begin(), stale.end(), 1);
+    }
     for (int ci = 0; ci < nClust; ++ci) {
-        const bool dense = denseClusters || byProducts(clusters[ci]);
-        LayoutInfo li = dense ? LayoutInfo{} : synthLayoutCore(clusters[ci], machineSelections, clusterSettings, &ios[ci], false);
-        if (dense) li.error = "dense";
+        LayoutInfo li = stale[ci] ? synthCluster(ci) : std::move(ahead[ci]);
         if (!li.error.empty() || li.entities.empty() || li.overlaps > 0) {
             li = layoutBest(clusters[ci], machineSelections, denseCluster, &ios[ci], false);
         } else {
@@ -3909,9 +3959,11 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 if (ported) continue;
                 ios[ci].exports.erase(st.itemId);
                 for (int cj = ci + 1; cj < nClust; ++cj)
-                    if (ios[cj].imports.erase(st.itemId))
+                    if (ios[cj].imports.erase(st.itemId)) {
+                        stale[cj] = 1;
                         ios[cj].importOrder.erase(std::remove(ios[cj].importOrder.begin(), ios[cj].importOrder.end(), st.itemId),
                                                   ios[cj].importOrder.end());
+                    }
             }
 
         ClusterBlock cb;
@@ -4200,6 +4252,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     for (const auto* list : {&exportsList, &importsList})
         for (const auto& gp : *list)
             if (gp.port.fluid) fluidPortItem[{gp.port.x, gp.port.y}] = gp.port.item;
+    std::vector<const std::string*> fluidPortAt(static_cast<size_t>(board.w) * board.h, nullptr);
+    for (const auto& [pt, it] : fluidPortItem)
+        if (board.in(pt.first, pt.second)) fluidPortAt[board.at(pt.first, pt.second)] = &it;
 
     const size_t hierGridSize = static_cast<size_t>(board.w) * board.h;
     std::vector<int> hierPipeFluid(hierGridSize, -1); // fluid id owning surface pipe/ptg
@@ -4337,7 +4392,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         return why;
     };
     const LayoutInfo snapCombined = combined;
-    const fbpg::RouterBoard snapBoard = board;
+    fbpg::RouterBoard snapBoard = board;
     const auto snapPipeFluid = hierPipeFluid;
     const std::vector<int> snapPipeTunnel[2] = {hierPipeTunnel[0], hierPipeTunnel[1]};
     const std::vector<unsigned> snapTunnelUg[2] = {hierTunnelUg[0], hierTunnelUg[1]};
@@ -4662,20 +4717,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     auto okPipe = [&](int px, int py) {
                         if (!board.in(px, py)) return false;
                         bool isEnd = (px == sx && py == sy) || (px == gx && py == gy);
-                        if (!isEnd && allPortTiles.count({px, py})) return false;
-                        if (!isEnd) {
-                            auto rit = reservedApproach.find({px, py});
-                            if (rit != reservedApproach.end() && rit->second != item) return false;
-                        }
+                        const int pid = board.at(px, py);
+                        if (!isEnd && portAt[pid]) return false;
+                        if (!isEnd && resvAt[pid] && *resvAt[pid] != item) return false;
                         if (board.f(px, py) & fbpg::RouterBoard::Occupied) return false;
                         // A pipe here would join a machine's fluid box or a pump's end.
                         if ((board.f(px, py) & fbpg::RouterBoard::FluidPort) && !isEnd) return false;
                         for (int di = 0; di < 4; ++di) {
                             int nx = px + fbpg::dxOf(fbpg::kDirs[di]), ny = py + fbpg::dyOf(fbpg::kDirs[di]);
                             if (!board.in(nx, ny)) continue;
-                            auto fpi = fluidPortItem.find({nx, ny});
-                            if (fpi != fluidPortItem.end() && fpi->second != item) return false;
                             int nid = board.at(nx, ny);
+                            if (fluidPortAt[nid] && *fluidPortAt[nid] != item) return false;
                             if (hierPipeFluid[nid] >= 0 && hierPipeFluid[nid] != myFluidId) {
                                 bool neighIsEnd = (nx == sx && ny == sy) || (nx == gx && ny == gy);
                                 // An end joins its own cluster's pipe, on the port's inner side only:
@@ -5044,8 +5096,66 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     }
     return nullptr;
     };
+    // Poles come last, on tiles left free. A machine or inserter whose last such tile a
+    // route took gets one kept clear, for the next pass. Returns whether there were any.
+    struct PoleKind { int size; double supply; };
+    std::vector<PoleKind> poleKinds; // the chosen pole, and the small one that fills gaps
+    std::set<std::string> electric;
+    if (m_fluidPorts.contains("poles") && m_fluidPorts.contains("electric")) {
+        const json& polesData = m_fluidPorts["poles"];
+        for (const std::string& n : {settings.defaultPole, std::string("substation"), std::string("medium-electric-pole"), std::string("small-electric-pole")}) {
+            if (n.empty() || !polesData.contains(n)) continue;
+            const int size = polesData[n].value("size", 1);
+            if (poleKinds.empty() || size == 1) poleKinds.push_back({size, polesData[n].value("supply", 2.5)});
+            if (size == 1) break;
+        }
+        for (const auto& n : m_fluidPorts["electric"]) electric.insert(n.get<std::string>());
+    }
+    auto keepPoleTiles = [&]() {
+        // Spots where a pole of this kind powers the footprint, as the pole placement counts it.
+        auto spots = [&](const std::array<int, 4>& f, const PoleKind& k, auto&& free, auto&& visit) {
+            const int R = static_cast<int>(std::ceil(k.supply)) + k.size;
+            for (int y = f[1] - R; y <= f[1] + f[3] + R; ++y)
+                for (int x = f[0] - R; x <= f[0] + f[2] + R; ++x) {
+                    const double cx = x + k.size / 2.0, cy = y + k.size / 2.0;
+                    if (f[0] + 0.2 >= cx + k.supply || f[0] + f[2] - 0.2 <= cx - k.supply ||
+                        f[1] + 0.2 >= cy + k.supply || f[1] + f[3] - 0.2 <= cy - k.supply) continue;
+                    bool ok = true;
+                    for (int dx = 0; dx < k.size && ok; ++dx)
+                        for (int dy = 0; dy < k.size && ok; ++dy) ok = free(x + dx, y + dy);
+                    if (ok && !visit(x, y)) return;
+                }
+        };
+        auto freeNow = [&](int x, int y) { return board.in(x, y) && !(board.f(x, y) & fbpg::RouterBoard::Occupied); };
+        auto freeBefore = [&](int x, int y) {
+            return snapBoard.in(x, y) && snapBoard.f(x, y) == 0 && !portAt[snapBoard.at(x, y)] && !resvAt[snapBoard.at(x, y)];
+        };
+        std::vector<size_t> dark;
+        for (size_t i = 0; i < snapCombined.entities.size(); ++i) {
+            if (!electric.count(snapCombined.entities[i].name)) continue;
+            bool any = false;
+            for (const auto& k : poleKinds)
+                if (!any) spots(snapCombined.footprints[i], k, freeNow, [&](int, int) { any = true; return false; });
+            if (!any) dark.push_back(i);
+        }
+        bool kept = false;
+        while (!dark.empty() && !poleKinds.empty()) {
+            const PoleKind& k = poleKinds.back();
+            std::map<std::pair<int, int>, std::vector<size_t>> covers;
+            for (size_t i : dark) spots(snapCombined.footprints[i], k, freeBefore, [&](int x, int y) { covers[{x, y}].push_back(i); return true; });
+            if (covers.empty()) break;
+            const auto best = std::max_element(covers.begin(), covers.end(), [](const auto& a, const auto& b) { return a.second.size() < b.second.size(); });
+            for (int dx = 0; dx < k.size; ++dx)
+                for (int dy = 0; dy < k.size; ++dy) snapBoard.mark(best->first.first + dx, best->first.second + dy, fbpg::RouterBoard::Occupied);
+            if (synthDbg) std::cerr << "HIER_POLE (" << best->first.first << "," << best->first.second << ") for " << best->second.size() << std::endl;
+            dark.erase(std::remove_if(dark.begin(), dark.end(), [&](size_t i) {
+                return std::find(best->second.begin(), best->second.end(), i) != best->second.end(); }), dark.end());
+            kept = true;
+        }
+        return kept;
+    };
     const char* hierWhy = nullptr;
-    constexpr int kHierPasses = 6;
+    constexpr int kHierPasses = 16;
     for (int pass = 0; pass < kHierPasses; ++pass) {
         if (pass > 0) {
             combined = snapCombined;
@@ -5058,6 +5168,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             curFluidId = 0;
         }
         hierWhy = routeAllItems();
+        if (!hierWhy && pass + 1 < kHierPasses && keepPoleTiles()) continue;
         if (!hierWhy) break;
         if (std::string(hierWhy) != "inter_cluster_route_fail" && std::string(hierWhy) != "no_splitter_branch" && std::string(hierWhy) != "no_merge_splitter") break;
         if (synthDbg) std::cerr << "HIER_PASS " << pass << " failed at " << hierFail.item << std::endl;

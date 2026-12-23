@@ -983,6 +983,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 for (const auto& i : g) r += b.grossRate(i);
                 needs.push_back(r);
             }
+            const double busiest = std::accumulate(needs.begin(), needs.end(), b.outputRate + b.byRate());
             struct F { double need, per; };
             std::vector<F> left, right, left2; // left2: A and B the other way round, the rows decide
             const bool near = needs.size() < 3;
@@ -1014,7 +1015,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             const int slotsL = b.freeRows(-1), slotsR = b.freeRows(1);
             auto fit = [&](int k) { return fits(left, slotsL, k) && fits(left2, slotsL, k) && fits(right, slotsR, k); };
             int m = b.count;
-            while (m < 8 * b.count && !fit(m)) ++m;
+            // Until the machine limit; a feed that never fits (more feeds than slots) keeps the count.
+            const int most = 1 + static_cast<int>(std::ceil(busiest / std::min(bestNormal, bestLong)));
+            while (m < most && !fit(m)) ++m;
             if (m > b.count && fit(m)) {
                 warnOnce(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " + std::to_string(b.count) +
                          ", so their inserters keep up");
@@ -3653,7 +3656,9 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 info.connections.push_back(std::move(conn));
             }
             if (!b.loops()) continue;
-            kTopRow = std::min(kTopRow, b.returned.size() == 2 ? -4 : -3);
+            // The rows' order may have put the returned item on the left lane.
+            const bool leftLane = b.returned.size() == 1 && b.groups[0].size() == 2 && b.groups[0][0] == b.returned[0].first;
+            kTopRow = std::min(kTopRow, b.returned.size() == 2 || leftLane ? -4 : -3);
             const int a = b.X(0), r = b.top - 2, by = b.byX(), bottom = b.top + b.spanH() - 1;
             const bool both = b.returned.size() == 2, sorts = both || !b.byProducts.empty();
             double lane = 0.0;
@@ -3680,6 +3685,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 column(back.belt, by, r + 1, bottom, Direction::North);
             }
             for (int x = a + 3; x <= turn; ++x) add1(back.belt, x, r, Direction::West);
+            // With a belt above, the returned items come from the side: onto the left lane.
+            if (leftLane) add1(back.belt, a + 2, r - 1, Direction::South);
             if (both) { // the other one goes round above and turns South, the first joins from the side
                 add1(back.belt, by, r, Direction::North);
                 for (int x = a + 3; x <= by; ++x) add1(back.belt, x, r - 1, Direction::West);
