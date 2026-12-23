@@ -49,38 +49,44 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - In game, stacks at the claimed maximum: concrete 7 copies 107%, advanced circuit 5 copies 108%, processing unit 3 copies 104%, rocket control unit 2 copies 105%. Fluid targets: chlorine 3 copies 120%, light oil 2 copies 206% (more machines than needed).
   - `tools/stack_copies.py` stacks copies for the validator: 884 stacks of two, 0 FAIL.
 
-- [ ] **8. Mode 4 layouts still miss their rate in game** (measured)
+- [ ] **8. Mode 4 layouts miss their rate in game** (measured, mostly fixed)
 
-  | Target | Mode 4 | Mode 5 |
+  | Target | Before | Now |
   |---|---|---|
-  | Rocket control unit @0.5 | 77% | **106%** |
-  | Rocket fuel @1 | 103% | not run |
-  | Electric motor @2 | 103% | 103% |
-  | Advanced circuit @1 | 99% (Optimize 2D) | 124% |
-  | Processing unit @1 | 89% | **103%** |
-  | Electric furnace @0.2 | 0%, or 67% after 3,600 s warm-up | not run |
-  | Electronic circuit @2 | 100% | not run |
+  | Processing unit @1 | 87% | 100% |
+  | Greenhouse @0.1 | 75% | 92% (makes 100%) |
+  | Electric furnace @0.2 | 46% | 79% after 30 min, 92% after 4 h of game time |
+  | Rocket control unit @0.5 | 68% after 15 min | 93% after 30 min, 100% after 1 h |
+  | Speed module 2 @0.2 | not run | 92% after 30 min |
 
-  - Mode 4 figures are from after the fix in item 1; rocket control unit and electronic circuit are from before it.
-  - Electric furnace is an old fault (same result at `1b3ccfc`): glass and stone tablet machines starve. Check how the shared stone belt is divided first.
-  - As dense fallbacks, rocket fuel reached 54% and electric motor 89%. Both print a warning about slow inserters, yet the layout is still offered as valid.
-  - Fix: add machines until the inserters keep up, as `c140ba6` did for 2D blocks, and remove the 8x cap in `PipelineLayout.cpp:861`. If a shortfall remains, state the expected rate in the badge.
-  - Also try mode 5's 4% machine headroom (`dutyCap` 0.96) in mode 4. That it explains the difference is **suspected**, not shown.
+  - Fixed: direct feeds were planned with the first consumer's need for all of them; a belt's dead end could point back into its own trunk, which then side-loaded onto one lane; a branch could leave the trunk before the last producer joined it; a merge splitter could put items on another item's belt; parts of a split step were handed to consumers without looking at the rates.
+  - The validator now counts "starved machines": machines whose belts cannot bring enough even though the producers could make it. Realistic targets in mode 4: 46 of 921 layouts, all seen in the sample were joined from several blocks. Remaining cause there: a step split into parts whose consumers do not divide evenly over the belts. Fix: connect the parts' belts.
+  - Slow start: machines planned at 100% load fill the belts slowly. Mode 5 plans 4% headroom (`dutyCap` 0.96); mode 4 does not, to stay dense.
+  - Not looked into: advanced splitter @0.1 in mode 5 reaches 25% after 25 min.
 
 - [x] **9. Sync reported success after failures** (read, fixed)
   - Every write is checked. The new data is written beside the old, loaded as a test, then swapped in with one backup (`game-json-synced.bak`). Any failure is reported and leaves the data in use as it was.
 
-- [ ] **10. "Optimize 2D" is limited by clock time but promises repeatable results** (measured)
-  - The tooltip says the same settings always give the same layout. The parallel search stops on elapsed time and shares its best area between threads. Two runs of automation science pack @1 with the same build gave 754 and 780 tiles.
-  - Fix: give each attempt a fixed step budget, exchange the best area only between fixed rounds, and break ties by attempt number. Otherwise correct the tooltip.
+- [x] **10. "Optimize 2D" was limited by clock time but promised repeatable results** (measured, fixed)
+  - The search now runs in rounds of eight attempts, takes its box targets only from finished rounds and stops after a number of search steps. Repeated runs give the same blueprint, also on a busy PC (three targets tested). Automation science pack @1 with an unlimited number of attempts came out 3% larger than one run of the old search; the other two were equal.
 
-- [ ] **28. Lines stop when a by-product has nowhere to go** (measured)
-  - Centrifuge @0.2 reaches 8% and advanced steam turbine @0.1 0%, both in mode 5 and the same before items 5–7. The core fragment crushers stand at `full_output`: they make ten products and only some are used. 129 of 921 mode 5 layouts contain core fragments, so other lines are probably affected; other modes were not tested.
-  - Fix: give each unused solid by-product an exit (or a void recipe where the mods have one), or warn in the badge. The static validator should fail a machine with an unconnected solid output.
+- [x] **28. Lines stopped when a by-product had nowhere to go** (measured, fixed)
+  - 282 of 921 realistic lines use a recipe with solid by-products or one that hands back part of an ingredient. All of it went onto the product belt or stayed in the machine, and the line stopped.
+  - By-products: filter inserters put them on a belt of their own, which leaves at the top right with a label naming the items and rates. Mode 5 gives it a rail, so copies still stack. Recipes with more than four solid inputs share the product's belt and sort it with a filter splitter above the machines.
+  - Returned ingredients (9 of 10 iridium plates, crushed vulcanite, ion exchange beads): they go back over the top of the machines and enter the input belt through a splitter that lets them in before new items. Where there is no room for that they leave with the by-products, with a warning.
+  - Mode 4 lays out such steps densely instead of in 2D.
+  - A recipe that needs its own product cannot start by itself. The layout now says how many to put into each machine.
+  - The static validator fails a machine whose solid output has no exit or lands on another item's belt.
+  - In game: imersium plate @0.5 0% → 118%, impulse rifle ammo @0.5 0% → 117%, enriched vulcanite @1 120%, vulcanite block @1 105%, vitamelange extract @0.5 115%, canister @0.5 110%, iridium powder @2 108% (mode 5); imersium plate 102%, vulcanite block 105%, rifle ammo 100% (mode 4).
+  - Cost: 846 instead of 879 of 921 mode 5 lines stack, mostly because their by-products need more than one lane.
 
-- [ ] **29. Two mode 5 lines miss their rate in game** (measured, the same before items 5–7)
-  - Speed module 2 @0.2: 71–75%. The rare metal electric motors lack items 85% of the time.
-  - Impulse rifle ammo @0.5: 0%. The catalysed water electrolysis stands at `full_output` while its hydrogen users get none. Look for a circular dependency first.
+- [x] **29. Two mode 5 lines missed their rate in game** (measured, fixed)
+  - Impulse rifle ammo was item 28.
+  - Speed module 2 @0.2: 71% → 104% (mode 5), 46% → 112% (mode 2). Two causes. The machine estimate assumed the lightest ingredient beside the output, but the layout put copper cable there; the lightest one now really goes there. And K2 loaders fill the near lane of a belt, inserters the far one, but the lane planning only knew inserters: two cable columns shared one lane.
+
+- [ ] **30. Boilers and core fragment crushers are left for the player to pipe** (measured)
+  - 115 of 921 realistic lines warn that steam, and 113 that pyroflux, must be connected by hand: no rotation puts the pipes beside the inserters. These lines deliver nothing until the player does it (centrifuge, advanced steam turbine).
+  - Fix: allow pipes on the north and south sides with a gap between machines. Check whether the planner should prefer the `se-pyroflux` recipe over core fragments, which make nine other products.
 
 ## P2: tests and tools
 
@@ -142,6 +148,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Items 28 and 29: some lines deliver nothing.
-2. Item 8, supported by item 14.
-3. Item 10.
+1. Item 30: some lines deliver nothing without hand-made pipes.
+2. The rest of item 8, supported by item 14.

@@ -571,7 +571,7 @@ def validate(line):
             problems.append(f"load: C++ finds {rec['pipe_segments']} pipe segments, Python {len(ext)}")
     if slow and not any("fastest belt" in w for w in rec["warnings"]):
         problems.append("belt over capacity with no warning that the line needs more than one belt can carry")
-    return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"warning: {w}" for w in rec["warnings"]]
+    return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"starved: {w}" for w in rec.get("_starved", [])[:5]] + [f"warning: {w}" for w in rec["warnings"]]
 
 
 def throughput(tiles, ents, item_at, rec, step, accepts):
@@ -617,8 +617,8 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         if not r.get("time"): return 0
         use = min(1.0, load[m["recipe"]] / built[m["recipe"]]) if m["recipe"] in load and built.get(m["recipe"]) else 1.0
         return use * speeds.get(m["name"], 1) / r["time"]
-    demand, supply = {}, {}  # item -> node -> items/s put in or taken out there
-    takers, givers = {}, {}
+    demand, supply, most = {}, {}, {}  # item -> node -> items/s put in or taken out there; most: machines at full speed
+    takers, givers, givers_most = {}, {}, {}
     for e in ents:
         if e["_k"] != "inserter": continue
         reach = 2 if "long" in e["name"] else 1
@@ -635,14 +635,17 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
             r = recipes.get(pe.get("recipe", ""), {})
             ings, outs = r.get("in", {}), r.get("out", {})
             for it in item_at.get(drop, ()):
-                if it in outs: givers.setdefault((id(pe), it), []).append((nid(drop), max(0, outs[it] - ings.get(it, 0)) * crafts(pe)))
-    for table, acc in ((takers, demand), (givers, supply)):
+                if it in outs:
+                    net = max(0, outs[it] - ings.get(it, 0))
+                    givers.setdefault((id(pe), it), []).append((nid(drop), net * crafts(pe)))
+                    givers_most.setdefault((id(pe), it), []).append((nid(drop), net * speeds.get(pe["name"], 1) / (r.get("time") or 1)))
+    for table, acc in ((takers, demand), (givers, supply), (givers_most, most)):
         for (_, it), lst in table.items():  # a machine's rate is shared by its inserters for that item
             for n, rate in lst:
                 acc.setdefault(it, {}); acc[it][n] = acc[it].get(n, 0) + rate / len(lst)
     for c in rec["connections"]:
         if c.get("external") and tuple(c["from"]) in tiles and tiles[tuple(c["from"])]["_k"] in ("belt", "ug", "splitter"):
-            supply.setdefault(c["item"], {})[nid(tuple(c["from"]))] = float("inf")
+            for acc in (supply, most): acc.setdefault(c["item"], {})[nid(tuple(c["from"]))] = float("inf")
 
     def accumulate(local, nodes, edges):
         """local[n] plus everything flowing in along edges (within nodes), in topological order."""
@@ -713,6 +716,48 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
             want = new
             if done: break
         return out
+    # Machines whose belts cannot bring what they need although the producers could
+    # make it (a branch before the last producer): the most that can flow from the
+    # producers, at full speed, to the machines along the belts' directions. Full
+    # belts back up and pass items on, so in time a line gets there.
+    def unmet(give, take, nodes):
+        left = {n: r for n, r in give.items() if n in nodes}
+        used = {}  # (n, m) -> flow
+        rest = {}
+        back = {}
+        for n in nodes:
+            for m in succ.get(n, []):
+                if m in nodes: back.setdefault(m, []).append(n)
+        for n in sorted(take):
+            if n not in nodes: continue
+            need = take[n]
+            while need > 1e-6:  # search upstream from the machine for spare supply
+                came, q, hit = {n: None}, deque([n]), None
+                while q and hit is None:
+                    m = q.popleft()
+                    if left.get(m, 0) > 1e-9: hit = m; break
+                    for p in back.get(m, []):
+                        if p not in came: came[p] = m; q.append(p)
+                    for p in succ.get(m, []):  # take back what m sent on to p
+                        if p not in came and used.get((m, p), 0) > 1e-9: came[p] = m; q.append(p)
+                if hit is None: break
+                path, m = [], hit
+                while came[m] is not None: path.append((m, came[m])); m = came[m]
+                amt = min(need, left[hit])
+                for a, b in path:
+                    if b not in succ.get(a, []): amt = min(amt, used[(b, a)])
+                for a, b in path:
+                    if b in succ.get(a, []): used[(a, b)] = used.get((a, b), 0) + amt
+                    else: used[(b, a)] -= amt
+                left[hit] -= amt; need -= amt
+            if need > 0.05 * take[n]: rest[n] = need
+        return rest
+    rec["_starved"] = []
+    for it, nodes in by_item.items():
+        take = demand.get(it, {})
+        if not take or not most.get(it): continue
+        for n, r in sorted(unmet(most[it], take, nodes).items()):
+            rec["_starved"].append(f"{it} at {n}: gets ~{take[n] - r:.2f}/s, needs {take[n]:.2f}/s")
     flow = {}
     for it, nodes in by_item.items():
         f = steady(supply.get(it, {}), demand.get(it, {}), nodes)
@@ -751,6 +796,7 @@ if __name__ == "__main__":
     counts = {"ok": 0, "FAIL": 0, "skip": 0}
     fails = []
     slow_layouts = []  # belts over capacity (reported, not failed)
+    starved_layouts = []  # machines their belt cannot supply (reported, not failed)
     area = maxh = ents = n = 0
     # Biggest layouts first so no worker is left with a huge one at the end;
     # results are put back in input order.
@@ -764,12 +810,14 @@ if __name__ == "__main__":
             counts[status] += 1
             if status == "FAIL": fails.append((target, notes))
             if any(n_.startswith("slow:") for n_ in notes): slow_layouts.append(target)
+            if any(n_.startswith("starved:") for n_ in notes): starved_layouts.append(target)
             if st:
                 area += st[0]; maxh = max(maxh, st[1]); ents += st[2]; n += 1
             if verbose:
                 print(target, status); [print("   ", n_) for n_ in notes]
     print(counts)
     print(f"slow belts in {len(slow_layouts)} layouts")
+    print(f"starved machines in {len(starved_layouts)} layouts")
     if stats: print(f"layouts {n} area {int(area)} max height {maxh} entities {ents}")
     for target, notes in fails[:15]:
         print("FAIL", target); [print("   ", n_) for n_ in [n_ for n_ in notes if not n_.startswith("warning")][:6]]
