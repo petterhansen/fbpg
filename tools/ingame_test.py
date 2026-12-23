@@ -18,7 +18,8 @@ Nothing in %APPDATA%/Factorio is written: mods are linked or copied from there.
 import argparse, base64, json, math, os, re, shutil, subprocess, sys, time, zipfile, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(ROOT, "build", "Release", "layout_check.exe")
+# FBPG_LAYOUT_CHECK: another layout_check.exe, e.g. a copy that a rebuild does not touch.
+EXE = os.environ.get("FBPG_LAYOUT_CHECK") or os.path.join(ROOT, "build", "Release", "layout_check.exe")
 # The repository's data, not a synced copy next to the exe, unless FBPG_DATA_DIR says otherwise.
 DATA_DIR = os.environ.setdefault("FBPG_DATA_DIR", os.path.join(ROOT, "game-json"))
 QT_BIN = os.environ.get("FBPG_QT_BIN", r"C:\Users\s3dfe_tfsli9q\6.10.3\msvc2022_64\bin")
@@ -291,6 +292,8 @@ def report(target, mode, fold, rec, job, r):
         for x in ms:
             bad = {k: v for k, v in x["status"].items() if k in BAD}
             if bad: problems.append(f"{x['name']} at ({x['pos']['x']}, {x['pos']['y']}): {bad}")
+    dark = [ir for ir in r.get("inserter_report") or [] if ir["status"].get("no_power")]
+    if dark: problems.append(f"{len(dark)} inserters without power, first at ({dark[0]['pos']['x']}, {dark[0]['pos']['y']})")
     # Machines well below plan: what their inserters spend the time doing.
     inside = lambda p, bx: bx and bx[0]["x"] <= p["x"] <= bx[1]["x"] and bx[0]["y"] <= p["y"] <= bx[1]["y"]
     slow = sorted((mr for mr in r["machine_report"] if mr.get("box") and mr.get("utilization", 1) < 0.9 * min(

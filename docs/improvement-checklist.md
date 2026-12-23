@@ -60,7 +60,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   | Speed module 2 @0.2 | not run | 92% after 30 min |
 
   - Fixed: direct feeds were planned with the first consumer's need for all of them; a belt's dead end could point back into its own trunk, which then side-loaded onto one lane; a branch could leave the trunk before the last producer joined it; a merge splitter could put items on another item's belt; parts of a split step were handed to consumers without looking at the rates.
-  - The validator now counts "starved machines": machines whose belts cannot bring enough even though the producers could make it. Realistic targets in mode 4: 46 of 921 layouts, all seen in the sample were joined from several blocks. Remaining cause there: a step split into parts whose consumers do not divide evenly over the belts. Fix: connect the parts' belts.
+  - The validator counts "starved machines": machines whose belts cannot bring enough even though the producers could make it. Realistic targets in mode 4: 46 of 921 layouts, now 10. A split step now gets as many parts as its consumers need, and parts that feed one consumer merge into one belt; parts loaded on the same lane join from the side, onto the other one (a splitter keeps the lanes: two parts made 45/s instead of 64/s).
+  - Machines without power, the largest cause and never reported as a fault: 125 of 921 mode 4 layouts had 4,753 machines and inserters out of every pole's reach, and 62 had poles that were not joined. Columns were filled with spare inserters until no tile was left for a pole. One slot stays free now, and all of them are powered and joined. The validator fails a layout otherwise.
+  - Parts of a split fluid step were recorded as fluids that leave the layout, so the in-game test drained them.
+  - In game, mode 4: steel plate capsules @0.5 14% -> 101%, holmium chloride capsules @0.5 0% -> 101% after 1 h (0% was partly the test's own drain), beryllium sulfate capsules @2 30% -> 81% after 30 min, vitalic epoxy @0.1 30% -> 63-67% after 90 min.
+  - Left over: 10 layouts with starved machines (3 of them single 2D blocks where a machine beside a direct feed is short), and vitalic epoxy.
   - Slow start: machines planned at 100% load fill the belts slowly. Mode 5 plans 4% headroom (`dutyCap` 0.96); mode 4 does not, to stay dense.
   - Not looked into: advanced splitter @0.1 in mode 5 reaches 25% after 25 min.
 
@@ -103,9 +107,9 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - `run_checks.py` prints the badge counts per mode and exits with 1 on a FAIL or when fallbacks rise above `tools/fallback_baseline.json`. `--update-baseline` accepts new counts.
   - The mode 4 count for `--realistic` (12) comes from the full check after item 1; it was not run again.
 
-- [ ] **14. In-game coverage is a handful of targets**
-  - The static validator misses throughput faults such as those in item 8.
-  - Fix: an overnight batch of 50–100 targets for modes 4 and 5, stored as JSON and compared between commits. About 1 minute each.
+- [x] **14. In-game coverage is a handful of targets** (fixed)
+  - `tools/ingame_batch.py` measures the fixed list `tools/ingame_targets.txt` (40 targets, modes 4 and 5) with several games side by side, keeps the results as JSON, goes on after an interruption and compares with `tools/ingame_baseline.json`. A target that is short is measured again after a longer warm-up: low-rate lines need more than 15 minutes to fill their belts.
+  - The in-game test now also fails inserters without power.
 
 - [ ] **15. No automated tests or CI**
   - Fix: a GitHub Actions build plus the quick sample for modes 0, 1, 2 and 5, and unit tests for `LpSolver`, `PlannerImport` and the sync converter.
@@ -119,11 +123,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 - [ ] **17. Remaining mode 4 routing failures** (measured)
   - Now again 12 fallbacks: 5 failed between clusters, 4 used up all attempts, 3 could not route an export. Space elevator is new on the list.
+  - Update: 11 fallbacks. The routing search may take more steps on a large board; it used to stop after 400,000 with a free way left. Seven of the lines end with a belt nobody takes; the four examined have a recipe with 8 solid inputs, of which only 6 fit on belts, so the block has no port for the other two.
   - Wide beacon 2 ran out of search budget on a 123x1731 layout, so try squarer cluster packing first.
 
-- [ ] **18. Perimeter escape search allocates the whole board on every call** (read; cost not profiled)
-  - `escapeBeltToPerimeter` (`SynthLayout.cpp`) builds two arrays of width x height x 8 for a search of at most 15,000 steps.
-  - Fix: reuse buffers with a generation stamp, as `ad62a55` did for the pipe search.
+- [x] **18. Perimeter escape search was slow** (measured, fixed)
+  - 480 searches in the sample took 7.0 s, now 0.025 s, with identical blueprints. The arrays it allocated were a small part; the free-tile test went through every entity of the layout for each tile. It now looks at a grid.
 
 - [ ] **19. Inter-cluster pipe routes are scanned linearly** (read; cost not profiled)
   - `hierPipeRoutes` (`SynthLayout.cpp`). Fix: index it by fluid. Profile first.
@@ -137,10 +141,10 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 - [ ] **21. Very large functions**: `synthLayoutCore` about 3,250 lines, `generateLayout` 2,990, `synthLayout` 1,700. Item 1 came from one shared path serving two purposes. Split by stage (placement, pins, routing, output), with a settings struct per search profile.
 - [ ] **22. Two converters for the same data**: Python tools and `FactorioSync.cpp` already disagree (item 2). Keep one, or test both against the same fixture.
 - [ ] **23. Remaining fixed mod names**: `PowerPlant.cpp` still uses `kr-` machines and recipes, so those plants need Krastorio 2. Read them from data or hide the option.
-- [ ] **24. `pumpCapacity` in `LoadAnalysis.cpp:14`** always returns 1200 and has no callers. Remove it.
+- [x] **24. `pumpCapacity` in `LoadAnalysis.cpp`** always returned 1200 and had no callers. Removed.
 - [x] **25. Sprites after a sync**: `BlueprintView` loaded its sprite list once, so new sprites needed a restart. It now reloads whenever the game data changes.
 - [ ] **26. Licence files**: the repo has no licence file, and the portable zip names the LGPL for Qt without including its text. Add both.
-- [ ] **27. Outdated docs**: the README's layout list ends at mode 4, and `human-mode-plan.md` still gives 89% for the rocket control unit. Update both.
+- [x] **27. Outdated docs**: the README's layout list ended at mode 4, and `human-mode-plan.md` still gave 89% for the rocket control unit. Both updated.
 
 ## Checked and fine
 
@@ -150,4 +154,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. The rest of item 8, supported by item 14.
+1. The rest of item 8: what the in-game batch (item 14) finds.
+2. Item 17: recipes with more than 6 solid inputs.

@@ -3652,6 +3652,20 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     std::vector<int> partCounts;
     std::unordered_map<std::string, double> mergedRate; // item -> whole stage's rate, parts merge
     double beltCap = 0.0; // the most one belt between clusters carries
+    std::vector<std::vector<ProductionStage>> clusters;
+    int nClust = 0;
+    std::unordered_map<std::string, int> producerCluster; // the last one, for a split stage
+    std::unordered_map<std::string, std::vector<int>> producerClusters;
+    std::map<std::pair<int, std::string>, int> feedingPart; // (consuming cluster, item) -> producing cluster
+    std::map<std::pair<int, std::string>, int> mergesInto; // (producing cluster, item) -> the part whose belt it joins
+    std::map<std::pair<int, std::string>, double> trunkRate; // (producing cluster, item) -> what its belt carries, merged parts included
+    std::map<std::string, int> minParts; // item -> parts its consumers need, found by matching them
+    // Cuts the line into clusters and gives each split stage's consumers their part.
+    // Returns true when some stage needs more parts (minParts): cut again.
+    auto cutLine = [&]() -> bool {
+    parts.clear(); partCounts.clear(); mergedRate.clear(); clusters.clear();
+    producerCluster.clear(); producerClusters.clear(); feedingPart.clear(); mergesInto.clear(); trunkRate.clear();
+    bool again = false;
     {
         const bool space = settings.surface == Surface::Space;
         const std::string spaceBelt = spaceBeltName();
@@ -3697,6 +3711,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 k = (stageCounts[i] + kMaxClusterMach - 1) / kMaxClusterMach;
                 mergedRate[st.itemId] = st.targetRate;
             }
+            if (auto mp = minParts.find(st.itemId); mp != minParts.end() && k > 1) k = std::max(k, std::min(stageCounts[i], mp->second));
             for (int j = 0; j < k; ++j) {
                 ProductionStage part = st;
                 part.targetRate = st.targetRate / k;
@@ -3712,7 +3727,6 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
         }
     }
-    std::vector<std::vector<ProductionStage>> clusters;
     {
         int curMach = 0;
         clusters.emplace_back();
@@ -3729,23 +3743,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (split) curMach = kMaxClusterMach + 1; // nothing joins it
         }
     }
-    if (clusters.size() <= 1 && byProducts(stages)) return denseByProducts();
-    if (clusters.size() <= 1) return synthLayoutCore(stages, machineSelections, settings, nullptr, true);
-
-    const int nClust = static_cast<int>(clusters.size());
-    // Compute StripIO for each cluster (what it must import from earlier clusters
-    // and export to later clusters).
-    std::vector<StripIO> ios(nClust);
-    std::unordered_map<std::string, int> producerCluster; // the last one, for a split stage
-    std::unordered_map<std::string, std::vector<int>> producerClusters;
+    nClust = static_cast<int>(clusters.size());
     for (int ci = 0; ci < nClust; ++ci) {
         for (const auto& st : clusters[ci]) { producerCluster[st.itemId] = ci; producerClusters[st.itemId].push_back(ci); }
     }
     // Each cluster that takes a split stage's item gets it from one part. Give every
     // part the consumers it is to feed and the rate they need: equal parts left one
     // short with two big consumers while another's surplus had no way there.
+    // A consumer needing more than a part makes, or fewer consumers than parts: each
+    // consumer gets parts of its own, which merge into one belt on the way.
     // Consumers come after their producers, so from the last cluster back.
-    std::map<std::pair<int, std::string>, int> feedingPart; // (consuming cluster, item) -> producing cluster
     for (int ci = nClust - 1; ci >= 0; --ci) {
         const std::string item = clusters[ci][0].itemId;
         const std::vector<int>& prod = producerClusters[item];
@@ -3766,15 +3773,14 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             }
             if (r > 1e-9) { need.push_back({r, cj}); wanted += r; }
         }
-        if (need.size() < prod.size()) continue; // the parts' belts merge instead
+        if (synthDbg) {
+            std::cerr << "HIER_NEED " << item << " parts " << prod.size() << " make " << made << "/s, belt " << beltCap << ":";
+            for (const auto& [r, cj] : need) std::cerr << " " << cj << "=" << r;
+            std::cerr << std::endl;
+        }
+        if (need.empty()) continue;
         if (std::any_of(need.begin(), need.end(), [&](const auto& n) { return n.first > beltCap + 1e-9; })) continue;
         std::stable_sort(need.begin(), need.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::vector<double> load(prod.size(), 0.0);
-        for (const auto& [r, cj] : need) {
-            const size_t j = std::min_element(load.begin(), load.end()) - load.begin();
-            load[j] += r;
-            feedingPart[{cj, item}] = prod[j];
-        }
         // A part may fill a belt with its item or with its busiest ingredient, no more.
         double perItem = 1.0;
         const json& rec = m_recipes.at(clusters[ci][0].recipeId);
@@ -3783,13 +3789,62 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             for (auto el = rec["in"].begin(); el != rec["in"].end(); ++el)
                 if (!isFluid(el.key())) perItem = std::max(perItem, el.value().get<double>() / yield);
         const double partMax = beltCap / 0.95 / perItem;
+        std::vector<double> load(prod.size(), 0.0);
+        if (need.size() < prod.size() || need[0].first > partMax * 1.001) {
+            std::vector<int> n; // parts for each consumer
+            int sum = 0;
+            for (const auto& [r, cj] : need) { n.push_back(std::max(1, static_cast<int>(std::ceil(r / partMax - 1e-3)))); sum += n.back(); }
+            const int np = static_cast<int>(prod.size());
+            if (sum > np) {
+                if (sum <= 2 * np + 2 && minParts[item] < sum) { minParts[item] = sum; again = true; }
+                continue;
+            }
+            for (; sum < np; ++sum) { // the spare ones where a part has the most to make
+                size_t b = 0;
+                for (size_t k = 1; k < need.size(); ++k) if (need[k].first / n[k] > need[b].first / n[b]) b = k;
+                ++n[b];
+            }
+            size_t j = 0;
+            for (size_t k = 0; k < need.size(); ++k) {
+                const int trunk = prod[j];
+                feedingPart[{need[k].second, item}] = trunk;
+                trunkRate[{trunk, item}] = need[k].first + std::max(0.0, made - wanted) * n[k] / np;
+                for (int p = 0; p < n[k]; ++p, ++j) {
+                    load[j] = need[k].first / n[k];
+                    if (p > 0) mergesInto[{prod[j], item}] = trunk;
+                }
+            }
+        } else {
+            for (const auto& [r, cj] : need) {
+                const size_t j = std::min_element(load.begin(), load.end()) - load.begin();
+                load[j] += r;
+                feedingPart[{cj, item}] = prod[j];
+            }
+            // Consumers that do not fit onto the parts' belts (three of 48/s on two of 90/s)
+            // need another part; with one each they always fit.
+            const int more = static_cast<int>(prod.size()) + 1;
+            if (*std::max_element(load.begin(), load.end()) > partMax * 1.001 && more <= static_cast<int>(need.size()) && minParts[item] < more) {
+                minParts[item] = more;
+                again = true;
+            }
+        }
         for (size_t j = 0; j < prod.size(); ++j) {
             ProductionStage& part = clusters[prod[j]][0];
             const double rate = std::min(partMax, load[j] + std::max(0.0, made - wanted) / prod.size());
+            if (synthDbg) std::cerr << "HIER_PART " << item << " cluster " << prod[j] << ": was " << part.targetRate << "/s, now " << rate << "/s, consumers take " << load[j] << "/s, at most " << partMax << std::endl;
             part.machinesExact *= rate / part.targetRate;
             part.targetRate = rate;
         }
     }
+    return again;
+    };
+    for (int round = 0; cutLine() && round < 32; ++round) {}
+    if (clusters.size() <= 1 && byProducts(stages)) return denseByProducts();
+    if (clusters.size() <= 1) return synthLayoutCore(stages, machineSelections, settings, nullptr, true);
+
+    // Compute StripIO for each cluster (what it must import from earlier clusters
+    // and export to later clusters).
+    std::vector<StripIO> ios(nClust);
     for (int ci = 0; ci < nClust; ++ci) {
         ios[ci].bottom = (ci == 0);
         for (const auto& st : clusters[ci]) {
@@ -3810,7 +3865,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     }
     for (const auto& [it, rate] : mergedRate)
         for (int pc : producerClusters[it])
-            if (ios[pc].exports.count(it)) ios[pc].exportRate[it] = rate;
+            if (ios[pc].exports.count(it) && !mergesInto.count({pc, it})) ios[pc].exportRate[it] = rate;
+    for (const auto& [at, rate] : trunkRate)
+        if (ios[at.first].exports.count(at.second)) ios[at.first].exportRate[at.second] = rate;
 
     // Synthesize each cluster (2D Mode 4 first, per-cluster Mode 2 fallback if too tall/dense).
     struct ClusterBlock {
@@ -4262,6 +4319,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     // Pipe search buffers, reused: each search resets only the states it touched.
     std::vector<int> hfG(hierGridSize * 9, INT_MAX / 4), hfPar(hierGridSize * 9, -1);
     std::vector<int> hfTouched;
+    // Steps one search may take: a long way across a large board needs more than a fixed number.
+    const int kHierSteps = static_cast<int>(std::max<size_t>(400000, hierGridSize * 6));
     // Belt search buffers, valid per state while its stamp is the current search's.
     std::vector<int> hbG(hierGridSize * 8), hbPar(hierGridSize * 8);
     std::vector<signed char> hbHop(hierGridSize * 8);
@@ -4310,7 +4369,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
         // Parts of a split stage feed the consumers they were sized for (feedingPart):
         // first one consumer for each part, then the others, off that part's belt.
         std::vector<size_t> partFor; // index in exps for each of sortedImps, empty when any part will do
-        if (!exps[0].port.fluid && exps.size() > 1 && sortedImps.size() >= exps.size()) {
+        std::vector<std::pair<size_t, size_t>> joins; // (part, the part whose belt it merges into), indices in exps
+        size_t nTrunks = exps.size();
+        if (!exps[0].port.fluid && exps.size() > 1) {
             std::vector<std::vector<GlobalPort>> fed(exps.size());
             std::set<int> consumers;
             bool ok = true;
@@ -4322,26 +4383,50 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 if (!ok) break;
                 fed[e].push_back(gp);
             }
-            for (const auto& f : fed) ok = ok && !f.empty();
+            for (size_t e = 0; e < exps.size() && ok; ++e) {
+                auto mi = mergesInto.find({exps[e].cluster, item});
+                if (mi == mergesInto.end()) { ok = !fed[e].empty(); continue; }
+                size_t t = 0;
+                while (t < exps.size() && exps[t].cluster != mi->second) ++t;
+                ok = fed[e].empty() && t < exps.size();
+                joins.push_back({e, t});
+            }
+            if (!ok) joins.clear();
             if (ok) {
                 sortedImps.clear();
-                for (size_t e = 0; e < fed.size(); ++e) { sortedImps.push_back(fed[e][0]); partFor.push_back(e); }
+                nTrunks = exps.size() - joins.size();
+                for (size_t e = 0; e < fed.size(); ++e)
+                    if (!fed[e].empty()) { sortedImps.push_back(fed[e][0]); partFor.push_back(e); }
                 for (size_t e = 0; e < fed.size(); ++e)
                     for (size_t k = 1; k < fed[e].size(); ++k) { sortedImps.push_back(fed[e][k]); partFor.push_back(e); }
             }
         }
         struct BeltNode { int x, y, dir; size_t entIdx; int src; }; // src: index in exps of the belt's export
         std::vector<BeltNode> placedStraight;
+        // Items/s on the left and right lane of each export's belt, parts merged into it
+        // included. A splitter keeps the lanes: two belts loaded on the same one carry no
+        // more than one of them, so such a part joins from the side, onto the other lane.
+        struct Lanes { double left = 0.0, right = 0.0; };
+        std::vector<Lanes> laneLoad;
+        for (const auto& gp : exps) {
+            double rate = 0.0;
+            for (const auto& st : clusters[gp.cluster]) if (st.itemId == item) rate += st.targetRate;
+            const double known = gp.port.left + gp.port.right;
+            laneLoad.push_back(known > 1e-9 ? Lanes{rate * gp.port.left / known, rate * gp.port.right / known} : Lanes{rate / 2.0, rate / 2.0});
+        }
         // A fluid's further exports (the parts of a split stage) join the pipe its
         // imports already have: one more route each, from that pipe to the export.
         // A solid stage split by machine count merges its further exports into a
         // belt already carrying the item, through a splitter (mergedRate).
-        const bool beltMerge = !exps[0].port.fluid && mergedRate.count(item) && exps.size() > sortedImps.size();
+        // Parts matched with a consumer (joins) merge into the belt that goes there.
+        const bool beltMerge = !exps[0].port.fluid && partFor.empty() && mergedRate.count(item) && exps.size() > sortedImps.size();
         const size_t nRoutes = exps[0].port.fluid ? sortedImps.size() + exps.size() - 1
+                             : !joins.empty() ? sortedImps.size() + joins.size()
                              : beltMerge          ? exps.size() : sortedImps.size();
         for (size_t ii = 0; ii < nRoutes; ++ii) {
             const bool extraExp = ii >= sortedImps.size();
-            const size_t ei = !extraExp ? (partFor.empty() ? std::min(ii, exps.size() - 1) : partFor[ii]) : exps[0].port.fluid ? ii - sortedImps.size() + 1 : ii;
+            const size_t ei = !extraExp ? (partFor.empty() ? std::min(ii, exps.size() - 1) : partFor[ii]) : exps[0].port.fluid ? ii - sortedImps.size() + 1
+                            : !joins.empty() ? joins[ii - sortedImps.size()].first : ii;
             const LayoutPort& ep = exps[ei].port;
             const LayoutPort& ip = extraExp ? sortedImps.back().port : sortedImps[ii].port;
             int curSrc = static_cast<int>(ei);
@@ -4354,9 +4439,34 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 // output leads nowhere, so everything leaves on the trunk: no belt may lie
                 // or start in front of it (it put steel ingots on the product's belt).
                 int best = -1, bestD = INT_MAX, bestTx = 0, bestTy = 0;
+                // Ways to join: 0 splitter, -1 from the left, 1 from the right; fullest lane first.
+                const bool matched = !joins.empty();
+                int how = 0;
+                std::vector<std::pair<double, int>> ways = {{0.0, 0}};
+                if (matched) {
+                    const LayoutPort& trunk = exps[joins[ii - sortedImps.size()].second].port;
+                    const Lanes& t = laneLoad[joins[ii - sortedImps.size()].second];
+                    const Lanes& p = laneLoad[ei];
+                    const double lane = getBeltSpeed(trunk.belt.empty() ? "transport-belt" : trunk.belt) / 2.0;
+                    auto over = [&](double l, double r) { return std::max(0.0, std::max(l, r) - lane * 1.001); };
+                    ways = {{over(t.left + p.left, t.right + p.right), 0},
+                            {over(t.left + p.left + p.right, t.right), -1},
+                            {over(t.left, t.right + p.left + p.right), 1}};
+                    std::stable_sort(ways.begin(), ways.end(), [](const auto& a, const auto& b) { return a.first < b.first - 1e-9; });
+                }
+                for (size_t w = 0; w < ways.size() && best < 0; ++w) {
+                how = ways[w].second;
                 for (size_t bi = 0; bi < placedStraight.size(); ++bi) {
                     const BeltNode& bn = placedStraight[bi];
+                    if (!joins.empty() && bn.src != static_cast<int>(joins[ii - sortedImps.size()].second)) continue;
                     const int fx = fbpg::dxOf(bn.dir), fy = fbpg::dyOf(bn.dir);
+                    if (how != 0) { // the last belt lies beside the trunk, facing it
+                        const int tx = bn.x - how * fy, ty = bn.y + how * fx;
+                        if (!board.in(tx, ty) || board.f(tx, ty) != 0 || allPortTiles.count({tx, ty}) || reservedApproach.count({tx, ty})) continue;
+                        const int d = std::abs(tx - ep.x) + std::abs(ty - ep.y);
+                        if (d < bestD) { bestD = d; best = static_cast<int>(bi); bestTx = tx; bestTy = ty; }
+                        continue;
+                    }
                     for (int side : {-1, 1}) {
                         const int tx = bn.x + side * fy, ty = bn.y + side * fx; // beside the trunk
                         const int bx = tx - fx, by = ty - fy;                   // behind that
@@ -4369,6 +4479,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                         if (d < bestD) { bestD = d; best = static_cast<int>(bi); bestTx = tx; bestTy = ty; }
                     }
                 }
+                }
                 if (best < 0) {
                     if (synthDbg) {
                         int east = 0;
@@ -4379,6 +4490,17 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     return failAt(item, "no_merge_splitter");
                 }
                 const BeltNode bn = placedStraight[best];
+                if (matched) {
+                    Lanes& t = laneLoad[bn.src];
+                    const Lanes& p = laneLoad[ei];
+                    if (how == 0) { t.left += p.left; t.right += p.right; }
+                    else (how < 0 ? t.left : t.right) += p.left + p.right;
+                }
+                if (how != 0) {
+                    placedStraight.erase(placedStraight.begin() + best);
+                    mergeGx = bestTx; mergeGy = bestTy;
+                    goalDir = bestTx < bn.x ? Direction::East : bestTx > bn.x ? Direction::West : bestTy < bn.y ? Direction::South : Direction::North;
+                } else {
                 const LayoutPort& trunk = exps[bn.src].port;
                 std::string splName = trunk.belt.empty() ? "splitter" : trunk.belt;
                 size_t p = splName.find("transport-belt");
@@ -4393,8 +4515,9 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 placedStraight.erase(placedStraight.begin() + best);
                 mergeGx = bestTx - fbpg::dxOf(bn.dir); mergeGy = bestTy - fbpg::dyOf(bn.dir);
                 goalDir = bn.dir;
+                }
                 mergedExports.insert({ep.x, ep.y});
-            } else if (ii >= exps.size() && !ep.fluid) {
+            } else if (ii >= nTrunks && !ep.fluid) {
                 bool branched = false;
                 for (size_t bi = 0; bi < placedStraight.size() && !branched; ++bi) {
                     const BeltNode& bn = placedStraight[bi];
@@ -4529,7 +4652,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 int goalSt = -1;
                 bool found = false;
                 int exp = 0;
-                while (!pq.empty() && exp < 400000) {
+                while (!pq.empty() && exp < kHierSteps) {
                     auto [f, st] = pq.top(); pq.pop();
                     if (st / 9 == goalId) { found = true; goalSt = st; break; }
                     int id = st / 9, ds = st % 9;
@@ -4760,7 +4883,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 int bestGoalS = -1;
                 bool found = false;
                 int exp = 0;
-                while (!pq.empty() && exp < 400000) {
+                while (!pq.empty() && exp < kHierSteps) {
                     auto [f, s] = pq.top(); pq.pop();
                     int isH = s & 1, di = (s >> 1) & 3, cell = s >> 3;
                     int x = board.x0 + (cell % board.w), y = board.y0 + (cell / board.w);
@@ -4982,7 +5105,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (!gp.port.fluid && !used.count({gp.port.x, gp.port.y})) {
                 const auto ii = impsByItem.find(gp.port.item);
                 const size_t nImp = ii == impsByItem.end() ? 0 : ii->second.size();
-                if (nImp == 0 || nImp >= expByItem[gp.port.item].size()) return fallbackDense("export_unrouted");
+                if (nImp == 0 || nImp >= expByItem[gp.port.item].size()) {
+                    if (synthDbg) {
+                        std::cerr << "HIER_UNROUTED " << gp.port.item << " of cluster " << gp.cluster << ", exports from";
+                        for (const auto& e : expByItem[gp.port.item]) std::cerr << " " << e.cluster;
+                        std::cerr << ", imports by";
+                        if (nImp) for (const auto& i : ii->second) std::cerr << " " << i.cluster;
+                        std::cerr << std::endl;
+                    }
+                    return fallbackDense("export_unrouted");
+                }
                 ++stranded[gp.port.item];
             }
         for (const auto& [item, n] : stranded) {
@@ -5023,6 +5155,19 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             for (const auto& t : c.to) combined.connections[target].to.push_back({t.first + dx, t.second + dy});
         }
     }
+    // The parts of a split fluid stage share one pipe, so each feeds every consumer. A
+    // connection without one means a fluid that leaves the layout.
+    for (const auto& [item, prod] : producerClusters) {
+        if (prod.size() < 2 || !isFluid(item)) continue;
+        std::vector<int> conns;
+        std::vector<std::pair<int, int>> to;
+        for (int pc : prod)
+            if (auto ec = exportConnIdx.find({pc, item}); ec != exportConnIdx.end()) conns.push_back(ec->second);
+        for (int k : conns) to.insert(to.end(), combined.connections[k].to.begin(), combined.connections[k].to.end());
+        std::sort(to.begin(), to.end());
+        to.erase(std::unique(to.begin(), to.end()), to.end());
+        for (int k : conns) combined.connections[k].to = to;
+    }
 
     // Label final product exits and extend final outputs / buried raw inputs along the shortest clear cardinal ray to the perimeter.
     {
@@ -5032,13 +5177,29 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (combined.entities[i].name == "display-panel" && combined.entities[i].text.rfind("OUT:", 0) == 0)
                 labeledEnds.insert({combined.footprints[i][0], combined.footprints[i][1]});
         }
+        // How many footprints lie on each board tile; entities added since the last look are counted first.
+        std::vector<int> covered(static_cast<size_t>(board.w) * board.h, 0);
+        size_t coveredUpTo = 0;
+        auto cover = [&](const std::array<int, 4>& f, int by) {
+            for (int y = f[1]; y < f[1] + f[3]; ++y)
+                for (int x = f[0]; x < f[0] + f[2]; ++x)
+                    if (board.in(x, y)) covered[board.at(x, y)] += by;
+        };
         auto fpFree = [&](int x, int y, int ignoreIdx = -1) {
-            for (size_t i = 0; i < combined.footprints.size(); ++i) {
-                if (static_cast<int>(i) == ignoreIdx) continue;
-                const auto& f = combined.footprints[i];
-                if (x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]) return false;
-            }
+            for (; coveredUpTo < combined.footprints.size(); ++coveredUpTo) cover(combined.footprints[coveredUpTo], 1);
+            auto on = [&](const std::array<int, 4>& f) { return x >= f[0] && x < f[0] + f[2] && y >= f[1] && y < f[1] + f[3]; };
+            if (board.in(x, y)) return covered[board.at(x, y)] == (ignoreIdx >= 0 && on(combined.footprints[ignoreIdx]) ? 1 : 0);
+            for (size_t i = 0; i < combined.footprints.size(); ++i)
+                if (static_cast<int>(i) != ignoreIdx && on(combined.footprints[i])) return false;
             return true;
+        };
+        auto movePanel = [&](int pi, int x, int y) {
+            fpFree(x, y); // counts what is new, so the old tile is counted
+            cover(combined.footprints[pi], -1);
+            combined.entities[pi].x = x + 0.5;
+            combined.entities[pi].y = y + 0.5;
+            combined.footprints[pi] = {x, y, 1, 1};
+            cover(combined.footprints[pi], 1);
         };
         auto findBeltAt = [&](int x, int y) -> int {
             for (size_t i = 0; i < combined.entities.size(); ++i) {
@@ -5077,6 +5238,8 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             return steps;
         };
 
+        // Its buffers, reused: each search resets only the states the last one touched.
+        std::vector<int> escG(static_cast<size_t>(board.w) * board.h * 8, INT_MAX / 4), escPar(escG.size(), -1), escTouched;
         auto escapeBeltToPerimeter = [&](int startX, int startY, int startDir, bool forward,
                                          std::string beltName, int ignorePanelIdx,
                                          int& outEndX, int& outEndY, int& outEndDir) -> bool {
@@ -5085,8 +5248,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
             if (upos != std::string::npos) ugName.replace(upos, std::string("transport-belt").size(), "underground-belt");
             int ugMax = ugMaxMap.count(ugName) ? ugMaxMap[ugName] : 5;
             int ugId = board.nameId(ugName);
-            const int bw = board.w, bh = board.h;
-            const int nStates = bw * bh * 8;
+            const int bw = board.w;
             auto sid = [&](int x, int y, int di, int h) { return (((y - board.y0) * bw + (x - board.x0)) * 4 + di) * 2 + h; };
             auto minPerimDist = [&](int x, int y) {
                 int dW = std::max(0, x - (minEntX - 1));
@@ -5101,12 +5263,16 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     return false;
                 return fpFree(x, y, ignorePanelIdx);
             };
-            std::vector<int> gCost(nStates, INT_MAX / 4), parent(nStates, -1);
+            for (int t : escTouched) { escG[t] = INT_MAX / 4; escPar[t] = -1; }
+            escTouched.clear();
+            std::vector<int>& gCost = escG;
+            std::vector<int>& parent = escPar;
             using QItem = std::pair<int, int>;
             std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
             int initDi = fbpg::dirIndex(forward ? startDir : fbpg::opposite(startDir));
             int s0 = sid(startX, startY, initDi, 0);
             gCost[s0] = 0;
+            escTouched.push_back(s0);
             pq.push({10 * minPerimDist(startX, startY), s0});
             int bestGoal = -1;
             int exp = 0;
@@ -5133,6 +5299,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     int ng = gCost[s] + 10 + (nd != curD ? 4 : 0);
                     int ns = sid(nx, ny, ndi, 0);
                     if (ng < gCost[ns]) {
+                        escTouched.push_back(ns);
                         gCost[ns] = ng; parent[ns] = s;
                         pq.push({ng + 10 * minPerimDist(nx, ny), ns});
                     }
@@ -5153,6 +5320,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                             int ng = gCost[s] + 10 * k + 18;
                             int ns = sid(ex, ey, di, 1);
                             if (ng < gCost[ns]) {
+                                escTouched.push_back(ns);
                                 gCost[ns] = ng; parent[ns] = s;
                                 pq.push({ng + 10 * minPerimDist(ex, ey), ns});
                             }
@@ -5348,10 +5516,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                 }
                 c.from = {bestEx, bestEy};
                 if (pi >= 0) {
-                    int lx = bestEx + dx, ly = bestEy + dy;
-                    combined.entities[pi].x = lx + 0.5;
-                    combined.entities[pi].y = ly + 0.5;
-                    combined.footprints[pi] = {lx, ly, 1, 1};
+                    movePanel(pi, bestEx + dx, bestEy + dy);
                 }
             } else if (sx > minEntX && sx < maxEntX - 1 && sy > minEntY && sy < maxEntY - 1) {
                 int escX = sx, escY = sy, escD = inDir;
@@ -5359,10 +5524,7 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
                     c.from = {escX, escY};
                     if (pi >= 0) {
                         int opp = fbpg::opposite(escD);
-                        int lx = escX + fbpg::dxOf(opp), ly = escY + fbpg::dyOf(opp);
-                        combined.entities[pi].x = lx + 0.5;
-                        combined.entities[pi].y = ly + 0.5;
-                        combined.footprints[pi] = {lx, ly, 1, 1};
+                        movePanel(pi, escX + fbpg::dxOf(opp), escY + fbpg::dyOf(opp));
                     }
                 }
             }

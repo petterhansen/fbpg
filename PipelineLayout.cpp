@@ -324,6 +324,7 @@ struct Row {
     bool fromBelow = false;    // external input enters from below the bus at `start` (dense: belts; compact, dense: fluids)
     bool drainDown = false;    // drain row that runs straight down through the bus instead of to the right edge
     bool exportRight = false;  // fold: runs on to the right edge, where a later strip picks it up
+    double exportNorth = 0.0, exportSouth = 0.0; // items/s on each lane where it leaves
     bool imported = false;     // fold: arrives at the left edge from an earlier strip (no label)
     bool sink = false;         // collector row of a split product nobody consumes
     int sinkX = INT_MIN;       // sink rows: x of the last tile
@@ -2453,6 +2454,15 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             double out = 0.0;
             for (const auto& b : blocks)
                 if (b.solidOutput && b.stage->itemId == row.item) out += b.outputRate;
+            for (const auto& b : blocks) { // the lane each sub-column loads (as in the row's joins)
+                if (!b.solidOutput || b.chainNext || b.stage->itemId != row.item) continue;
+                bool south = b.southSide;
+                if (b.outX() == row.start) south = b.mirror != b.outByLoader;
+                else
+                    for (size_t k = 0; k < row.joins.size() && k < row.joinSouth.size(); ++k)
+                        if (row.joins[k] == b.outX()) south = row.joinSouth[k];
+                (south ? row.exportSouth : row.exportNorth) += b.outputRate;
+            }
             auto er = io->exportRate.find(row.item); // a split stage's part carries the whole stage
             if (er != io->exportRate.end()) out = std::max(out, er->second);
             row.needSpeed = row.external ? std::max(row.needSpeed, tiers.back().speed) : std::max(row.needSpeed, 2.0 * out);
@@ -3038,9 +3048,38 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         std::vector<int> nLeft = allocate(left, static_cast<int>(freeL.size()));
         std::vector<int> nRight = allocate(right, static_cast<int>(freeR.size()));
+        // A column of inserters without a gap leaves no tile for a pole, and what stands
+        // beside it no power. Where the machines fill every slot, one stays free for each
+        // stretch a small pole covers, if the other inserters keep up without it.
+        constexpr int kPoleSpan = 9; // rows a medium pole reaches (4.5 tiles up and down)
+        struct Spare { std::vector<Feed> feeds; std::vector<int> n; int lastFree = 0; bool ok = false; };
+        auto spareSlot = [&](const std::vector<Feed>& feeds, const std::vector<int>& n, size_t slots) {
+            Spare s{feeds, {}, b.top - kPoleSpan / 2 - 1, false};
+            if (feeds.empty() || std::accumulate(n.begin(), n.end(), 0) < static_cast<int>(slots) || slots <= feeds.size()) return s;
+            const size_t nWarnings = info.warnings.size();
+            const auto warnedBefore = warned;
+            s.n = allocate(s.feeds, static_cast<int>(slots) - 1);
+            s.ok = info.warnings.size() == nWarnings; // a trial: its warnings do not count
+            info.warnings.resize(nWarnings);
+            warned = warnedBefore;
+            for (size_t f = 0; f < s.feeds.size(); ++f) s.ok = s.ok && s.feeds[f].rate <= s.n[f] * s.feeds[f].perInserter * 1.0001;
+            return s;
+        };
+        Spare spareL = b.chainPrev ? Spare{} : spareSlot(left, nLeft, freeL.size());
+        Spare spareR = next ? Spare{} : spareSlot(right, nRight, freeR.size());
+        // Machine at `top` leaves its last slot free: the next one's would be too far away.
+        auto leavesSlot = [&](Spare& s, const std::vector<int>& free, int top) {
+            if (!s.ok || top + b.h + free.back() - s.lastFree <= kPoleSpan) return false;
+            s.lastFree = top + free.back();
+            return true;
+        };
 
         for (int i = 0; i < b.count; ++i) {
             int top = b.top + b.machineOff(i);
+            const bool slotL = leavesSlot(spareL, freeL, top), slotR = leavesSlot(spareR, freeR, top);
+            const std::vector<Feed>& feedsL = slotL ? spareL.feeds : left;
+            const std::vector<Feed>& feedsR = slotR ? spareR.feeds : right;
+            const std::vector<int>& countL = slotL ? spareL.n : nLeft;
             BlueprintEntity& m = add(b.machine.blueprintName, b.x0 + 3 + b.w / 2.0, top + b.bodyH() / 2.0, b.direction,
                                      b.x0 + 3, top, b.w, b.bodyH());
             m.recipe = b.stage->recipeId;
@@ -3058,10 +3097,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             }
             // An inserter's direction points at its pickup side.
             size_t slot = 0;
-            for (size_t f = 0; f < left.size(); ++f)
-                for (int k = 0; k < nLeft[f] && slot < freeL.size(); ++k) add1(left[f].name, b.X(2), top + freeL[slot++], left[f].dir);
+            for (size_t f = 0; f < feedsL.size(); ++f)
+                for (int k = 0; k < countL[f] && slot < freeL.size(); ++k) add1(feedsL[f].name, b.X(2), top + freeL[slot++], feedsL[f].dir);
             slot = 0;
-            std::vector<int> rowsR = freeR, nR = nRight;
+            std::vector<int> rowsR = freeR, nR = slotR ? spareR.n : nRight;
             if (next && !right.empty()) { // the next stage's chests take some rows of the right column
                 rowsR.clear();
                 for (int y : freeR) {
@@ -3074,13 +3113,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 }
                 nR = allocate(right, static_cast<int>(rowsR.size()));
             }
-            for (size_t f = 0; f < right.size(); ++f)
+            for (size_t f = 0; f < feedsR.size(); ++f)
                 for (int k = 0; k < nR[f] && slot < rowsR.size(); ++k) {
-                    BlueprintEntity& e = add1(right[f].name, b.X(3 + b.w), top + rowsR[slot++],
-                                              right[f].name == outLoader ? (right[f].dir + 8) % 16 : right[f].dir);
-                    if (right[f].name == outLoader) e.undergroundType = "output"; // unloads the machine, faces the belt
-                    e.itemFilter = right[f].only.empty() ? right[f].except : right[f].only;
-                    e.filterBlacklist = right[f].only.empty() && !right[f].except.empty();
+                    BlueprintEntity& e = add1(feedsR[f].name, b.X(3 + b.w), top + rowsR[slot++],
+                                              feedsR[f].name == outLoader ? (feedsR[f].dir + 8) % 16 : feedsR[f].dir);
+                    if (feedsR[f].name == outLoader) e.undergroundType = "output"; // unloads the machine, faces the belt
+                    e.itemFilter = feedsR[f].only.empty() ? feedsR[f].except : feedsR[f].only;
+                    e.filterBlacklist = feedsR[f].only.empty() && !feedsR[f].except.empty();
                 }
             if (b.chainPrev) {
                 if (b.directChain) {
@@ -3542,7 +3581,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (yt > rowY(r) + 1) column(tier.belt, endX, rowY(r) + 1, yt - 1, dir);
             else if (yt < rowY(r) - 1) column(tier.belt, endX, yt + 1, rowY(r) - 1, dir);
         }
-        if (row.exportRight) info.ports.push_back({row.item, false, false, rightEdge + 1, rowY(r), tier.belt, tier.underground});
+        if (row.exportRight) info.ports.push_back({row.item, false, false, rightEdge + 1, rowY(r), tier.belt, tier.underground, false, 0.0, false, row.exportNorth, row.exportSouth});
         else if (row.sink) conn.to.push_back({row.sinkX, rowY(r)});
         if (row.exportRight && io->wholeLine) conn.to.push_back({rightEdge, rowY(r)});
         if (!row.mixed) {
@@ -4113,7 +4152,6 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 return true;
             };
             grow();
-            bool joined = true;
             const double maxReach = std::max(reach, fbReach);
             // Kruskal over nearby pairs, bridging the gaps that are too long.
             for (const auto& [d, i, j] : nearPairs(2.0 * maxReach)) {
@@ -4121,27 +4159,33 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 if (d <= pairReach(i, j)) unite(i, j);
                 else if (!bridge(i, j)) {
                     inside = false;
-                    if (!bridge(i, j)) joined = false;
+                    bridge(i, j); // or a later pair joins the two groups
                     inside = true;
                 }
             }
-            // Groups further apart than two cells: closest pair between groups.
+            // Groups still apart: the closest pairs between them, until one can be bridged.
+            bool joined = true;
             for (int guard = 0; guard < 1000 && joined && !poleIdx.empty(); ++guard) {
-                int a = -1, b = -1;
-                double best = 1e18;
-                int root0 = find(0);
+                std::vector<std::tuple<double, int, int>> pairs;
+                const int root0 = find(0);
                 for (size_t i = 0; i < poleIdx.size(); ++i) {
                     if (find(static_cast<int>(i)) != root0) continue;
-                    for (size_t j = 0; j < poleIdx.size(); ++j) {
-                        if (find(static_cast<int>(j)) == root0) continue;
-                        double d = dist(poleIdx[i], poleIdx[j]);
-                        if (d < best) { best = d; a = static_cast<int>(i); b = static_cast<int>(j); }
-                    }
+                    for (size_t j = 0; j < poleIdx.size(); ++j)
+                        if (find(static_cast<int>(j)) != root0) pairs.push_back({dist(poleIdx[i], poleIdx[j]), static_cast<int>(i), static_cast<int>(j)});
                 }
-                if (a < 0) break;
-                if (!bridge(a, b)) {
-                    inside = false;
-                    if (!bridge(a, b)) joined = false;
+                if (pairs.empty()) break;
+                constexpr size_t kTries = 200;
+                const size_t tries = std::min(kTries, pairs.size());
+                std::partial_sort(pairs.begin(), pairs.begin() + tries, pairs.end());
+                joined = false;
+                for (size_t t = 0; t < tries && !joined; ++t) {
+                    const auto [d, a, b] = pairs[t];
+                    joined = d <= pairReach(a, b);
+                    if (joined) unite(a, b);
+                    for (bool in : {true, false}) {
+                        inside = in;
+                        joined = joined || bridge(a, b);
+                    }
                     inside = true;
                 }
             }

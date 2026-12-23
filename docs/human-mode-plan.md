@@ -1,5 +1,7 @@
 # Mode 5: Human / Tileable Layout Plan
 
+> The original plan, kept as a design record. Its figures are from 2026-12-21; `improvement-checklist.md` has the current state.
+
 ## Goal
 
 Design a new deterministic layout mode (`GlobalSettings::layoutMode == 5`) that combines the lessons learned from Mode 4 (Synthesizer) with the ergonomics of hand-built Factorio blueprints:
@@ -96,6 +98,12 @@ Reuse existing placement and orientation primitives inside deterministic row tem
 3. **Mode 5 fallback**: if a very exotic multi-fluid recipe cannot fit the manifold template, fall back cleanly to Mode 2 (with a clear badge) or Mode 4?
 
 ---
+
+## Status (2026-12-23)
+
+- Rocket control unit @0.5: a stack of 2 copies makes 105% of its plan in game (89% on 2026-12-21). Causes fixed since: lanes shared by two item columns, machines planned at 100% load, and direct feeds sized for one consumer.
+- Realistic targets: 921 ok, 0 FAIL, 845 tileable with rails for every input and output, 2 fallbacks.
+- Mode 5 is larger than planned: rails and pipe rows cost area, and the macro grid is rarely used because lines with fluids are excluded (checklist item 16).
 
 ## Status (2026-12-21)
 

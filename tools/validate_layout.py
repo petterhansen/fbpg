@@ -11,6 +11,8 @@ Reads JSON lines from check.exe (stdin), decodes each blueprint and checks:
   * fluids: every pipe network carries one fluid, every used machine port is
     on a network with a source of its fluid (producer port or external input),
     and no unused port is connected (needs fluid-ports.json next to data.json)
+  * power: a pole reaches every machine and inserter, and all poles are joined
+    (from the layout's own warnings)
   * train stations (FBPG_TRAINS=1, "stations" in the line): rails and stops on
     the 2x2 rail grid, wagons on the rails, inserters wagon -> chest -> belt
     (loading: belt -> chest -> wagon) with the group's item, pumps from wagons
@@ -582,6 +584,8 @@ def validate(line):
             problems.append(f"load: C++ finds {rec['pipe_segments']} pipe segments, Python {len(ext)}")
     if slow and not any("fastest belt" in w for w in rec["warnings"]):
         problems.append("belt over capacity with no warning that the line needs more than one belt can carry")
+    # Machines out of every pole's reach stand still, and so does what they feed.
+    problems += [w for w in rec["warnings"] if w.startswith(("Power: no room", "Power: could not connect"))]
     return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"starved: {w}" for w in rec.get("_starved", [])[:5]] + [f"warning: {w}" for w in rec["warnings"]]
 
 

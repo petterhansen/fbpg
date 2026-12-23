@@ -38,8 +38,7 @@ struct LoadReport {
     std::vector<LoadEntry> bottlenecks(double minRatio = 0.9, int max = 8) const;
 };
 
-// Pipe throughput assumed per segment, and per pump.
+// Pipe throughput assumed per segment (pumps: DataProcessor::pumpRateOf).
 constexpr double kPipeCapacity = 6000;
-double pumpCapacity(const std::string& name);
 
 LoadReport analyzeLoad(const LayoutInfo& layout, const std::vector<ProductionStage>& stages, const DataProcessor& data);

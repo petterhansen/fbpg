@@ -33,6 +33,7 @@ flowchart LR
     subgraph Layout["Layout Engines"]
         BUS["Mode 0–3: Pipeline / Fold / TrainStation"]
         SYN["Mode 4: SynthLayout + GridRouter"]
+        HUM["Mode 5: HumanLayout"]
         PWR["PowerPlant.cpp"]
     end
 
@@ -48,11 +49,14 @@ flowchart LR
     P --> LP
     LP --> BUS
     LP --> SYN
+    LP --> HUM
     P --> PWR
     BUS --> LA
     SYN --> LA
+    HUM --> LA
     BUS --> BP
     SYN --> BP
+    HUM --> BP
     PWR --> BP
     LA --> GUI
     M --> GUI
@@ -90,6 +94,10 @@ flowchart LR
   - **Pipeline extent**: Factorio 2.x carries no fluid in a pipe network whose bounding box is more than 320 tiles on either axis (measured; length and throughput do not matter). Networks that are too large are split with pumps (K2 steel pump above 1200/s).
   - **Hierarchical 2D** clustering for large multi-stage chains with a skyline tower-guard penalty, negotiated inter-cluster routing (several passes with history costs and rip-up), and an interactive **Optimize 2D…** time-budgeted seed search.
   - **Perimeter I/O escape**: final product exits are labeled, buried raw inputs and final outputs are extended along the shortest clear ray, and landlocked cluster I/O runs a best-effort A* escape to the outer perimeter.
+- **Mode 5: Human / Tileable ([HumanLayout.cpp](HumanLayout.cpp))**:
+  - Straight, readable lines on a single belt tier, with about 4% spare machine capacity.
+  - Most blueprints stack: raw items and fluids, products and by-products run on vertical rails, and the badge says how many copies fit before a rail is full and which item limits it. Fluid rails get a pump per copy, so a stack is not bound by the 320-tile pipeline extent.
+  - Costs area: use mode 4 for the smallest footprint, mode 5 to read, extend or stack a line.
 
 ```mermaid
 flowchart TD
@@ -172,7 +180,7 @@ $env:FBPG_BEACONS="1"; python tools/run_checks.py --quick --modes 4
 # Every target at the rate a player would build it for (tools/realistic_targets.py:
 # rocket capacity / 200 per second, 100/s for fluids, lowered until the plan fits in
 # about 300 machines), instead of 1/s each
-python tools/run_checks.py --realistic --modes "0 1 2 4"
+python tools/run_checks.py --realistic --modes "0 1 2 4 5"
 
 # Mode 5: stack two copies of each tileable blueprint (or "max", as many as the badge says) and check them
 $env:FBPG_MODE="5"; .\build\Release\layout_check.exe item-concrete | python tools/stack_copies.py 2 | python tools/validate_layout.py game-json/data.json
@@ -195,7 +203,14 @@ setup in `tools/ingame/run`) and measures delivered output, every machine's stat
 inserters of machines below plan, and belt contents (`--json` keeps them). Mode 4 lines
 fill long belts first: judge a shortfall with a long `--warmup` (e.g. 10800) before
 calling it a layout fault. With `--mode 5 --copies N` it stacks N copies of a tileable
-blueprint; `FBPG_INGAME_RUN` picks another run folder, so tests can run side by side. `tools/ingame_inserter_probe.py` measures real inserter speeds.
+blueprint; `FBPG_INGAME_RUN` picks another run folder, so tests can run side by side.
+
+`tools/ingame_batch.py` measures the fixed list `tools/ingame_targets.txt` in modes 4 and 5,
+three games at a time, and compares it with `tools/ingame_baseline.json`: it exits with 1 when a
+target lost rate. Meant for a long unattended run; `--only 10` is a short one, and a run with the
+same `--out` file goes on where it stopped.
+
+`tools/ingame_inserter_probe.py` measures real inserter speeds.
 `tools/ingame_resource_probe.py` records every resource's products and which ones Nauvis
 generates (`resource_products`, `nauvis_resources`, `offworld_items` in
 `game-json/fluid-ports.json`); rerun it after changing the mod set.
@@ -214,6 +229,7 @@ Test-only switches read by `layout_check` (and so by `ingame_test.py`):
 - `LoadAnalysis.*` — Belt, pipe, and machine utilization estimator feeding the load overlay and bottleneck list.
 - `PipelineLayout.cpp`, `FoldLayout.cpp`, `TrainStation.cpp` — Bus/pipeline/folded layout generators and train station builders.
 - `SynthLayout.cpp`, `GridRouter.h` — Mode 4 2D Simulated Annealing + negotiated-congestion A* belt/pipe synthesizer, hierarchical cluster router, and perimeter I/O escape.
+- `HumanLayout.cpp` — Mode 5 readable, tileable layouts: rails, repeat count, and a macro grid for lines without fluids.
 - `PowerPlant.cpp` — Steam, Nuclear, Solar, Gas, and Biomethanol power plant generators.
 - `docs/routing-plan.md` — Routing overhaul design notes, measurements, and follow-up status.
-- `tools/` — `layout_check`, `overlay_shot`, `validate_layout.py`, `run_checks.py`, `extract_sprites.py`, `extract_fluid_ports.py`, and in-game probe scripts.
+- `tools/` — `layout_check`, `overlay_shot`, `validate_layout.py`, `run_checks.py`, `ingame_test.py`, `ingame_batch.py`, `sync_test`, `extract_sprites.py`, `extract_fluid_ports.py`, and in-game probe scripts.

@@ -253,6 +253,7 @@ struct LayoutPort {
     bool down = false;             // the exit is on the bottom edge, not the right one
     double rate = 0.0;             // fluid and by-product exits: items/s that must leave
     bool byproduct = false;        // a belt of mixed by-products; item is one of them
+    double left = 0.0, right = 0.0; // belt exits: items/s on each lane as it leaves, both 0 when unknown
 };
 
 // Fold: what one strip receives from earlier strips and hands to later ones.
