@@ -219,6 +219,7 @@ struct Block {
     // Out sits next to the right inserters when C is free (outNear): normal
     // inserters or a loader drop onto it; otherwise long inserters reach over C.
     bool outNear = false;
+    bool outByLoader = false; // too fast for inserters: a loader fills Out's near lane, inserters fill the far one
     // With a third input belt no column is left for the by-products: they share the belt
     // the output inserters reach, which runs North, and a sorter above the machines sends
     // the product round to an Out column of its own, two further out.
@@ -232,6 +233,18 @@ struct Block {
         for (const auto& p : byProducts) r += p.second;
         for (const auto& p : returned) r += p.second;
         return r;
+    }
+    // Of three groups the one with the least to move goes on C, whose inserters share
+    // their side with the output's.
+    int groupOnC() const {
+        int best = -1;
+        double least = 0.0;
+        for (int g = 0; g < static_cast<int>(groups.size()) && groups.size() == 3; ++g) {
+            double r = 0.0;
+            for (const auto& i : groups[g]) r += grossRate(i);
+            if (best < 0 || r <= least) { best = g; least = r; }
+        }
+        return best;
     }
     int leftFeeds() const { return loops() ? 1 : std::min(static_cast<int>(groups.size()), 2); }
     int rightFeeds() const { return (groups.size() == 3 || (loops() && groups.size() == 2) ? 1 : 0) + (solidOutput ? 1 : 0) + (hasByBelt() && !mixedOut ? 1 : 0); }
@@ -922,16 +935,23 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 needs.push_back(r);
             }
             struct F { double need, per; };
-            std::vector<F> left, right;
+            std::vector<F> left, right, left2; // left2: A and B the other way round, the rows decide
+            const bool near = needs.size() < 3;
             if (b.loops()) {
                 left.push_back({needs[0], bestNormal});
                 if (needs.size() >= 2) right.push_back({needs[1], bestNormal});
-                needs.resize(1);
-            } else if (needs.size() >= 1) left.push_back({needs[0], std::min(bestNormal, bestLong)}); // near normal may be slower than long
-            if (needs.size() >= 2) left.push_back({needs[1], bestNormal});
-            if (needs.size() >= 3) right.push_back({needs[2], bestNormal});
+            } else {
+                if (const int c = b.groupOnC(); c >= 0) {
+                    right.push_back({needs[c], bestNormal});
+                    needs.erase(needs.begin() + c);
+                }
+                if (needs.size() >= 1) left.push_back({needs[0], std::min(bestNormal, bestLong)}); // near normal may be slower than long
+                if (needs.size() >= 2) {
+                    left.push_back({needs[1], bestNormal});
+                    left2 = {{needs[1], std::min(bestNormal, bestLong)}, {needs[0], bestNormal}};
+                }
+            }
             if (b.solidOutput) {
-                const bool near = needs.size() < 3;
                 double per = near ? (outLoader.empty() || b.hasByBelt() ? bestNormal : outLoaderRate) : bestLong;
                 right.push_back({b.outputRate + (b.mixedOut ? b.byRate() : 0.0), per});
             }
@@ -943,9 +963,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 return used <= slots;
             };
             const int slotsL = b.h - b.portsOn(-1), slotsR = b.h - b.portsOn(1);
+            auto fit = [&](int k) { return fits(left, slotsL, k) && fits(left2, slotsL, k) && fits(right, slotsR, k); };
             int m = b.count;
-            while (m < 8 * b.count && !(fits(left, slotsL, m) && fits(right, slotsR, m))) ++m;
-            if (m > b.count && fits(left, slotsL, m) && fits(right, slotsR, m)) {
+            while (m < 8 * b.count && !fit(m)) ++m;
+            if (m > b.count && fit(m)) {
                 warnOnce(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " + std::to_string(b.count) +
                          ", so their inserters keep up");
                 b.count = m;
@@ -1774,6 +1795,10 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         } else if (order.size() == 1) {
             b.groupColumn[order[0]] = b.X((b.mirror || b.stackedOnPrev) ? 0 : 1);
         } else if (order.size() >= 2) {
+            if (const int c = b.groupOnC(); c >= 0) { // last in the order
+                order.erase(std::find(order.begin(), order.end(), c));
+                order.push_back(c);
+            }
             bool swapAB = b.mirror ^ b.southSide;
             b.groupColumn[order[0]] = b.X(swapAB ? 1 : 0);
             b.groupColumn[order[1]] = b.X(swapAB ? 0 : 1);
@@ -1781,6 +1806,16 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         }
         b.outNear = b.solidOutput && !b.chainNext && !b.stackedOnPrev &&
                     std::find(b.groupColumn.begin(), b.groupColumn.end(), b.X(4 + b.w)) == b.groupColumn.end();
+        {
+            const double best = fasterNormal.empty() ? normalRate : fasterNormal.back().second;
+            const double crafts = b.count > 0 ? b.craftsPerSecond / b.count : 0.0;
+            const json& rec = *b.recipe;
+            double self = 0.0; // what the machine takes back off Out
+            if (rec.contains("in") && rec["in"].contains(b.stage->itemId)) self = crafts * rec["in"][b.stage->itemId].get<double>();
+            const int rows = b.h - b.portsOn(1) - (self > 0.0 ? std::max(1, static_cast<int>(std::ceil(self / best - 1e-9))) : 0);
+            b.outByLoader = b.outNear && !b.hasByBelt() && !outLoader.empty() &&
+                            crafts * netYield(rec, b.stage->itemId) > std::max(1, rows) * best * 1.0001;
+        }
         int nextCur = b.stackedOnPrev ? cursor
                     : b.mirror ? b.x0 + 4 + b.w
                     : b.chainNext ? b.X(3 + b.w) + 1
@@ -2020,11 +2055,13 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             row.joins = producerJoins[row.item];
             // A mirrored first sub-column turns East onto the South lane while
             // joining sub-columns side-load from the North onto the North lane,
-            // filling both lanes of the bus row instead of just one.
+            // filling both lanes of the bus row instead of just one. A loader fills the
+            // other lane of its Out: then a plain first sub-column gets the South lane,
+            // and beside a mirrored one the joins are shared out over both lanes.
             double southCap = 0.0;
             if (!row.joins.empty()) {
                 for (const auto& b : blocks)
-                    if (b.solidOutput && !b.chainNext && b.stage->itemId == row.item && b.outX() == row.start && b.mirror) {
+                    if (b.solidOutput && !b.chainNext && b.stage->itemId == row.item && b.outX() == row.start && b.mirror != b.outByLoader) {
                         southCap = b.outputRate;
                         break;
                     }
@@ -2033,6 +2070,20 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 double southUsed = std::min(row.rate, southCap);
                 double northUsed = std::max(0.0, row.rate - southUsed);
                 row.needSpeed = 2.0 * std::max(southUsed, northUsed);
+            } else if (const auto first = std::find_if(blocks.begin(), blocks.end(), [&](const Block& b) {
+                           return b.solidOutput && !b.chainNext && b.outX() == row.start && b.mirror && b.outByLoader; });
+                       first != blocks.end() && !row.joins.empty()) {
+                double north = first->outputRate, south = 0.0;
+                row.joinSouth.assign(row.joins.size(), 0);
+                for (size_t k = 0; k < row.joins.size(); ++k)
+                    for (const auto& b : blocks) {
+                        if (!b.solidOutput || b.chainNext || b.outX() != row.joins[k]) continue;
+                        const bool s = south < north;
+                        (s ? south : north) += b.outputRate;
+                        row.joinSouth[k] = s;
+                        break;
+                    }
+                row.needSpeed = 2.0 * std::max(north, south);
             } else {
                 row.needSpeed *= 2.0; // output inserters fill only the far lane
             }
@@ -2160,11 +2211,11 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 std::stable_sort(directTaps.begin(), directTaps.end(), [](const Tap& a, const Tap& b) { return a.x < b.x; });
                 fixedTaps.clear();
                 fixedRate = 0.0;
-                struct ProdCol { int x; double rate; bool mirror; bool south; };
+                struct ProdCol { int x; double rate; bool startsSouth; bool south; }; // startsSouth: the lane its items get when it starts the row
                 std::vector<ProdCol> prods;
                 for (const auto& b : blocks)
                     if (b.solidOutput && !b.chainNext && b.stage->itemId == itemName)
-                        prods.push_back({b.outX(), b.outputRate, b.mirror, b.southSide});
+                        prods.push_back({b.outX(), b.outputRate, b.mirror != b.outByLoader, b.southSide});
                 std::sort(prods.begin(), prods.end(), [](const ProdCol& a, const ProdCol& b) { return a.x < b.x; });
                 bool fixedLanes = false; // stages below the bus: their joins come from below already
                 for (const auto& pc : prods) fixedLanes |= pc.south;
@@ -2176,7 +2227,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 auto lanes = [&](const std::vector<ProdCol>& ps, double carry, bool carrySouth) {
                     Lanes l;
                     (carrySouth ? l.s : l.n) = std::max(0.0, carry);
-                    (ps[0].mirror ? l.s : l.n) += ps[0].rate;
+                    (ps[0].startsSouth ? l.s : l.n) += ps[0].rate;
                     l.south.assign(ps.size() - 1, 0);
                     std::vector<size_t> order;
                     for (size_t k = 1; k < ps.size(); ++k) order.push_back(k);
@@ -2917,8 +2968,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                     }
                 // Still too slow next to Out: one loader (K2) unloads the machine
                 // straight onto the belt, as fast as the belt.
-                if (feeds[i].rate > n[i] * feeds[i].perInserter * 1.0001 && b.outNear && !b.hasByBelt() && feeds[i].pickX == b.dropX() &&
-                    feeds[i].dir == (b.mirror ? Direction::East : Direction::West) && !outLoader.empty()) { // not a self-loop input
+                if (b.outByLoader && feeds[i].pickX == b.dropX() &&
+                    feeds[i].dir == (b.mirror ? Direction::East : Direction::West)) { // not a self-loop input
                     feeds[i].name = outLoader;
                     feeds[i].perInserter = outLoaderRate;
                     n[i] = 1;
