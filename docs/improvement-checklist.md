@@ -65,7 +65,7 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Parts of a split fluid step were recorded as fluids that leave the layout, so the in-game test drained them.
   - In game, mode 4: steel plate capsules @0.5 14% -> 101%, holmium chloride capsules @0.5 0% -> 101% after 1 h (0% was partly the test's own drain), beryllium sulfate capsules @2 30% -> 100%, vitalic epoxy @0.1 30% -> 63-67% after 90 min.
   - Iridium ingot @0.1 delivered nothing: the vulcanite handed back by the machines joined the input belt on the lane of the other ingredient and blocked it. It now joins on its own lane: 100%.
-  - Methane ice capsules @2: one capsule takes 200 ice. The count of extra machines for slow inserters was capped at 8 times, one step needed 8.3 times and so got none. The cap now follows from the recipe: 12% -> 93%.
+  - Methane ice capsules @2: one capsule takes 200 ice. The count of extra machines for slow inserters was capped at 8 times, one step needed 8.3 times and so got none. The cap now follows from the recipe: 12% -> 99% after 4 h.
   - Vitalic epoxy @0.1 is not broken, only slow to fill: 67% after 90 min, 100% after 4 h of game time. Superior solar panel equipment @0.02: 93% after 4 h.
   - A pipe between two blocks could take the last free tile for a pole (compact beacon 2: 4 inserters without power). Such tiles are now kept clear and the routes laid again.
   - Left over: 10 layouts with starved machines (3 of them single 2D blocks where a machine beside a direct feed is short).
@@ -98,6 +98,12 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - In game: iron ingot @1 40% -> 108% (mode 5), 101% (mode 4); centrifuge @0.05 83% -> 108%; steam @600 106% (mode 5), 100% (mode 4); iridium ingot @0.1 92% after 25 min (11 of 12 items, one short measurement).
   - Pyroflux stays with core fragments: they are mined on Nauvis, the `se-pyroflux` recipe needs vulcanite from another planet.
 
+- [ ] **31. Two recipes making the same fluid can stop a line** (measured)
+  - Area mining drill @0.02 in mode 4 runs at 111% after 15 min, 67% after about 70 min and 0% after 4 h. Its heavy oil refinery also makes petroleum gas, into the pipe that a gas refinery of its own already keeps full. The gas has no way out, so the refinery stops, and heavy oil and lubricant run out.
+  - The plan sizes the gas refinery for the whole demand and does not count the by-product. Up to 239 of 921 realistic lines have two recipes for one fluid (161 of them petroleum gas); how many really stop is not known. The plan is the same in every mode.
+  - The layout is unchanged since before item 17. The earlier in-game run missed this because it looked once, after 15 min.
+  - Fix: count the by-product in the plan, and give what is left over an outlet like the one unused light oil gets. Then let the validator fail a fluid by-product without a use or an outlet.
+
 ## P2: tests and tools
 
 - [x] **11. The in-game harness failed tileable blueprints by mistake** (measured, fixed)
@@ -115,10 +121,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - `tools/ingame_batch.py` measures the fixed list `tools/ingame_targets.txt` (40 targets, modes 4 and 5) with several games side by side, keeps the results as JSON, goes on after an interruption and compares with `tools/ingame_baseline.json`. A target that is short is measured again after a longer warm-up: low-rate lines need more than 15 minutes to fill their belts.
   - The in-game test now also fails inserters without power.
   - First baseline (2026-12-23), after up to 90 minutes of warm-up: mode 4 delivers at least 95% on 34 of 40 targets, mode 5 on 32 of 40. Short ones to look into:
-    - Iridium ingot @0.1 in mode 4 and vitalic epoxy @0.1 in mode 5 deliver nothing. Both make enriched vulcanite, whose recipe needs some of itself; its machines stand still for lack of an ingredient although the test puts the starting amount in. Probably the starting amount leaves the machines and does not come back; not confirmed.
+    - (Mode 4 measured again on 2026-12-24, see below.) Iridium ingot @0.1 in mode 4 and vitalic epoxy @0.1 in mode 5 deliver nothing. Both make enriched vulcanite, whose recipe needs some of itself; its machines stand still for lack of an ingredient although the test puts the starting amount in. Probably the starting amount leaves the machines and does not come back; not confirmed.
     - Methane ice capsules @2: 12% in both modes. One capsule takes 200 ice, inserters bring 4.8/s of the 40/s each machine needs. The layout warns, but does not add machines as it does for other steps.
     - Mode 4: superior solar panel equipment 56%, vitalic epoxy 67%, electric furnace 83%, rocket control unit 94%.
     - Mode 5: mining drill area 56%, vulcanite ion exchange beads 75%, steel gate 78%, beryllium sulfate capsules 85%, cargo pod 89%, holmium chloride capsules 89%. At rates of 0.05/s and less one item is 7% or more of the measurement.
+  - Mode 4 on 2026-12-24, slow lines measured for up to 100 items and after up to 4 h of game time: 38 of 40 deliver at least 95%. Short: area mining drill 0% (item 31), superior solar panel equipment 93%. A target that is fine after 15 min is not looked at again, so a line that stops later can still be missed.
 
 - [ ] **15. No automated tests or CI**
   - Fix: a GitHub Actions build plus the quick sample for modes 0, 1, 2 and 5, and unit tests for `LpSolver`, `PlannerImport` and the sync converter.
@@ -167,5 +174,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. The rest of item 8: what the in-game batch (item 14) finds.
-2. Item 17: recipes with more than 6 solid inputs.
+1. Item 31: fluid by-products that stop a line.
+2. Item 20: probe researched inserters on fast belts.
