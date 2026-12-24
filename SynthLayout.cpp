@@ -813,23 +813,28 @@ expandStages:
         return false;
     };
     {
-        std::map<std::string, std::pair<std::vector<int>, std::vector<int>>> cand; // item -> (producers, consumers)
-        std::map<std::string, double> totOut, totIn, totMax;
-        for (int i = 0; i < N; ++i) {
-            const std::string& it = macros[i].stage->itemId;
-            if (!isFluid(it) && macros[i].outRate > 1e-6) {
-                totOut[it] += macros[i].outRate;
-                totMax[it] += producerMax(i);
-                if (rowOk(i)) cand[it].first.push_back(i);
+        // From the product back to the raw items: linking an item's producers shifts load
+        // between them (one gives only what its neighbours take, those on belts make up the
+        // rest), and with it what each of them needs of its own ingredients.
+        std::vector<std::string> itemOrder;
+        for (size_t s = stages.size(); s-- > 0;)
+            if (!isFluid(stages[s].itemId) && std::find(itemOrder.begin(), itemOrder.end(), stages[s].itemId) == itemOrder.end())
+                itemOrder.push_back(stages[s].itemId);
+        for (const std::string& item : itemOrder) {
+            std::vector<int> prods, allCons, makers;
+            double totOut = 0.0, totIn = 0.0, totMax = 0.0;
+            for (int i = 0; i < N; ++i) {
+                if (macros[i].stage->itemId == item && macros[i].outRate > 1e-6) {
+                    totOut += macros[i].outRate;
+                    totMax += producerMax(i);
+                    makers.push_back(i);
+                    if (rowOk(i)) prods.push_back(i);
+                }
+                const auto in = macros[i].inRate.find(item);
+                if (in == macros[i].inRate.end() || in->second <= 1e-6) continue;
+                totIn += in->second;
+                if (rowOk(i)) allCons.push_back(i);
             }
-            for (const auto& [in, r] : macros[i].inRate) {
-                if (isFluid(in) || r <= 1e-6) continue;
-                totIn[in] += r;
-                if (rowOk(i)) cand[in].second.push_back(i);
-            }
-        }
-        for (auto& [item, pc] : cand) {
-            auto& [prods, allCons] = pc;
             if (prods.empty() || allCons.empty()) continue;
             const double pr = macros[prods[0]].outRate;
             prods.erase(std::remove_if(prods.begin(), prods.end(), [&](int m) {
@@ -838,7 +843,7 @@ expandStages:
             // export or the product): the producers left on belts carry that too,
             // each up to its machine and its one inserter.
             const double pMax = producerMax(prods[0]);
-            double restOut = totMax[item], restIn = totIn[item] + std::max(0.0, totOut[item] - totIn[item]);
+            double restOut = totMax, restIn = std::max(totIn, totOut);
             // Steps that take the item at different rates (stone tablets, steel
             // furnaces) need chains of their own.
             std::vector<std::vector<int>> classes;
@@ -958,6 +963,22 @@ expandStages:
                 for (int mi : chain) cell.roles.push_back({mi, item});
                 restOut -= best.a * pMax; restIn -= best.b * cr;
             }
+            }
+            // What each producer really makes now.
+            std::map<int, double> gives;
+            double linked = 0.0;
+            for (const Cell& cell : cells)
+                for (const auto& l : cell.links)
+                    if (l.item == item) { gives[l.p] += l.flow; linked += l.flow; }
+            if (gives.empty()) continue;
+            const double rest = std::max(0.0, std::max(totIn, totOut) - linked);
+            for (int m : makers) {
+                const auto g = gives.find(m);
+                const double now = g != gives.end() ? g->second : rest / static_cast<double>(makers.size() - gives.size());
+                const double f = now / macros[m].outRate;
+                macros[m].outRate = macros[m].remOut = now;
+                for (auto& [in, r] : macros[m].inRate) r *= f;
+                for (auto& [in, r] : macros[m].remIn) r *= f;
             }
         }
     }

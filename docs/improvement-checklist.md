@@ -107,8 +107,17 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Area mining drill @0.02 after 4 h of game time: 0% before, 130% now. After 90 min: lubricant @20 175%, biofuel @10 103%.
   - Checked: all 921 realistic mode 4 lines pass and the total area is unchanged; the 602 without fluid by-products are identical to before. Quick sample in every mode, and 50 affected lines in mode 5. The full mode 5 run was left out.
 
-- [ ] **32. Express transport belt runs at 85% in mode 4** (measured)
-  - At 0.5/s, after 90 min and after 3 h of game time, and the same before item 31. Two of the seven steel furnaces get no coke at all, while a third of the time the coke machines wait with full output. Likely how the coke belt is shared out; not confirmed.
+- [x] **32. Direct feeds were sized for the average load** (measured, fixed)
+  - Express transport belt @0.5 ran at 85% in mode 4: steel furnaces had no coke. One coke oven fed its two neighbours directly and ran at 57%, so the other had to run at 143%. Its wood came straight from a single greenhouse that was sized for 100%.
+  - In a sample of 138 realistic lines, 16 had a direct feed that could not deliver, nearly always wood.
+  - Now direct feeds are planned from the product back to the raw items, and each machine counts with what it really has to make.
+  - In game after 90 min, before and after: express transport belt 85% to 106%, locomotive 90% to 103%, strongbox 104% and 101%. Storehouse storage got worse, 91% to 84%, see item 33.
+  - Checked: 302 of the 921 realistic mode 4 lines plus the quick sample in modes 3 and 4, no failures, no fallbacks, area -0.2%. The full run was left out.
+
+- [ ] **33. A machine at a poorly fed branch of a belt runs short in mode 4** (measured)
+  - Storehouse storage @0.05: one of three storehouses gets a third of its steel while four steel furnaces wait with full output. The furnaces join the belt in different places, and its branch gets too little. The layout before item 32 was short of steel at the same step.
+  - The validator does not see it. It still gives every machine of a recipe the same load, so it can also report wood shortages that do not exist (strongbox, 101% in game). `LoadAnalysis` in the app does the same.
+  - Fix: pass each machine's real load from the layout to both, then check every branch against it.
 
 ## P2: tests and tools
 
@@ -180,5 +189,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Item 32: steel furnaces without coke.
+1. Item 33: branches of a belt that get too little.
 2. Item 20: probe researched inserters on fast belts.
