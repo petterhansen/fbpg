@@ -111,13 +111,19 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Express transport belt @0.5 ran at 85% in mode 4: steel furnaces had no coke. One coke oven fed its two neighbours directly and ran at 57%, so the other had to run at 143%. Its wood came straight from a single greenhouse that was sized for 100%.
   - In a sample of 138 realistic lines, 16 had a direct feed that could not deliver, nearly always wood.
   - Now direct feeds are planned from the product back to the raw items, and each machine counts with what it really has to make.
-  - In game after 90 min, before and after: express transport belt 85% to 106%, locomotive 90% to 103%, strongbox 104% and 101%. Storehouse storage got worse, 91% to 84%, see item 33.
+  - In game after 90 min, before and after: express transport belt 85% to 106%, locomotive 90% to 103%, strongbox 104% and 101%. Storehouse storage got worse, 91% to 84%; item 33 brought it to 101%.
   - Checked: 302 of the 921 realistic mode 4 lines plus the quick sample in modes 3 and 4, no failures, no fallbacks, area -0.2%. The full run was left out.
 
-- [ ] **33. A machine at a poorly fed branch of a belt runs short in mode 4** (measured)
-  - Storehouse storage @0.05: one of three storehouses gets a third of its steel while four steel furnaces wait with full output. The furnaces join the belt in different places, and its branch gets too little. The layout before item 32 was short of steel at the same step.
-  - The validator does not see it. It still gives every machine of a recipe the same load, so it can also report wood shortages that do not exist (strongbox, 101% in game). `LoadAnalysis` in the app does the same.
-  - Fix: pass each machine's real load from the layout to both, then check every branch against it.
+- [x] **33. A machine near the start of a belt ran short in mode 4** (measured, fixed)
+  - Storehouse storage @0.05: one of three storehouses took its steel from the very tile where the first of 18 furnaces drops it. The belt brought it only that one furnace's steel.
+  - The belt now comes to such tiles after all other producers. Placing it after just enough producers was not sufficient (89%): much of the steel runs past the inserter to the others.
+  - In game after 90 min: storehouse storage 84% to 101%, storehouse buffer 101%, steel chest 108%.
+  - The validator now counts with each machine's real load and with what its inserters can move. It finds these cases (14 of 302 lines before, 6 now) and no longer reports the wood shortages that did not exist. `LoadAnalysis` in the app still gives every machine of a recipe the same load.
+  - Checked: the same 302 realistic mode 4 lines and the quick sample in modes 3 and 4, no failures, no fallbacks, area unchanged. The full run was left out.
+
+- [ ] **34. Six of 302 mode 4 lines are still short according to the validator** (not measured in game)
+  - Cryonite ion exchange beads that go back to their machines (holmium solenoid, holmium ingot, shield projector), iron and enriched iron (delivery cannon package iron ingot), wood (package coke), copper plate (antimatter reactor).
+  - Fix: measure one of each in game first; the beads may be a false alarm.
 
 ## P2: tests and tools
 
@@ -189,5 +195,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Item 33: branches of a belt that get too little.
+1. Item 34: the lines the validator still reports as short.
 2. Item 20: probe researched inserters on fast belts.

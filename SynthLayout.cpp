@@ -2237,8 +2237,15 @@ expandStages:
             if (seen.insert({x, y}).second) netWaypoints[ni].push_back({x, y});
         };
         if (net.hasExt) addWp(net.extX, net.extY);
+        // A consumer may take from the very tile a producer drops on. The belt only brings
+        // it what was put on before that tile, and much of that runs past its inserter to
+        // the others, so the belt comes to such tiles after all other producers (measured:
+        // a storehouse at the first of 18 steel furnaces got a third of its steel, one
+        // after three of them, just enough on paper, half).
+        std::set<std::pair<int, int>> takenFrom;
+        for (int pid : net.consPins) takenFrom.insert({pins[pid].beltX, pins[pid].beltY});
         // Leaf-aware nearest-neighbor ordering: start tight prodPins first, defer tight consPins to the end.
-        auto appendNearest = [&](const std::vector<int>& plist, bool deferTight) {
+        auto appendNearest = [&](const std::vector<int>& plist, bool deferTight, bool producers) {
             std::vector<std::pair<int, int>> rem;
             for (int pid : plist) rem.push_back({pins[pid].beltX, pins[pid].beltY});
             while (!rem.empty()) {
@@ -2254,6 +2261,7 @@ expandStages:
                     int sc = d;
                     if (deferTight && deg <= 2) sc += 200;       // put tight consumer pins last as leaves
                     if (!deferTight && netWaypoints[ni].empty()) sc = deg * 50; // start tightest producer pin first
+                    if (producers && takenFrom.count(rem[k])) sc += 1000000;
                     if (sc < bestScore) { bestScore = sc; best = static_cast<int>(k); }
                 }
                 addWp(rem[best].first, rem[best].second);
@@ -2301,10 +2309,10 @@ expandStages:
             }
             std::vector<int> remCons;
             for (int pid : net.consPins) if (!visitedCons.count(pid)) remCons.push_back(pid);
-            appendNearest(remCons, !net.hasExp);
+            appendNearest(remCons, !net.hasExp, false);
         } else {
-            appendNearest(net.prodPins, false);
-            appendNearest(net.consPins, !net.hasExp);
+            appendNearest(net.prodPins, false, true);
+            appendNearest(net.consPins, !net.hasExp, false);
         }
         if (net.hasExp) addWp(net.expX, net.expY);
     }

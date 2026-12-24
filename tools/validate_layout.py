@@ -44,6 +44,9 @@ recipes = {r["id"]: r for r in data["recipes"]}
 item_names = {it["id"]: it.get("name", it["id"]) for it in data["items"]}
 speeds = {}  # machine -> crafting speed
 belt_speed = {}  # belt name -> items/s (both lanes)
+# inserter name -> items/s without research; bulk ones and researched stacks are not limited here
+inserter_speed = {it["id"].split("-", 1)[1]: it["inserter"]["speed"] / 360 for it in data["items"]
+                  if "inserter" in it and it["inserter"].get("category") != "bulk"}
 for it in data["items"]:
     n = it["id"].split("-", 1)[1] if it["id"].startswith(("item-", "entity-")) else it["id"]
     if "machine" in it: speeds[n] = it["machine"].get("speed", 1)
@@ -659,6 +662,54 @@ def validate(line):
     return rec["target"], ("ok" if not problems else "FAIL"), problems + [f"slow: {w}" for w in slow] + [f"starved: {w}" for w in rec.get("_starved", [])[:5]] + [f"warning: {w}" for w in rec["warnings"]]
 
 
+def real_loads(tiles, ents, rec, crafts):
+    """Machines that hand their item straight to others make only what those take, and the
+    ones of the same recipe on belts make up the rest: id -> share of the average load.
+    Also a function giving the most crafts/s a machine's inserters allow."""
+    into, outof, links, on_belt = {}, {}, {}, set()
+    for e in ents:
+        if e["_k"] != "inserter": continue
+        reach = 2 if "long" in e["name"] else 1
+        dx, dy = DIRS[e["_d"]]; t = e["_occ"][0]
+        pe, de = tiles.get((t[0] + dx * reach, t[1] + dy * reach)), tiles.get((t[0] - dx * reach, t[1] - dy * reach))
+        if not pe or not de: continue
+        rate = inserter_speed.get(e["name"], math.inf) if os.environ.get("FBPG_INSERTER_RESEARCH", "0") == "0" else math.inf
+        if de["_k"] == "machine": into.setdefault(id(de), []).append((rate, pe))
+        if pe["_k"] == "machine":
+            outof[id(pe)] = outof.get(id(pe), 0) + rate
+            if de["_k"] == "machine": links.setdefault(id(pe), []).append(de)
+            else: on_belt.add(id(pe))
+    def reachable(m):
+        r = recipes.get(m.get("recipe", ""), {})
+        ins, outs = r.get("in", {}), r.get("out", {})
+        made = sum(n for i, n in outs.items() if not i.startswith("fluid-"))
+        best = outof.get(id(m), math.inf) / made if made else math.inf
+        solid = sum(n for i, n in ins.items() if not i.startswith("fluid-"))
+        if solid and id(m) in into: best = min(best, sum(rate for rate, _ in into[id(m)]) / solid)
+        return best
+    run = {}
+    for s in reversed(rec.get("stages", [])):
+        r, it = recipes.get(s["recipe"], {}), s["item"]
+        ms = [e for e in ents if e["_k"] == "machine" and e.get("recipe") == s["recipe"]]
+        made = r.get("out", {}).get(it, 0) - r.get("in", {}).get(it, 0)
+        if not ms or made <= 0 or it.startswith("fluid-"): continue
+        feeds = {}  # consumer -> how many of these machines feed it
+        for m in ms:
+            for c in links.get(id(m), []):
+                if it in recipes.get(c.get("recipe", ""), {}).get("in", {}): feeds[id(c)] = feeds.get(id(c), 0) + 1
+        avg = crafts(ms[0]) * made
+        if avg <= 0: continue
+        given, rest = {}, []
+        for m in ms:
+            cs = [c for c in links.get(id(m), []) if id(c) in feeds]
+            if not cs or id(m) in on_belt: rest.append(m); continue
+            given[id(m)] = sum(recipes[c["recipe"]]["in"][it] * crafts(c) * run.get(id(c), 1.0) / feeds[id(c)] for c in cs)
+        for m in ms:
+            if id(m) in given: run[id(m)] = given[id(m)] / avg
+            elif given: run[id(m)] = max(0.0, avg * len(ms) - sum(given.values())) / len(rest) / avg
+    return run, reachable
+
+
 def throughput(tiles, ents, item_at, rec, step, accepts):
     """Belts carrying more than their tier can, in the steady state: items flow
     forward from the producers; a tile carries what flows into it, at most what
@@ -704,6 +755,8 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         return use * speeds.get(m["name"], 1) / r["time"]
     demand, supply, most = {}, {}, {}  # item -> node -> items/s put in or taken out there; most: machines at full speed
     takers, givers, givers_most = {}, {}, {}
+    real, takers_real = {}, {}  # what the machines take at the load they really have
+    run, reachable = real_loads(tiles, ents, rec, crafts)
     for e in ents:
         if e["_k"] != "inserter": continue
         reach = 2 if "long" in e["name"] else 1
@@ -715,7 +768,9 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
             r = recipes.get(de.get("recipe", ""), {})
             ings, outs = r.get("in", {}), r.get("out", {})
             for it in item_at.get(pick, ()):  # net use: some recipes hand part of an ingredient back
-                if it in ings: takers.setdefault((id(de), it), []).append((nid(pick), max(0, ings[it] - outs.get(it, 0)) * crafts(de)))
+                if it in ings:
+                    takers.setdefault((id(de), it), []).append((nid(pick), max(0, ings[it] - outs.get(it, 0)) * crafts(de)))
+                    takers_real.setdefault((id(de), it), []).append((nid(pick), max(0, ings[it] - outs.get(it, 0)) * crafts(de) * run.get(id(de), 1.0)))
         elif pe["_k"] == "machine" and de["_k"] in ("belt", "ug", "splitter"):
             r = recipes.get(pe.get("recipe", ""), {})
             ings, outs = r.get("in", {}), r.get("out", {})
@@ -723,8 +778,8 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
                 if it in outs:
                     net = max(0, outs[it] - ings.get(it, 0))
                     givers.setdefault((id(pe), it), []).append((nid(drop), net * crafts(pe)))
-                    givers_most.setdefault((id(pe), it), []).append((nid(drop), net * speeds.get(pe["name"], 1) / (r.get("time") or 1)))
-    for table, acc in ((takers, demand), (givers, supply), (givers_most, most)):
+                    givers_most.setdefault((id(pe), it), []).append((nid(drop), net * min(speeds.get(pe["name"], 1) / (r.get("time") or 1), reachable(pe))))
+    for table, acc in ((takers, demand), (givers, supply), (givers_most, most), (takers_real, real)):
         for (_, it), lst in table.items():  # a machine's rate is shared by its inserters for that item
             for n, rate in lst:
                 acc.setdefault(it, {}); acc[it][n] = acc[it].get(n, 0) + rate / len(lst)
@@ -839,7 +894,7 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         return rest
     rec["_starved"] = []
     for it, nodes in by_item.items():
-        take = demand.get(it, {})
+        take = real.get(it, {})
         if not take or not most.get(it): continue
         for n, r in sorted(unmet(most[it], take, nodes).items()):
             rec["_starved"].append(f"{it} at {n}: gets ~{take[n] - r:.2f}/s, needs {take[n]:.2f}/s")
