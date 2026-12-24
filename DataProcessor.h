@@ -260,6 +260,7 @@ struct LayoutPort {
 struct StripIO {
     std::unordered_set<std::string> imports, exports;
     bool bottom = true; // the lowest strip: raw inputs may enter from below
+    std::unordered_set<std::string> sharedByProducts; // the whole line's DataProcessor::sharedFluidByProducts
     // Imports top to bottom as the strip above exports them: rows in the same
     // order let the transfers run side by side without crossing.
     std::vector<std::string> importOrder;
@@ -515,6 +516,14 @@ private:
     double stageConsumption(const ProductionStage& stage, const std::string& itemId) const;
     // Items/s of `itemId` the stage makes, net of what it uses (by-products too).
     double stageProduction(const ProductionStage& stage, const std::string& itemId) const;
+    // Fluid by-products that may share a pipe with the fluid's own makers: the line's
+    // products, and those the plan counts on to cover the demand. Any other needs a way
+    // out of its own. The makers (or the supply) keep the shared pipe full, the by-product
+    // gets stuck and its machines stop.
+    std::unordered_set<std::string> sharedFluidByProducts(const std::vector<ProductionStage>& stages) const;
+    // The entity that burns `fluid` (Krastorio 2's flare stack) and how much a second;
+    // an empty name when there is none for it on this surface.
+    std::pair<std::string, double> flareFor(const std::string& fluid, Surface surface) const;
     double machineSpeedFor(const std::string& recipeId, const PlannerOptions& options) const;
     std::string machineFor(const std::string& recipeId, const PlannerOptions& options) const;
 

@@ -231,6 +231,41 @@ double DataProcessor::stageProduction(const ProductionStage& stage, const std::s
     return stage.targetRate / yield * made; // productivity scales main and by-products alike
 }
 
+std::unordered_set<std::string> DataProcessor::sharedFluidByProducts(const std::vector<ProductionStage>& stages) const {
+    std::unordered_set<std::string> shared;
+    for (const auto& p : lineProducts(stages)) shared.insert(p);
+    for (const auto& st : stages) {
+        if (st.itemId.rfind("fluid-", 0) != 0) continue;
+        double made = 0.0, used = 0.0;
+        for (const auto& s : stages) {
+            if (s.itemId == st.itemId) made += s.targetRate;
+            used += stageConsumption(s, st.itemId);
+        }
+        if (made < used * (1.0 - 1e-6)) shared.insert(st.itemId);
+    }
+    return shared;
+}
+
+std::pair<std::string, double> DataProcessor::flareFor(const std::string& fluid, Surface surface) const {
+    for (const auto& [rid, r] : m_recipes) {
+        if (!r.contains("in") || !r["in"].is_object() || r["in"].size() != 1 || r["in"].begin().key() != fluid) continue;
+        if (r.contains("out") && r["out"].is_object() && !r["out"].empty()) continue;
+        if (!r.contains("producers") || !r["producers"].is_array()) continue;
+        for (const auto& prod : r["producers"]) {
+            if (!prod.is_string()) continue;
+            const auto mit = m_machines.find(prod.get<std::string>());
+            // A furnace picks the recipe by what flows in.
+            if (mit == m_machines.end() || mit->second.entityType != "furnace") continue;
+            const std::string name = stripPrefix(mit->first);
+            if (!canPlaceOn(name, surface) || !m_fluidPorts.contains("machines") || !m_fluidPorts["machines"].contains(name)) continue;
+            const double time = numberOr(r.value("time", json(0.5)), 0.5);
+            const double perSecond = time > 0.0 ? numberOr(r["in"].begin().value(), 0.0) / time * mit->second.speed : 0.0;
+            if (perSecond > 0.0) return {name, perSecond};
+        }
+    }
+    return {"", 0.0};
+}
+
 std::vector<std::string> DataProcessor::getTargetItems() const {
     std::vector<std::string> items;
     for (const auto& [itemId, list] : m_itemRecipes) {

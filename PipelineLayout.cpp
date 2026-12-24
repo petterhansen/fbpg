@@ -3305,6 +3305,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         if (row.drainDown) { // the producer's line already runs down to busBottom
             LayoutConnection conn;
             conn.itemId = row.item;
+            conn.byproduct = true;
             conn.from = {row.start, row.lineTop};
             auto fl = flares.find(r);
             if (fl == flares.end()) {
@@ -3315,6 +3316,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 undergroundRun(false, row.start, busBottom + 1, f.start - 1);
                 for (int i = 0; i < f.n; ++i) {
                     int y = f.start + 2 * i;
+                    conn.to.push_back({row.start, y});
                     add1(pipeName, row.start, y, Direction::North);
                     add1(pipeName, row.start, y + 1, Direction::North);
                     // facing east: its one connection is the lower left tile's west side
@@ -3332,6 +3334,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
         LayoutConnection conn;
         conn.itemId = row.item;
         conn.external = row.external;
+        conn.byproduct = row.drain;
         conn.from = row.fromProducer ? std::make_pair(row.start, row.lineTop) : std::make_pair(row.start, rowY(r));
         for (const auto& t : row.taps) conn.to.push_back({t.x, t.columnTop});
         add1(pipeName, row.start, rowY(r), Direction::North);
@@ -3412,6 +3415,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             undergroundRun(true, rowY(r), end + 1, f.start - 1);
             for (int i = 0; i < f.n; ++i) {
                 int x = f.start + 2 * i;
+                conn.to.push_back({x, rowY(r)});
                 add1(pipeName, x, rowY(r), Direction::North);
                 add1(pipeName, x + 1, rowY(r), Direction::North);
                 // facing north: its one connection is the lower right tile's south side

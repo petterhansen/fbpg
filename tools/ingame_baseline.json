@@ -9,7 +9,7 @@
  "fluid-steam@600 m5": {"delivered": 106, "made": 106, "faults": []},
  "fluid-sulfuric-acid@20 m4": {"delivered": 118, "made": 118, "faults": [], "warmup": 900},
  "fluid-sulfuric-acid@20 m5": {"delivered": 121, "made": 121, "faults": []},
- "item-area-mining-drill@0.02 m4": {"delivered": 0, "made": 0, "faults": [], "warmup": 14400},
+ "item-area-mining-drill@0.02 m4": {"delivered": 130, "made": 130, "faults": [], "warmup": 14400},
  "item-area-mining-drill@0.02 m5": {"delivered": 56, "made": 56, "faults": [], "warmup": 5400},
  "item-decider-combinator@0.2 m4": {"delivered": 128, "made": 129, "faults": [], "warmup": 900},
  "item-decider-combinator@0.2 m5": {"delivered": 122, "made": 125, "faults": []},

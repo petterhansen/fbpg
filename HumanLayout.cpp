@@ -830,7 +830,7 @@ LayoutInfo DataProcessor::humanLayout(const std::vector<ProductionStage>& stages
             if (x.tx + 1 <= x.ex - 1 && !layEastHop(x.tx + 1, x.ex - 1, x.ty)) return giveUp("product belt blocked");
             if (x.byproduct)
                 for (auto& c : tiled.connections)
-                    if (c.byproduct) c.to = {{x.ex, tileY1 - 1}}; // where they leave now
+                    if (c.byproduct && c.itemId.rfind("fluid-", 0) != 0) c.to = {{x.ex, tileY1 - 1}}; // where they leave now
             placePanel(x.ex + 1, tileY1 - 1, x.byproduct ? byText : outText(x.item, x.rate), x.item);
         }
 

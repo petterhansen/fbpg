@@ -135,10 +135,17 @@ struct FluidPin {
     int intoDir = 0;          // direction from port tile into machine (for ptg)
 };
 
+// A fluid by-product with a way out of its own (see DataProcessor::sharedFluidByProducts)
+// goes by the fluid's name with this added, so its pipes keep apart from the fluid's others.
+const std::string kApart = "#by-product";
+bool isApart(const std::string& fluid) { return fluid.size() > kApart.size() && fluid.compare(fluid.size() - kApart.size(), kApart.size(), kApart) == 0; }
+std::string fluidOf(const std::string& fluid) { return isApart(fluid) ? fluid.substr(0, fluid.size() - kApart.size()) : fluid; }
+
 struct FluidNet {
     int id = 0;
     std::string fluid;
     bool external = false;
+    bool outlet = false; // nothing burns it: it leaves at the edge, for the player to use or store
     double totalRate = 0.0;
     std::vector<std::pair<int, int>> sources;
     std::vector<std::pair<int, int>> sinks;
@@ -456,8 +463,12 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
     // expansion runs again once when the cells ask for them.
     std::map<std::string, int> cellExtra;
     std::set<std::string> cellExtraAsked;
+    const std::unordered_set<std::string> sharedBy = io ? io->sharedByProducts : sharedFluidByProducts(stages);
+    const ProductionStage flareStage; // stands in for a stage: flare stacks belong to none
+    const json flareRecipe = json::object();
 expandStages:
     std::vector<Macro> macros;
+    std::map<std::string, double> apartRate; // by-product net -> what flows into it
     std::vector<std::string> machineWarnings;
     std::unordered_set<std::string> producedItems;
     for (const auto& stage : stages) {
@@ -589,6 +600,13 @@ expandStages:
                 return true;
             };
             if (!assignSide(inFluids, true) || !assignSide(outFluids, false)) return fallbackDense("fluid_box_assign");
+            for (auto& box : parsedBoxes) {
+                if (!box.used || box.isInput || box.fluid == stage.itemId || sharedBy.count(box.fluid)) continue;
+                const double made = stageProduction(stage, box.fluid);
+                if (made <= 0.0) continue; // the machine hands back less than it takes: there is always room for it
+                box.fluid += kApart;
+                apartRate[box.fluid] += made;
+            }
         }
 
         double yield = netYield(recipe, stage.itemId);
@@ -648,6 +666,43 @@ expandStages:
     }
     if (macros.empty()) return fallbackDense("no_macros");
 
+    // Flare stacks burn the by-products that keep apart. They are placed and piped like
+    // machines; past kMaxFlares (or with none for the fluid) a labelled pipe leads out.
+    constexpr int kMaxFlares = 12;
+    std::set<std::string> apartOutlets;
+    for (const auto& [net, rate] : apartRate) {
+        const std::string fluid = fluidOf(net);
+        const auto [name, each] = flareFor(fluid, settings.surface);
+        const int n = name.empty() ? 0 : std::max(1, static_cast<int>(std::ceil(rate / each - 1e-9)));
+        if (n < 1 || n > kMaxFlares) {
+            apartOutlets.insert(net);
+            char buf[160];
+            snprintf(buf, sizeof(buf), "%s %.1f/s is not used here: use, store or burn it, or its machines stop", getItemName(fluid).c_str(), rate);
+            machineWarnings.push_back(buf);
+            continue;
+        }
+        Macro m;
+        m.stage = &flareStage;
+        m.recipe = &flareRecipe;
+        if (!getMachineInfo("item-" + name, m.machine)) return fallbackDense("no_flare_data");
+        m.machine.moduleSlots = 0; // no beacon is placed for its sake
+        m.w = std::max(1, static_cast<int>(std::ceil(m.machine.width)));
+        m.h = std::max(1, static_cast<int>(std::ceil(m.machine.height)));
+        m.hasFluids = true;
+        for (const auto& bj : m_fluidPorts["machines"][name]["boxes"]) {
+            Macro::Box box;
+            for (const auto& cj : bj["conns"]) box.conns.push_back({cj[0].get<double>(), cj[1].get<double>(), cj[2].get<int>()});
+            box.fluid = net;
+            box.isInput = box.used = true;
+            m.fluidBoxes.push_back(std::move(box));
+        }
+        if (static_cast<int>(macros.size()) + n > kMaxSynthMachines) return fallbackDense("max_machines");
+        for (int k = 0; k < n; ++k) {
+            m.id = static_cast<int>(macros.size());
+            macros.push_back(m);
+        }
+    }
+
     const int N = static_cast<int>(macros.size());
 
     // Build hypernet connectivity for SA energy evaluation.
@@ -667,6 +722,12 @@ expandStages:
             saNetMap[inIt].item = inIt;
             saNetMap[inIt].cons.push_back(i);
             saNetMap[inIt].weight += r;
+        }
+        for (const auto& box : macros[i].fluidBoxes) { // flare stacks stay near what they burn
+            if (!box.used || !apartRate.count(box.fluid)) continue;
+            SaNet& net = saNetMap[box.fluid];
+            net.item = box.fluid;
+            (box.isInput ? net.cons : net.prods).push_back(i);
         }
     }
     std::vector<SaNet> saNets;
@@ -1422,7 +1483,8 @@ expandStages:
         FluidNet fn;
         fn.id = id;
         fn.fluid = f;
-        fn.external = !producedItems.count(f);
+        fn.external = !producedItems.count(f) && !isApart(f);
+        fn.outlet = apartOutlets.count(f) > 0;
         fluidNets.push_back(std::move(fn));
         return id;
     };
@@ -1494,6 +1556,7 @@ expandStages:
     for (auto& fn : fluidNets) {
         double use = 0.0, make = 0.0;
         for (const auto& st : stages) { use += stageConsumption(st, fn.fluid); make += stageProduction(st, fn.fluid); }
+        if (isApart(fn.fluid)) make = apartRate[fn.fluid];
         fn.totalRate = std::max(use, make);
         if (fn.totalRate > kPipeCapacity + 1e-6) return fallbackDense("fluid_net_rate"); // one pipe network cannot carry it
     }
@@ -3011,7 +3074,7 @@ expandStages:
                 }
                 fluidPinOwner[idxB(ex, ey)] = fn.id;
             }
-            if (io && io->exports.count(fn.fluid) && !fn.sources.empty()) {
+            if (((io && io->exports.count(fn.fluid)) || fn.outlet) && !fn.sources.empty()) {
                 int avgY = 0;
                 for (const auto& s : fn.sources) avgY += s.second;
                 avgY /= static_cast<int>(fn.sources.size());
@@ -3370,7 +3433,7 @@ expandStages:
         e.y = m.y + m.h / 2.0;
         e.direction = m.dir;
         e.mirror = m.mirror;
-        e.recipe = m.stage->recipeId;
+        e.recipe = m.stage->recipeId; // none for a flare stack: like any furnace it takes what comes
         e.items = m.modItems;
         emit(e, m.x, m.y, m.w, m.h);
     }
@@ -3506,15 +3569,29 @@ expandStages:
                 emit(lbl, fn.extX - 1, fn.extY, 1, 1);
             }
         }
-        if (fn.hasExp) {
+        if (fn.hasExp && fn.outlet) {
+            BlueprintEntity lbl;
+            lbl.name = "display-panel";
+            lbl.x = (fn.expX + 1) + 0.5;
+            lbl.y = fn.expY + 0.5;
+            lbl.direction = Direction::North;
+            char buf[96];
+            snprintf(buf, sizeof(buf), "%s %.1f/s out", getItemName(fluidOf(fn.fluid)).c_str(), fn.totalRate);
+            lbl.text = buf;
+            lbl.iconName = stripPrefix(fluidOf(fn.fluid));
+            lbl.iconType = "fluid";
+            emit(lbl, fn.expX + 1, fn.expY, 1, 1);
+        } else if (fn.hasExp) {
             info.ports.push_back({fn.fluid, true, false, fn.expX + 1, fn.expY, "", ""});
         }
         if (!fn.sources.empty()) {
             LayoutConnection conn;
-            conn.itemId = fn.fluid;
+            conn.itemId = fluidOf(fn.fluid);
             conn.external = fn.external;
-            conn.from = fn.sources.front();
-            for (const auto& t : fn.sinks) conn.to.push_back(t);
+            conn.byproduct = isApart(fn.fluid);
+            conn.from = fn.outlet && fn.hasExp ? std::make_pair(fn.expX, fn.expY) : fn.sources.front();
+            if (!fn.outlet)
+                for (const auto& t : fn.sinks) conn.to.push_back(t);
             info.connections.push_back(std::move(conn));
         }
     }
@@ -3872,8 +3949,10 @@ LayoutInfo DataProcessor::synthLayout(const std::vector<ProductionStage>& stages
     // Compute StripIO for each cluster (what it must import from earlier clusters
     // and export to later clusters).
     std::vector<StripIO> ios(nClust);
+    const auto sharedBy = sharedFluidByProducts(stages);
     for (int ci = 0; ci < nClust; ++ci) {
         ios[ci].bottom = (ci == 0);
+        ios[ci].sharedByProducts = sharedBy;
         for (const auto& st : clusters[ci]) {
             auto rit = m_recipes.find(st.recipeId);
             if (rit == m_recipes.end() || !rit->second.contains("in")) continue;

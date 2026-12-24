@@ -157,6 +157,8 @@ int main(int argc, char** argv) {
             out["connections"].push_back(j);
         }
         out["unpiped"] = info.unpipedRecipes;
+        out["stages"] = json::array(); // recipe, item, items/s
+        for (auto& s : plan.stages) out["stages"].push_back({{"recipe", s.recipeId}, {"item", s.itemId}, {"rate", s.targetRate}, {"productivity", s.productivityBonus}});
         out["load"] = json::object(); // recipe -> planned machines (fractional), for throughput checks
         for (auto& s : plan.stages) out["load"][s.recipeId] = s.machinesExact;
         if (std::getenv("FBPG_LOADS")) {

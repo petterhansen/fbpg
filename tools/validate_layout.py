@@ -73,6 +73,36 @@ if _fuel in _fuels and _fuels[_fuel].get("value"):
         if not best.get("usage") or _fuels[_fuel].get("category") not in best.get("fuelCategories", []): continue
         r["in"] = dict(r.get("in", {}))
         r["in"][_fuel] = r["in"].get(_fuel, 0) + best["usage"] * r.get("time", 1) / best.get("speed", 1) / (_fuels[_fuel]["value"] * 1000)
+# Flare stacks: furnaces that burn one fluid each second (fluid -> {entity: units/s}).
+FLARES = {}
+for r in recipes.values():
+    if r.get("out") or len(r.get("in", {})) != 1 or not next(iter(r["in"])).startswith("fluid-"): continue
+    for m in r.get("producers", []):
+        if _mach.get(m, {}).get("entityType") == "furnace":
+            (f, n), = r["in"].items()
+            FLARES.setdefault(m.split("-", 1)[1], {})[f] = n / r.get("time", 1) * _mach[m].get("speed", 1)
+
+def fluid_plan(rec):
+    """From the planned stages: fluid by-products per recipe (units/s) that must not share a
+    pipe with the fluid's own makers or its supply, or None for records without stages.
+    Those the plan needs to cover the demand, and the target itself, may share."""
+    if "stages" not in rec: return None
+    made, used, by, taken = {}, {}, {}, set()
+    for s in rec["stages"]:
+        r = recipes.get(s["recipe"])
+        if not r: continue
+        net = lambda f: r.get("out", {}).get(f, 0) - r.get("in", {}).get(f, 0)
+        taken.update(f for f in r.get("in", {}) if f != s["item"])
+        if net(s["item"]) <= 0: continue
+        crafts = s["rate"] / net(s["item"])  # productivity included
+        for f in set(r.get("in", {})) | set(r.get("out", {})):
+            if not f.startswith("fluid-"): continue
+            if f == s["item"]: made[f] = made.get(f, 0) + s["rate"]
+            elif net(f) > 0: by[(s["recipe"], f)] = by.get((s["recipe"], f), 0) + crafts * net(f)
+            elif net(f) < 0: used[f] = used.get(f, 0) - crafts * net(f) / (1 + max(0, s.get("productivity", 0)))
+    products = {s["item"] for s in rec["stages"]} - taken
+    return {k: v for k, v in by.items() if k[1] not in products and not (k[1] in made and made[k[1]] < used.get(k[1], 0) * (1 - 1e-6))}
+
 PTG_MAX = fports.get("pipe_to_ground_max", 10)
 PTG_MAXES = {fports.get("space_pipe_to_ground", "se-space-pipe-to-ground"): fports.get("space_pipe_to_ground_max", 6)}
 PIPE_EXTENT = 320
@@ -442,6 +472,46 @@ def validate(line):
             where = sorted({(e["name"], e["position"]["x"], e["position"]["y"]) for nodes, f, e in ports if f and any(find(n) == root for n in nodes)})
             problems.append(f"pipes mix fluids {sorted(fl)} at {where[:4]}")
     piped = set(t for t, e in tiles.items() if e["_k"] in ("pipe", "ptg"))
+    # A by-product needs a way out: flare stacks that burn all of it, or a labelled pipe end.
+    # In a pipe that makers or a supply keep full it gets stuck, and its machines stop.
+    apart = fluid_plan(rec)
+    if apart:
+        count, inflow, eaters, makers, burn = {}, {}, set(), set(), {}
+        for nodes, f, e in ports:
+            if f and f[0] == "out": count[(e["recipe"], "fluid-" + f[1])] = count.get((e["recipe"], "fluid-" + f[1]), 0) + 1
+        for nodes, f, e in ports:
+            if not f: continue
+            key = (e["recipe"], "fluid-" + f[1])
+            for root in {find(n) for n in nodes}:
+                if f[0] == "in": eaters.add(root)
+                elif key in apart: inflow.setdefault((root, key[1]), []).append(apart[key] / count[key])
+                else: makers.add(root)
+        for c in fluid_conns:
+            if c["external"] and c["to"] and tuple(c["from"]) in tiles: makers.add(find(("t", tuple(c["from"]))))
+        for e in ents:
+            if e["name"] not in FLARES: continue
+            x, y = e["position"]["x"], e["position"]["y"]
+            for b in fports["machines"][e["name"]]["boxes"]:
+                for cx, cy, cd in b["conns"]:
+                    if e.get("mirror"): cx, cd = -cx, {4: 12, 12: 4}.get(cd, cd)
+                    for _ in range(e.get("direction", 0) // 4): cx, cy, cd = -cy, cx, (cd + 4) % 16
+                    tgt = step((math.floor(x + cx), math.floor(y + cy)), cd)
+                    if pipe_side(tgt, (cd + 8) % 16): burn.setdefault(find(("t", tgt)), []).append(e["name"])
+        ends = set()  # networks with a label at a pipe
+        for e in ents:
+            if e["name"] != "display-panel": continue
+            for d in DIRS:
+                t = step((math.floor(e["position"]["x"]), math.floor(e["position"]["y"])), d)
+                if t in piped: ends.add(find(("t", t)))
+        pipe_roots = {find(("t", t)) for t in piped}
+        for (root, fl), rates in inflow.items():
+            rate = sum(rates)
+            if root not in pipe_roots: continue  # a spare connection of the box
+            if root in makers: problems.append(f"by-product {strip(fl)} shares a pipe that is kept full: its machines will stop")
+            elif root in burn:
+                can = sum(FLARES[n].get(fl, 0) for n in burn[root])
+                if can < rate * (1 - 1e-6): problems.append(f"by-product {strip(fl)}: flare stacks burn {can:.1f}/s of {rate:.1f}/s")
+            elif root not in ends and root not in eaters: problems.append(f"by-product {strip(fl)} has no way out: its machines will stop")
     for nodes, f, e in ports:
         roots = [find(n) for n in nodes]
         if f is None:

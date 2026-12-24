@@ -98,11 +98,17 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - In game: iron ingot @1 40% -> 108% (mode 5), 101% (mode 4); centrifuge @0.05 83% -> 108%; steam @600 106% (mode 5), 100% (mode 4); iridium ingot @0.1 92% after 25 min (11 of 12 items, one short measurement).
   - Pyroflux stays with core fragments: they are mined on Nauvis, the `se-pyroflux` recipe needs vulcanite from another planet.
 
-- [ ] **31. Two recipes making the same fluid can stop a line** (measured)
-  - Area mining drill @0.02 in mode 4 runs at 111% after 15 min, 67% after about 70 min and 0% after 4 h. Its heavy oil refinery also makes petroleum gas, into the pipe that a gas refinery of its own already keeps full. The gas has no way out, so the refinery stops, and heavy oil and lubricant run out.
-  - The plan sizes the gas refinery for the whole demand and does not count the by-product. Up to 239 of 921 realistic lines have two recipes for one fluid (161 of them petroleum gas); how many really stop is not known. The plan is the same in every mode.
-  - The layout is unchanged since before item 17. The earlier in-game run missed this because it looked once, after 15 min.
-  - Fix: count the by-product in the plan, and give what is left over an outlet like the one unused light oil gets. Then let the validator fail a fluid by-product without a use or an outlet.
+- [x] **31. Fluid by-products could stop a mode 4 line** (measured, fixed)
+  - The 2D layout put a by-product into the pipe that the fluid's own makers or the supply keep full (50 cases, half of them petroleum gas). It gave unused by-products no way out at all, not even a label (57 cases, mostly light oil and oxygen). The refinery or electrolyser then stopped. This hit 69 of 921 realistic mode 4 lines. The dense layouts of the other modes always gave by-products a pipe of their own.
+  - The in-game test hid the second fault: it drains a fluid that feeds nothing by itself.
+  - Now such a by-product has a pipe of its own that ends in flare stacks, placed and piped like machines. With no flare stack for the fluid, or more than 12 needed, a labelled pipe leads out and the layout warns.
+  - The by-product is burned rather than used: two sources on one full pipe can still block each other, so counting it in the plan would not have been enough. The LP solver's plans, which count on by-products, keep sharing where the makers alone fall short.
+  - The validator now fails a by-product that shares a full pipe, has no way out, or has too few flare stacks. The in-game test no longer drains by-products that go to flare stacks.
+  - Area mining drill @0.02 after 4 h of game time: 0% before, 130% now. After 90 min: lubricant @20 175%, biofuel @10 103%.
+  - Checked: all 921 realistic mode 4 lines pass and the total area is unchanged; the 602 without fluid by-products are identical to before. Quick sample in every mode, and 50 affected lines in mode 5. The full mode 5 run was left out.
+
+- [ ] **32. Express transport belt runs at 85% in mode 4** (measured)
+  - At 0.5/s, after 90 min and after 3 h of game time, and the same before item 31. Two of the seven steel furnaces get no coke at all, while a third of the time the coke machines wait with full output. Likely how the coke belt is shared out; not confirmed.
 
 ## P2: tests and tools
 
@@ -125,7 +131,7 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
     - Methane ice capsules @2: 12% in both modes. One capsule takes 200 ice, inserters bring 4.8/s of the 40/s each machine needs. The layout warns, but does not add machines as it does for other steps.
     - Mode 4: superior solar panel equipment 56%, vitalic epoxy 67%, electric furnace 83%, rocket control unit 94%.
     - Mode 5: mining drill area 56%, vulcanite ion exchange beads 75%, steel gate 78%, beryllium sulfate capsules 85%, cargo pod 89%, holmium chloride capsules 89%. At rates of 0.05/s and less one item is 7% or more of the measurement.
-  - Mode 4 on 2026-12-24, slow lines measured for up to 100 items and after up to 4 h of game time: 38 of 40 deliver at least 95%. Short: area mining drill 0% (item 31), superior solar panel equipment 93%. A target that is fine after 15 min is not looked at again, so a line that stops later can still be missed.
+  - Mode 4 on 2026-12-24, slow lines measured for up to 100 items and after up to 4 h of game time: 38 of 40 deliver at least 95%. Short: area mining drill 0% (item 31, fixed since: 130%), superior solar panel equipment 93%. A target that is fine after 15 min is not looked at again, so a line that stops later can still be missed.
 
 - [ ] **15. No automated tests or CI**
   - Fix: a GitHub Actions build plus the quick sample for modes 0, 1, 2 and 5, and unit tests for `LpSolver`, `PlannerImport` and the sync converter.
@@ -174,5 +180,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Item 31: fluid by-products that stop a line.
+1. Item 32: steel furnaces without coke.
 2. Item 20: probe researched inserters on fast belts.

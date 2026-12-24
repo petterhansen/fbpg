@@ -77,7 +77,7 @@ def make_job(rec, warmup, measure, copies=1):
               for c in rec["connections"] if c["item"].startswith("fluid-") and not c["to"]]
     # By-products leave on belts of their own, also items the line uses elsewhere.
     byproduct_ends = [{"x": x, "y": y + (copies - 1) * (grid["y"] if grid else 0)}
-                      for x, y in sorted({tuple(t) for c in rec["connections"] if c.get("byproduct") for t in c["to"]})]
+                      for x, y in sorted({tuple(t) for c in rec["connections"] if c.get("byproduct") and not c["item"].startswith("fluid-") for t in c["to"]})]
     return {"byproduct_ends": byproduct_ends, "bp": code, "target": strip(rec["target"]), "planned": rec.get("rate", PLANNED_RATE) * copies,
             "copies": copies, "tile_h": grid["y"] if grid else 0,
             "bbox": [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys)) + (copies - 1) * (grid["y"] if grid else 0)],
