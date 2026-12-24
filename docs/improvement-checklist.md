@@ -123,7 +123,22 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 - [ ] **34. Six of 302 mode 4 lines are still short according to the validator** (not measured in game)
   - Cryonite ion exchange beads that go back to their machines (holmium solenoid, holmium ingot, shield projector), iron and enriched iron (delivery cannon package iron ingot), wood (package coke), copper plate (antimatter reactor).
-  - Fix: measure one of each in game first; the beads may be a false alarm.
+  - Measured: delivery cannon package iron ingot @0.1 makes nothing after 90 min (40% with *Optimize 2D*). Its molten iron machines get no fluid while other machines stand still with full outputs.
+  - Fix: measure one of each of the others in game first; the beads may be a false alarm.
+
+- [x] **35. *Optimize 2D* could be worse than the normal layout, and larger than that of a rival tool** (measured, fixed)
+  - Compared with `factorio_blueprint_optimizer_v2` on eleven of its vanilla jobs. When no tight attempt could be routed the search ended with the dense layout: circuits @12 took 3024 tiles instead of 1120 and made 70% in the game.
+  - The search now starts with the attempts of a normal layout, then goes on from the best layouts so far: it squeezes out a row or column or moves a machine, keeps the other inserters where they were and routes again. It also tries two and three inserters an item instead of more machines, shortens the way a belt takes past its machines, and leads the product to the edge.
+  - Faults the game showed on the way: a long inserter could get more than it can move (acid 89%), and more than half a belt's items could land on one lane (circuits @30 80%). A layout with an overfull lane now loses against any without.
+  - The dialog no longer asks for a number of attempts; the search effort is the limit.
+  - Result with about the same computing time (search effort 112 s on 8 threads against 5 minutes on 3): all eleven make 100% or more in the game. Area against the rival's: circuits -29%, -32% and -40%, acid -50%, plastic +4%, red science +5%, +17% and +19%, green science +3%, +14% and +16%; all together -12%.
+  - The rival's box includes a ring for its ports, so one tile more on each side of ours is the stricter comparison: then the circuits and acid are still smaller, plastic and the science jobs 22% to 42% larger, all together +3%.
+  - Modded lines with a search effort of 8 s: electrolysis plant @0.1 6080 to 1386 tiles, automation core @1 1638 to 476, steam engine @0.05 756 to 308. In game 104%, 114% and 130%. Lines too large for one block, laid out in clusters, gain nothing or little.
+  - Checked: the normal layouts of the 302 realistic mode 4 lines of item 33 are identical to those before; quick sample in modes 3 and 4 without failures. The full run was left out.
+
+- [ ] **36. Normal mode 4 does not look at belt lanes**
+  - The lane count of item 35 only ranks the layouts of *Optimize 2D*. A normal layout with a nearly full belt can still put too much on one lane.
+  - Fix: count the lanes in the validator first, to see how many of the realistic lines it affects.
 
 ## P2: tests and tools
 

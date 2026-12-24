@@ -14,13 +14,14 @@
 #include <optional>
 #include <algorithm>
 #include <atomic>
+#include <sstream>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <map>
-#include <mutex>
+
 #include <queue>
 #include <random>
 #include <set>
@@ -210,6 +211,8 @@ struct Net {
     std::string itemB;
     double rateA = 0.0, rateB = 0.0;
     std::vector<int> consPinsA, consPinsB;
+    bool hasOut = false;     // the product's belt ends at the layout's edge, facing out
+    int outX = 0, outY = 0, outDir = 0;
     bool exportsOut = false; // carries (part of) the cluster's export of `item`
 };
 
@@ -256,7 +259,8 @@ int adjacentDir(const Macro& a, const Macro& b, int gap, int& ov0, int& ov1) {
 LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& stages,
                                           const std::unordered_map<std::string, std::string>& machineSelections,
                                           const GlobalSettings& settings, const StripIO* io, bool finish, int attempt,
-                                          long long* workUsed, int targetBoxArea) const {
+                                          long long* workUsed, int targetBoxArea,
+                                          const SynthPlacement* from, SynthPlacement* placed) const {
     const bool synthDbg = std::getenv("FBPG_SYNTH_DEBUG") != nullptr;
     const auto startTime = std::chrono::steady_clock::now();
     const double maxSeconds = std::getenv("FBPG_SYNTH_BUDGET") ? std::atof(std::getenv("FBPG_SYNTH_BUDGET")) : settings.synthTimeBudget;
@@ -287,26 +291,78 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         };
         if (settings.synthKeepBest && maxAtt > 1) {
             // Parallel shrinking-box multi-start search. The attempts run in rounds of a
-            // fixed size, whatever the number of cores: a round's box targets come from
-            // the best layout of the rounds before it, the best is picked in attempt
-            // order, and a round counts the search steps of its longest attempt. So the
-            // result depends on the settings alone, not on which thread finishes first.
-            constexpr int kRound = 8;
+            // fixed size, whatever the number of cores: a round builds on the best layouts of
+            // the rounds before it and the best is picked in attempt order. So the result
+            // depends on the settings alone, not on which thread finishes first.
+            // The first round makes the attempts of a normal layout, and the same ones with two
+            // and three inserters an item (fewer machines), so the search never ends
+            // with something worse than that (12 circuits/s: no tight attempt could be
+            // routed, and the dense layout was three times the size of the normal one).
+            // Later rounds place from scratch, tightly, or go on from the best layouts so
+            // far: squeeze out a row or column, move a machine or two, route again. Nearly
+            // every tight placement from scratch fails to route, a small change of one that
+            // did route often does not.
+            constexpr int kFirstRound = 24, kRound = 32, kLanes = 8;
             constexpr long long kPlacementSteps = 120000; // placing the machines, ~0.1 s, takes no search steps
-            const int nThreads = std::min(kRound, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
-            for (; doneAtt < maxAtt && work < workBudget; doneAtt += kRound) {
-                const int n = std::min(kRound, maxAtt - doneAtt);
+            constexpr long long kMoveSteps = 6000;        // moving a few
+            constexpr size_t kKeep = 9;
+            struct Kept { double area; size_t ents; SynthPlacement at; };
+            // One with an overfull belt lane never beats one without.
+            bool bestLanesOk = false;
+            std::vector<Kept> kept; // best first
+            const int nThreads = std::min(kLanes, std::max(1, static_cast<int>(std::thread::hardware_concurrency())));
+            int round = 0;
+            bool longFirst = false; // the normal attempts once more, for as long as they take
+            for (; doneAtt < maxAtt && work < workBudget; ++round) {
+                const bool first = round == 0 || longFirst;
+                const int n = std::min(round == 0 ? kFirstRound : longFirst ? kLanes : kRound, maxAtt - doneAtt);
+                // Moves start from the best layout, the best of each machine count, or any kept.
+                std::vector<size_t> heads;
+                for (size_t i = 0; i < kept.size(); ++i)
+                    if (std::none_of(heads.begin(), heads.end(), [&](size_t h) { return kept[h].at.pos.size() == kept[i].at.pos.size(); })) heads.push_back(i);
                 std::vector<LayoutInfo> results(n);
+                std::vector<SynthPlacement> places(n);
                 std::vector<long long> used(n, 0);
+                std::vector<char> lanesOk(n, 0);
                 std::atomic<int> next{0};
                 auto worker = [&]() {
                     for (int k = next.fetch_add(1); k < n; k = next.fetch_add(1)) {
                         const int att = doneAtt + k;
+                        const double left = static_cast<double>(workBudget - work) / kSearchStepsPerSecond;
                         GlobalSettings sub = settings;
-                        sub.synthTimeBudget = std::clamp(static_cast<double>(workBudget - work) / kSearchStepsPerSecond, 0.5, 4.0);
+                        sub.synthTimeBudget = std::min(0.25, left); // those that route mostly take a tenth of it
+                        const SynthPlacement* from = nullptr;
+                        int attNo = att;
+                        if (first) {
+                            sub.synthKeepBest = false;
+                            sub.synthInsPerItem = 1 + k / kLanes;
+                            sub.synthTimeBudget = longFirst ? std::max(1.0, left) : std::min(0.25, left);
+                            if (k < kLanes || longFirst) attNo = k % kLanes;
+                            else { sub.synthPad = 2 + k % 3; sub.synthCells = k % 8 < 4; }
+                        } else if (!kept.empty() && k % (round < 4 ? 4 : 16) != 0) {
+                            from = &kept[k % 3 == 0 ? heads[static_cast<size_t>(k / 3 + round) % heads.size()] : k % 3 == 1 ? static_cast<size_t>(k / 3 + round) % kept.size() : 0].at;
+                            // One that routes takes about as long as the last did.
+                            sub.synthTimeBudget = std::min(sub.synthTimeBudget, (from->steps * 2 + 20000) / kSearchStepsPerSecond);
+                        }
+                        else {
+                            sub.synthInsPerItem = 1 + (round + k / 8) % 3;
+                            sub.synthCells = (round + k / 16) % 2 == 0;
+                            if ((k / 4) % 2 == 0) { // loose: it routes far more often, and moves then squeeze it
+                                sub.synthKeepBest = false;
+                                sub.synthPad = 2 + (round + k / 8) % 4;
+                            }
+                        }
                         // Once there is a valid layout, squeeze further runs into a smaller box.
-                        const int boxTarget = bestAtt >= 0 ? static_cast<int>(std::round(bestArea * (0.78 + 0.05 * (att % 4)))) : 0;
-                        LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &used[k], boxTarget);
+                        const int boxTarget = bestAtt >= 0 ? static_cast<int>(std::round(bestArea * (0.80 + 0.05 * (att / 48 % 5)))) : 0;
+                        LayoutInfo res = synthLayoutCore(stages, machineSelections, sub, io, finish, attNo, &used[k], boxTarget, from, &places[k]);
+                        if (std::getenv("FBPG_OPT_DEBUG")) {
+                            std::ostringstream o;
+                            o << "OPT " << att << " " << (from ? "move" : first ? "first" : "new") << " i" << (from ? from->insPerItem : sub.synthInsPerItem) << "p" << (from ? from->attempt : att) % 4 << " steps=" << used[k]
+                              << " area=" << (res.layoutFallback ? 0 : static_cast<int>(evalArea(res))) << " best=" << static_cast<int>(bestAtt < 0 ? 0 : bestArea) << " why=" << (res.layoutFallback ? res.layoutBadge : "") << "\n";
+                            std::cerr << o.str();
+                        }
+                        used[k] += from ? kMoveSteps : kPlacementSteps;
+                        lanesOk[k] = places[k].laneOver <= 0.0;
                         if (res.error.empty() && !res.entities.empty() && res.overlaps == 0 && !res.layoutFallback &&
                             analyzeLoad(res, stages, *this).unreached.empty())
                             results[k] = std::move(res);
@@ -318,14 +374,30 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                 for (int k = 0; k < n; ++k) {
                     if (results[k].entities.empty()) continue;
                     const double area = evalArea(results[k]);
-                    if (area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && results[k].entities.size() < bestEnts)) {
+                    const size_t ents = results[k].entities.size();
+                    const bool better = area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && ents < bestEnts);
+                    if ((lanesOk[k] != 0) != bestLanesOk ? lanesOk[k] != 0 : better) {
+                        bestLanesOk = lanesOk[k] != 0;
                         bestArea = area;
-                        bestEnts = results[k].entities.size();
+                        bestEnts = ents;
                         bestRes = std::move(results[k]);
                         bestAtt = doneAtt + k;
+                        if (synthDbg) std::cerr << "OPT best att=" << bestAtt << " round=" << round << " area=" << area << " ents=" << ents << " work=" << work / kSearchStepsPerSecond << "\n";
                     }
+                    // Layouts of the same machines at the same size count once. An overfull
+                    // lane makes one worth going on from only if it is a good deal smaller.
+                    const double worth = places[k].laneOver > 0.0 ? area * 1.15 : area;
+                    auto same = std::find_if(kept.begin(), kept.end(), [&](const Kept& o) {
+                        return std::abs(o.area - worth) <= 0.5 && o.at.pos.size() == places[k].pos.size(); });
+                    if (same != kept.end()) { if (ents <= same->ents) *same = {worth, ents, places[k]}; }
+                    else kept.push_back({worth, ents, places[k]});
                 }
-                work += *std::max_element(used.begin(), used.end()) + kPlacementSteps;
+                std::stable_sort(kept.begin(), kept.end(), [](const Kept& x, const Kept& y) { return x.area != y.area ? x.area < y.area : x.ents < y.ents; });
+                if (kept.size() > kKeep) kept.resize(kKeep);
+                longFirst = round == 0 && std::none_of(kept.begin(), kept.end(), [](const Kept& o) { return o.at.insPerItem == 1; });
+                doneAtt += n;
+                // As if eight ran at a time, whatever the number of cores.
+                work += std::max(*std::max_element(used.begin(), used.end()), std::accumulate(used.begin(), used.end(), 0LL) / kLanes);
             }
             if (bestAtt >= 0) {
                 bestRes.layoutBadge = "2D Optimized (" + std::to_string(std::min(doneAtt, maxAtt)) + " trials, #" + std::to_string(bestAtt + 1) + ")";
@@ -373,10 +445,14 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         if (synthDbg && why && *why) std::cerr << "SYNTH_FALLBACK(att=" << attempt << "): " << why << std::endl;
         LayoutInfo fail;
         fail.layoutFallback = true;
+        fail.layoutBadge = why;
         return fail;
     };
 
     if (stages.empty()) return fallbackDense();
+    // The attempt that decides machine counts and cells: they must match the placement to go on from.
+    const int cfg = from ? from->attempt : attempt;
+    const bool optimizing = from ? from->optimizing : settings.synthKeepBest;
 
     // ---- Belt tiers (respecting surface and maxBelt) ---------------------------
     auto exists = [this](const std::string& name) { return m_itemNames.count("item-" + name) > 0; };
@@ -451,12 +527,18 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
         return rate * (1 + (bulk ? bulkBonus[level] : normalBonus[level]));
     };
     const double baseInsRate = inserterRate(inserterName);
+    const double longInsRate = inserterRate("long-handed-inserter");
     // The preferred inserter is the fastest the player can build: a feed too
     // fast for it gets more machines (below), never a faster inserter.
     auto bestInserterFor = [&](double, std::string& outName) -> double {
         outName = inserterName;
         return baseInsRate;
     };
+
+    // Inserters a machine may use for one item. More of them mean fewer machines, but a
+    // tighter fit round each: the optimize search tries 1 to 3 and keeps the smallest.
+    const int kInsPerItem = std::max(1, from ? from->insPerItem : settings.synthInsPerItem);
+    auto pinsFor = [&](double r) { return r <= 1e-6 ? 0 : std::max(1, static_cast<int>(std::ceil(r / baseInsRate - 1e-9))); };
 
     // ---- 1. Expand stages into individual 2D Macro instances -------------------
     // Producers a stage gets on top, so a cell (1c) leaves enough on belts; the
@@ -480,16 +562,18 @@ expandStages:
         int count = computeStageMachines(stage, recipe, machineSelections, settings, mi);
         if (count <= 0) continue;
         {
-            // One inserter per item and machine: when it cannot move a machine's
-            // share, add machines (each then runs slower) until it can. A cap here
-            // left stages short in game (rocket fuel: 10 solid fuel a craft).
+            // One inserter per item and machine (the optimize search tries more, kInsPerItem):
+            // when it cannot move a machine's share, add machines (each then runs slower)
+            // until it can. A cap here left stages short in game (rocket fuel: 10 solid
+            // fuel a craft).
             const double yield0 = netYield(recipe, stage.itemId);
             const double crafts = yield0 > 0 ? stage.targetRate / (yield0 * (1.0 + std::max(0.0, stage.productivityBonus))) : 0.0;
             double busiest = isFluid(stage.itemId) ? 0.0 : stage.targetRate;
             if (recipe.contains("in") && recipe["in"].is_object())
                 for (auto el = recipe["in"].begin(); el != recipe["in"].end(); ++el)
                     if (!isFluid(el.key())) busiest = std::max(busiest, crafts * std::max(0.0, -netYield(recipe, el.key())));
-            const int need = static_cast<int>(std::ceil(busiest / baseInsRate - 1e-9));
+            const int slots = kInsPerItem > 1 && std::min(mi.width, mi.height) >= 2.5 ? kInsPerItem : 1;
+            const int need = static_cast<int>(std::ceil(busiest / (baseInsRate * slots) - 1e-9));
             if (need > count) {
                 const int m = need;
                 machineWarnings.push_back(getItemName(stage.itemId) + ": " + std::to_string(m) + " machines instead of " +
@@ -739,7 +823,8 @@ expandStages:
     std::vector<std::unordered_set<int>> pairedSet(N);
     std::vector<int> ioPinCount(N, 0);
     for (int i = 0; i < N; ++i) {
-        ioPinCount[i] = (macros[i].outRate > 1e-6 ? 1 : 0) + static_cast<int>(macros[i].inRate.size());
+        ioPinCount[i] = pinsFor(macros[i].outRate);
+        for (const auto& [in, r] : macros[i].inRate) ioPinCount[i] += std::max(1, pinsFor(r));
     }
     for (const auto& net : saNets) {
         if (isFluid(net.item)) continue;
@@ -756,15 +841,15 @@ expandStages:
             }
     }
 
-    // Most a producer can put on a belt: its machine at full speed, through one inserter.
+    // Most a producer can put on a belt: its machine at full speed, through its inserters.
     auto producerMax = [&](int i) {
         const ProductionStage& st = *macros[i].stage;
         double cap = st.machinesExact > 1e-9 ? st.targetRate / st.machinesExact : macros[i].outRate;
-        cap = std::min(cap, baseInsRate);
-        // Each input arrives through one inserter too: a furnace's ore inserter
+        cap = std::min(cap, baseInsRate * kInsPerItem);
+        // Each input arrives through as many: a furnace's ore inserter
         // (20 ore a 15 plates) limits it before its plate inserter does.
         for (const auto& [in, r] : macros[i].inRate)
-            if (r > 1e-9) cap = std::min(cap, baseInsRate * macros[i].outRate / r);
+            if (r > 1e-9) cap = std::min(cap, baseInsRate * kInsPerItem * macros[i].outRate / r);
         return std::max(macros[i].outRate, cap);
     };
     // ---- 1c. Cells: producers and consumers of an item chained in a row ---------
@@ -786,7 +871,7 @@ expandStages:
     std::vector<int> cellOf(N, -1);
     // Machines whose belts need the room all round them. Lines the usual attempts could
     // not lay out count those with 6 items too.
-    auto crowded = [&](const Macro& m) { return m.inRate.size() > (attempt >= 8 ? 5 : 6); };
+    auto crowded = [&](const Macro& m) { return m.inRate.size() > (cfg >= 8 ? 5 : 6); };
     // Every used fluid box has a connection facing north or south in this orientation.
     auto nsOrient = [&](const Macro& m, int d, bool mir) {
         for (const auto& box : m.fluidBoxes) {
@@ -812,7 +897,8 @@ expandStages:
         }
         return false;
     };
-    {
+    const bool useCells = from ? from->cells : settings.synthCells;
+    if (useCells) {
         // From the product back to the raw items: linking an item's producers shifts load
         // between them (one gives only what its neighbours take, those on belts make up the
         // rest), and with it what each of them needs of its own ingredients.
@@ -1024,14 +1110,13 @@ expandStages:
     // Only the optimize search (synthKeepBest) uses the tight modes: it makes many attempts
     // and keeps the smallest, so failed ones cost nothing. A normal layout has three
     // attempts and needs the room to route them.
-    const bool optimizing = settings.synthKeepBest;
-    const int padMode = optimizing ? attempt % 4 : 0;
+    const int padMode = optimizing ? cfg % 4 : 0;
     const bool freeZeroPad = (padMode == 3 && !io);
     const bool allowTouchH = (padMode == 1);
     const bool allowTouchV = (padMode == 2);
     const bool allowRowTouch = (freeZeroPad || allowTouchH || allowTouchV);
     const bool tightBox = (!io && (padMode == 1 || padMode == 2 || padMode == 3));
-    const int basePad = !optimizing ? ((attempt % 4 == 2 || N > 40) ? 3 : 2)
+    const int basePad = settings.synthPad > 0 ? settings.synthPad : !optimizing ? ((attempt % 4 == 2 || N > 40) ? 3 : 2)
                         : (padMode != 0 && N <= 50) ? 1 : ((padMode == 0 && attempt >= 4 && N > 40) ? 3 : 2);
     auto validPlacement = [&](int idx, int nx, int ny) {
         const Macro& a = macros[idx];
@@ -1078,7 +1163,7 @@ expandStages:
         for (size_t k = 0; k < c.members.size(); ++k) { macros[c.members[k]].x = nx + c.offX[k]; macros[c.members[k]].y = ny; }
     };
 
-    {
+    if (!from) {
         // Wrap by width, aiming at a square: a row counts with its full length.
         double unitArea = 0.0;
         for (int i = 0; i < N; ++i) {
@@ -1219,8 +1304,8 @@ expandStages:
         return areaWeight * area + boxPen + pinAccessPen + wireWeight * hpwl - 45.0 * directPairs - 22.0 * rowTouchPairs + beaconPen;
     };
 
-    {
-        std::mt19937_64 rng(0xFB042026ULL + static_cast<uint64_t>(attempt + settings.synthSeedOffset * 3) * 0x9E3779B97F4A7C15ULL);
+    std::mt19937_64 rng(0xFB042026ULL + static_cast<uint64_t>(attempt + settings.synthSeedOffset * 3) * 0x9E3779B97F4A7C15ULL);
+    if (!from) {
         double curE = evalEnergy();
         std::vector<std::pair<int, int>> bestPos(N);
         for (int i = 0; i < N; ++i) bestPos[i] = {macros[i].x, macros[i].y};
@@ -1344,6 +1429,78 @@ expandStages:
             }
         }
         for (int i = 0; i < N; ++i) { macros[i].x = bestPos[i].first; macros[i].y = bestPos[i].second; }
+    }
+
+    // Going on from a routed placement: a small change of it, in a box no larger.
+    int boxL = 0, boxT = 0, boxR = 0, boxB = 0;
+    if (from) {
+        if (static_cast<int>(from->pos.size()) != N || !pinnedBeacons.empty()) return fallbackDense("other_machines");
+        for (int i = 0; i < N; ++i) { macros[i].x = from->pos[i].first; macros[i].y = from->pos[i].second; }
+        auto extent = [&](bool horiz) {
+            int lo = INT_MAX, hi = INT_MIN;
+            for (const auto& m : macros) { lo = std::min(lo, horiz ? m.x : m.y); hi = std::max(hi, horiz ? m.x + m.w : m.y + m.h); }
+            return hi - lo;
+        };
+        const int w0 = extent(true), h0 = extent(false);
+        boxL = from->left; boxT = from->top; boxR = from->right; boxB = from->bottom;
+        auto rnd = [&](int n) { return static_cast<int>(rng() % static_cast<uint64_t>(n)); };
+        auto fits = [&]() {
+            for (int i = 0; i < N; ++i)
+                for (int j = i + 1; j < N; ++j) {
+                    const Macro& a = macros[i], & b = macros[j];
+                    const bool sameCell = cellOf[i] >= 0 && cellOf[i] == cellOf[j];
+                    int pad = sameCell || (!a.hasFluids && !b.hasFluids) ? 0 : 1;
+                    if (!sameCell && (crowded(a) || crowded(b))) pad = 3;
+                    if (rectsOverlap(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, pad)) return false;
+                }
+            return extent(true) <= w0 && extent(false) <= h0;
+        };
+        auto unitX = [&](int i) { return cellOf[i] >= 0 ? macros[cells[cellOf[i]].members[0]].x : macros[i].x; };
+        auto shift = [&](int i, int dx, int dy) { // with its cell
+            if (cellOf[i] < 0) { macros[i].x += dx; macros[i].y += dy; return; }
+            for (int m : cells[cellOf[i]].members) { macros[m].x += dx; macros[m].y += dy; }
+        };
+        auto tryMove = [&](auto&& move) {
+            std::vector<std::pair<int, int>> was(N);
+            for (int i = 0; i < N; ++i) was[i] = {macros[i].x, macros[i].y};
+            for (int t = 0; t < 40; ++t) {
+                move();
+                if (fits()) return true;
+                for (int i = 0; i < N; ++i) { macros[i].x = was[i].first; macros[i].y = was[i].second; }
+            }
+            return false;
+        };
+        auto squeeze = [&]() { // everything past a line one tile closer
+            const bool horiz = rnd(2) == 0;
+            const int at = 1 + rnd(std::max(1, (horiz ? w0 : h0) - 1));
+            for (int i = 0; i < N; ++i) {
+                if (horiz ? unitX(i) >= at : macros[i].y >= at) { if (horiz) macros[i].x -= 1; else macros[i].y -= 1; }
+            }
+        };
+        auto moveOne = [&]() {
+            const int i = rnd(N), j = rnd(N);
+            const int kind = rnd(3);
+            if (kind == 0 && i != j && cellOf[i] < 0 && cellOf[j] < 0 && macros[i].w == macros[j].w && macros[i].h == macros[j].h) {
+                std::swap(macros[i].x, macros[j].x);
+                std::swap(macros[i].y, macros[j].y);
+            } else if (kind == 1 && cellOf[i] < 0) { // anywhere
+                macros[i].x = rnd(std::max(1, w0 - macros[i].w + 1));
+                macros[i].y = rnd(std::max(1, h0 - macros[i].h + 1));
+            } else {
+                const int step = 1 + rnd(3);
+                const int d = kDirs[rnd(4)];
+                shift(i, step * dxOf(d), step * dyOf(d));
+            }
+        };
+        const int op = rnd(10);
+        if (op < 4) { const int k = 1 + (rnd(3) == 0 ? rnd(4) : 0); for (int t = 0; t < k; ++t) tryMove(squeeze); }
+        else if (op < 7) { tryMove(moveOne); if (rnd(2)) tryMove(squeeze); }
+        else if (op < 9) { const int k = 1 + rnd(3); for (int t = 0; t < k; ++t) tryMove(moveOne); }
+        if (extent(true) == w0 && extent(false) == h0 && rnd(3) != 0) { // the same machine box: less round it
+            int* side[4] = {&boxL, &boxT, &boxR, &boxB};
+            for (int t = 0, s = rnd(4); t < 4; ++t, s = (s + 1) % 4)
+                if (*side[s] > (s == 0 ? 2 : 0)) { --*side[s]; break; }
+        }
     }
 
     // Filter pinned beacons to only those actually covering >= 1 module-capable machine, and normalize coords.
@@ -1472,13 +1629,19 @@ expandStages:
 
     // ---- 3. Build Grid, Direct Insertion, and Perimeter Pins -------------------
     const int margin = tightBox ? 4 : 10;
-    const int bx0 = -margin, by0 = -margin, bx1 = maxX + margin, by1 = maxY + margin;
+    // Going on from a placement, its box is a wall: the tiles outside it are taken (5).
+    const int bx0 = from ? -boxL - 3 : -margin, by0 = from ? -boxT - 3 : -margin;
+    const int bx1 = from ? maxX - 1 + boxR + 3 : maxX + margin, by1 = from ? maxY - 1 + boxB + 3 : maxY + margin;
     const int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
     auto inB = [&](int x, int y) { return x >= bx0 && y >= by0 && x <= bx1 && y <= by1; };
     auto idxB = [&](int x, int y) { return (y - by0) * bw + (x - bx0); };
 
     // Static occupancy: 1 = machine, 2 = inserter, 3 = label
     std::vector<unsigned char> staticOcc(static_cast<size_t>(bw) * bh, 0);
+    if (from)
+        for (int y = by0; y <= by1; ++y)
+            for (int x = bx0; x <= bx1; ++x)
+                if (x < -boxL || y < -boxT || x >= maxX + boxR || y >= maxY + boxB) staticOcc[idxB(x, y)] = 5;
     // Pin reservation: -1 = none, >= 0 = netId that owns this surface belt pin
     std::vector<int> pinOwner(static_cast<size_t>(bw) * bh, -1);
     std::vector<char> pinIsDrop(static_cast<size_t>(bw) * bh, 0);
@@ -1792,7 +1955,12 @@ expandStages:
     // into parallel 2D sub-nets so high-throughput builds work at any belt tier.
     std::vector<Net> nets;
     std::vector<Pin> pins;
-    auto findPinForMacro = [&](int mi, int netId, bool isOutput, double rate) -> bool {
+    // Going on from a placement: inserters stay where they were, but for this many percent.
+    static constexpr int kNewPins[4] = {0, 4, 12, 40};
+    const int newPins = kNewPins[rng() % 4];
+    std::map<std::tuple<int, std::string, bool>, size_t> pinsMade;
+    int siblingPin = -1; // the same machine's inserter before this one, for the same item
+    auto findOnePin = [&](int mi, int netId, bool isOutput, double rate) -> bool {
         const Macro& m = macros[mi];
         std::string insN;
         bestInserterFor(rate, insN);
@@ -1813,6 +1981,8 @@ expandStages:
         std::vector<Cand> cands;
         auto trySpot = [&](int ix, int iy, int outDir, int reach) {
             int bx = ix + reach * dxOf(outDir), by = iy + reach * dyOf(outDir);
+            // A long inserter may be slower than the preferred one (acid: 1.2 of 2 sulfur a second).
+            if (reach > 1 && rate > longInsRate + 1e-9) return;
             if (!inB(ix, iy) || !inB(bx, by)) return;
             if (staticOcc[idxB(ix, iy)] != 0 || staticOcc[idxB(bx, by)] != 0) return;
             if (pinOwner[idxB(ix, iy)] >= 0) return; // never place an inserter onto another net's belt pin!
@@ -1876,8 +2046,15 @@ expandStages:
                 else if (md == 1) selfBonus = -500;
                 else if (md == 2) selfBonus = -150;
             }
+            if (siblingPin >= 0) { // side by side, so one straight belt passes both
+                const Pin& sp = pins[siblingPin];
+                const int md = std::abs(bx - sp.beltX) + std::abs(by - sp.beltY);
+                const bool sameSide = (sp.insX - sp.beltX) * (ix - bx) + (sp.insY - sp.beltY) * (iy - by) > 0;
+                if (md == 1 && sameSide) selfBonus -= 800;
+                else if (md <= 3) selfBonus -= 200;
+            }
             int outPen = 0;
-            if (tightBox) {
+            if (tightBox && !from) {
                 auto distOut = [&](int x, int y) {
                     int ox = x < 0 ? -x : (x >= maxX ? x - maxX + 1 : 0);
                     int oy = y < 0 ? -y : (y >= maxY ? y - maxY + 1 : 0);
@@ -1886,6 +2063,7 @@ expandStages:
                 outPen = (distOut(ix, iy) + distOut(bx, by)) * 18;
             }
             int score = (reach > 1 ? 60 : 0) + (owner == netId ? -50 : 0) + selfBonus + outPen + (openN < 2 ? 400 : 0) - openN * 12 - freeN * 4;
+            if (from) score += static_cast<int>(rng() % 24); // another choice among equals
             int idir = isOutput ? opposite(outDir) : outDir; // inserter points at pickup
             cands.push_back({score, ix, iy, idir, bx, by, reach > 1});
         };
@@ -1909,6 +2087,17 @@ expandStages:
             if (a.score != b.score) return a.score < b.score;
             return std::tie(a.bx, a.by) < std::tie(b.bx, b.by);
         });
+        if (from && static_cast<int>(rng() % 100) >= newPins) { // where it was, if that still works
+            const auto was = from->pins.find({mi, nets[netId].item, isOutput});
+            const size_t nth = pinsMade[{mi, nets[netId].item, isOutput}];
+            if (was != from->pins.end() && nth < was->second.size()) {
+                const auto& w = was->second[nth];
+                auto it = std::find_if(cands.begin(), cands.end(), [&](const Cand& c) {
+                    return c.ix - m.x == w.insX && c.iy - m.y == w.insY && c.bx - m.x == w.beltX && c.by - m.y == w.beltY; });
+                if (it != cands.end()) std::swap(*it, cands.front());
+            }
+        }
+        ++pinsMade[{mi, nets[netId].item, isOutput}];
         const Cand& best = cands.front();
         if (best.useLong) insN = "long-handed-inserter";
         staticOcc[idxB(best.ix, best.iy)] = 2;
@@ -1927,6 +2116,15 @@ expandStages:
         if (isOutput) nets[netId].prodPins.push_back(pid);
         else nets[netId].consPins.push_back(pid);
         nets[netId].totalRate += rate;
+        return true;
+    };
+    auto findPinForMacro = [&](int mi, int netId, bool isOutput, double rate) -> bool {
+        const int n = std::max(1, pinsFor(rate));
+        siblingPin = -1;
+        for (int k = 0; k < n; ++k) {
+            if (!findOnePin(mi, netId, isOutput, rate / n)) return false;
+            siblingPin = static_cast<int>(pins.size()) - 1;
+        }
         return true;
     };
 
@@ -1991,19 +2189,20 @@ expandStages:
                     if (rA > 1e-6 && rB > 1e-6 && rA + rB <= baseInsRate + 1e-9) {
                         size_t before = pins.size();
                         if (!findPinForMacro(mi, nid, false, rA + rB)) return fallbackDense("find_half_pin");
-                        int pid = static_cast<int>(before);
-                        nets[nid].consPinsA.push_back(pid);
-                        nets[nid].consPinsB.push_back(pid);
+                        for (size_t pid = before; pid < pins.size(); ++pid) {
+                            nets[nid].consPinsA.push_back(static_cast<int>(pid));
+                            nets[nid].consPinsB.push_back(static_cast<int>(pid));
+                        }
                     } else {
                         if (rA > 1e-6) {
                             size_t before = pins.size();
                             if (!findPinForMacro(mi, nid, false, rA)) return fallbackDense("find_half_pin");
-                            nets[nid].consPinsA.push_back(static_cast<int>(before));
+                            for (size_t pid = before; pid < pins.size(); ++pid) nets[nid].consPinsA.push_back(static_cast<int>(pid));
                         }
                         if (rB > 1e-6) {
                             size_t before = pins.size();
                             if (!findPinForMacro(mi, nid, false, rB)) return fallbackDense("find_half_pin");
-                            nets[nid].consPinsB.push_back(static_cast<int>(before));
+                            for (size_t pid = before; pid < pins.size(); ++pid) nets[nid].consPinsB.push_back(static_cast<int>(pid));
                         }
                     }
                 }
@@ -2105,7 +2304,7 @@ expandStages:
             int avgY = 0;
             for (int pid : net.consPins) avgY += pins[pid].beltY;
             avgY /= static_cast<int>(net.consPins.size());
-            int ex = extColumn;
+            int ex = from ? -boxL + 1 : extColumn;
             int ey = std::max(by0 + 3, std::min(by1 - 3, avgY));
             auto slotFree = [&](int y) {
                 for (int dy = -1; dy <= 1; ++dy) {
@@ -2138,7 +2337,15 @@ expandStages:
             int ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
             // For standalone tight layouts, prefer tucking the port into an open West edge (x=0 or x=-1).
             bool placedTight = false;
-            if (!io && tightBox) {
+            if (from) { // on the box's west side, the label in its first column
+                ex = -boxL + 1;
+                for (int dy = 0; dy < bh && !placedTight; ++dy)
+                    for (int ty : {avgY + dy, avgY - dy})
+                        if (!placedTight && inB(ex, ty) && staticOcc[idxB(ex, ty)] == 0 && pinOwner[idxB(ex, ty)] < 0 &&
+                            staticOcc[idxB(ex - 1, ty)] == 0 && pinOwner[idxB(ex - 1, ty)] < 0) { ey = ty; placedTight = true; }
+                if (!placedTight) return fallbackDense("ext_pin");
+            }
+            if (!from && !io && tightBox) {
                 for (int tryX : {0, -1}) {
                     for (int dy = 0; dy <= 4 && !placedTight; ++dy) {
                         for (int sgn : {0, 1, -1}) {
@@ -2169,6 +2376,21 @@ expandStages:
             net.extX = ex;
             net.extY = ey;
             net.hasExt = true;
+        }
+        if (from && !io && net.exportsOut && !net.prodPins.empty()) { // the free edge tile nearest the producers
+            double cx = 0.0, cy = 0.0;
+            for (int pid : net.prodPins) { cx += pins[pid].beltX; cy += pins[pid].beltY; }
+            cx /= static_cast<double>(net.prodPins.size()); cy /= static_cast<double>(net.prodPins.size());
+            double bestCost = 1e18;
+            auto tryOut = [&](int x, int y, int d) {
+                if (staticOcc[idxB(x, y)] != 0 || pinOwner[idxB(x, y)] >= 0) return;
+                const double c = std::abs(x - cx) + std::abs(y - cy) + static_cast<double>(rng() % 8);
+                if (c < bestCost) { bestCost = c; net.outX = x; net.outY = y; net.outDir = d; net.hasOut = true; }
+            };
+            for (int y = -boxT; y < maxY + boxB; ++y) { tryOut(maxX + boxR - 1, y, Direction::East); tryOut(-boxL, y, Direction::West); }
+            for (int x = -boxL; x < maxX + boxR; ++x) { tryOut(x, -boxT, Direction::North); tryOut(x, maxY + boxB - 1, Direction::South); }
+            if (!net.hasOut) return fallbackDense("no_way_out");
+            pinOwner[idxB(net.outX, net.outY)] = net.id;
         }
         if (io && io->exports.count(net.item) && net.exportsOut && !net.prodPins.empty()) {
             int avgY = 0;
@@ -2315,6 +2537,31 @@ expandStages:
             appendNearest(net.consPins, !net.hasExp, false);
         }
         if (net.hasExp) addWp(net.expX, net.expY);
+        if (net.hasOut) addWp(net.outX, net.outY);
+        // Nearest first often leaves long ways back: turn round the stretches that shorten the
+        // whole way. Producers stay ahead of consumers; a tile both use, and a way that pairs
+        // each machine's two sides, stay as they are.
+        if (from && !hasSelfLoop) {
+            auto& w = netWaypoints[ni];
+            std::set<std::pair<int, int>> prodAt;
+            for (int pid : net.prodPins) prodAt.insert({pins[pid].beltX, pins[pid].beltY});
+            const size_t firstWp = net.hasExt ? 1 : 0, endWp = w.size() - (net.hasExp || net.hasOut ? 1 : 0);
+            const size_t split = firstWp + prodAt.size();
+            auto dist = [&](size_t a, size_t b) { return std::abs(w[a].first - w[b].first) + std::abs(w[a].second - w[b].second); };
+            bool shared = false;
+            for (int pid : net.consPins) shared = shared || prodAt.count({pins[pid].beltX, pins[pid].beltY});
+            for (auto [lo, hi] : {std::pair<size_t, size_t>{firstWp, shared ? firstWp : split}, std::pair<size_t, size_t>{split, endWp}})
+                for (int pass = 0; pass < 6; ++pass) {
+                    bool better = false;
+                    for (size_t i = lo; i + 1 < hi; ++i)
+                        for (size_t j = i + 1; j < hi; ++j) {
+                            const int was = (i > 0 ? dist(i - 1, i) : 0) + (j + 1 < w.size() ? dist(j, j + 1) : 0);
+                            const int now = (i > 0 ? dist(i - 1, j) : 0) + (j + 1 < w.size() ? dist(i, j + 1) : 0);
+                            if (now < was) { std::reverse(w.begin() + static_cast<std::ptrdiff_t>(i), w.begin() + static_cast<std::ptrdiff_t>(j) + 1); better = true; }
+                        }
+                    if (!better) break;
+                }
+        }
     }
 
     // Congestion tables for negotiated-congestion rip-up and reroute.
@@ -2523,7 +2770,7 @@ expandStages:
             int c = 10 + histCost[id] * 16 + occCount[id] * (50 + iter * 80);
             int ox = x < 0 ? -x : (x >= maxX ? x - maxX + 1 : 0);
             int oy = y < 0 ? -y : (y >= maxY ? y - maxY + 1 : 0);
-            if (optimizing) c += (ox + oy) * (tightBox ? 120 : 25);
+            if (optimizing && !from) c += (ox + oy) * (tightBox ? 120 : 25);
             if (fedByNet[id] != -1 && fedByNet[id] != ni) c += 80 + iter * 60;
             if (!(x == gx && y == gy)) {
                 // Pins next to this tile, the segment's own two ends not counted.
@@ -2916,7 +3163,7 @@ expandStages:
             }
             netFails[ni] = 0;
             if (!fullRoute.empty() && fullRoute.back().ugType.empty()) {
-                fullRoute.back().dir = nets[ni].hasExp ? Direction::East
+                fullRoute.back().dir = nets[ni].hasExp ? Direction::East : nets[ni].hasOut ? nets[ni].outDir
                                      : safeTerminalDir(ni, fullRoute.back().x, fullRoute.back().y, fullRoute.back().dir, selfUsed);
             }
             // Only now is the whole net known.
@@ -2985,6 +3232,50 @@ expandStages:
     }
 
     if (!routedAll) return fallbackDense("routedAll_false");
+
+    // An inserter drops on the far lane of a belt that crosses it, and on the lane to its
+    // right of one that runs along it, but in a curve on the inner one (asked the game). A
+    // lane carries half the belt: with 13 of 20 circuit machines on one it gave 24 of 30/s.
+    double laneOver = 0.0;
+    if (placed) {
+        for (int ni = 0; ni < nNets; ++ni) {
+            const Net& net = nets[ni];
+            if (net.external || net.prodPins.empty()) continue;
+            std::map<std::pair<int, int>, int> dirAt;
+            for (const auto& rt : netRoutes[ni]) dirAt[{rt.x, rt.y}] = rt.dir;
+            std::map<std::pair<int, int>, int> cameFrom; // direction of the belt that runs into the tile
+            for (const auto& rt : netRoutes[ni])
+                if (rt.ugType != "input") cameFrom[{rt.x + dxOf(rt.dir), rt.y + dyOf(rt.dir)}] = rt.dir;
+            std::map<std::pair<int, int>, std::vector<int>> pinsAt;
+            for (int pid : net.prodPins) pinsAt[{pins[pid].beltX, pins[pid].beltY}].push_back(pid);
+            for (int pid : net.consPins) pinsAt[{pins[pid].beltX, pins[pid].beltY}].push_back(pid);
+            double lane[2] = {0.0, 0.0}, over = 0.0;
+            for (const auto& wp : netWaypoints[ni]) {
+                auto here = pinsAt.find(wp);
+                auto dir = dirAt.find(wp);
+                if (here == pinsAt.end() || dir == dirAt.end()) continue;
+                const int rx = -dyOf(dir->second), ry = dxOf(dir->second); // right of the belt
+                for (int pid : here->second) {
+                    const Pin& p = pins[pid];
+                    if (!p.isOutput) { // takes what there is, from the fuller lane first
+                        double& more = lane[0] >= lane[1] ? lane[0] : lane[1];
+                        more = std::max(0.0, more - p.rate);
+                        continue;
+                    }
+                    const int dx = (p.beltX > p.insX) - (p.beltX < p.insX), dy = (p.beltY > p.insY) - (p.beltY < p.insY);
+                    int side = dx * rx + dy * ry;
+                    if (side == 0) {
+                        auto in = cameFrom.find(wp);
+                        const int turn = in == cameFrom.end() ? 0 : dxOf(in->second) * rx + dyOf(in->second) * ry;
+                        side = turn != 0 ? -turn : -dy * rx + dx * ry;
+                    }
+                    lane[side > 0 ? 1 : 0] += p.rate;
+                }
+                over = std::max(over, std::max(lane[0], lane[1]) - net.tier.speed / 2.0);
+            }
+            if (over > net.tier.speed * 0.001) laneOver += over;
+        }
+    }
 
     // Fast exact belt-reachability self-check (mirrors validate_layout.py):
     // guarantees zero broken underground chains or cross-net leaks.
@@ -3083,7 +3374,7 @@ expandStages:
                 int avgY = 0;
                 for (const auto& s : fn.sinks) avgY += s.second;
                 avgY /= static_cast<int>(fn.sinks.size());
-                int ex = -3, ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
+                int ex = from ? -boxL + 1 : -3, ey = std::max(by0 + 2, std::min(by1 - 2, avgY));
                 int guard = 0;
                 const bool hierImport = io && io->imports.count(fn.fluid);
                 while (guard++ < bh && (!inB(ex, ey) || pipeOcc[idxB(ex, ey)] != 0 || pipeOcc[idxB(ex - 1, ey)] != 0 ||
@@ -3107,7 +3398,7 @@ expandStages:
                 int avgY = 0;
                 for (const auto& s : fn.sources) avgY += s.second;
                 avgY /= static_cast<int>(fn.sources.size());
-                int ox = std::max(maxX + 2, bx1 - 3), oy = std::max(by0 + 2, std::min(by1 - 2, avgY));
+                int ox = from ? maxX + boxR - (fn.outlet ? 2 : 1) : std::max(maxX + 2, bx1 - 3), oy = std::max(by0 + 2, std::min(by1 - 2, avgY));
                 int guard = 0;
                 // The pin, its port tile and the tile the route between clusters leaves by
                 // must all be free: belts are already laid, and one on the port tile cut the
@@ -3637,6 +3928,8 @@ expandStages:
         for (int d : {Direction::East, Direction::South, Direction::North, Direction::West}) {
             const int lx = endX + dxOf(d), ly = endY + dyOf(d);
             if (!tileFree(lx, ly)) continue;
+            // An end at the edge keeps its way out free; inside the box or not at all.
+            if (net.hasOut && (d == net.outDir || lx < -boxL || ly < -boxT || lx >= maxX + boxR || ly >= maxY + boxB)) continue;
             BlueprintEntity lbl;
             lbl.name = "display-panel";
             lbl.x = lx + 0.5;
@@ -3658,6 +3951,26 @@ expandStages:
     // (a 395-tile-wide cluster's own pipes sank the whole hierarchical layout).
     if (!fluidNets.empty() && splitPipeNetworks(info, {}, {}, pipesFor(settings.surface))) return fallbackDense("fluid_span_limit");
 
+    if (placed) {
+        int x0 = 0, y0 = 0, x1 = maxX, y1 = maxY;
+        for (const auto& f : info.footprints) {
+            x0 = std::min(x0, f[0]); y0 = std::min(y0, f[1]);
+            x1 = std::max(x1, f[0] + f[2]); y1 = std::max(y1, f[1] + f[3]);
+        }
+        placed->pos.clear();
+        for (const auto& m : macros) placed->pos.push_back({m.x, m.y});
+        placed->left = -x0; placed->top = -y0; placed->right = x1 - maxX; placed->bottom = y1 - maxY;
+        placed->pins.clear();
+        for (const Net& net : nets)
+            for (const auto* ps : {&net.prodPins, &net.consPins})
+                for (int pid : *ps) {
+                    const Pin& p = pins[pid];
+                    const Macro& m = macros[p.macroIdx];
+                    placed->pins[{p.macroIdx, net.item, p.isOutput}].push_back({p.insX - m.x, p.insY - m.y, p.beltX - m.x, p.beltY - m.y});
+                }
+        placed->steps = work;
+        placed->attempt = cfg; placed->optimizing = optimizing; placed->insPerItem = kInsPerItem; placed->cells = useCells; placed->laneOver = laneOver;
+    }
     if (finish) {
         GlobalSettings finSettings = settings;
         if (!activeBeacons.empty()) finSettings.useBeacons = false; // already placed by beacon-first tiling

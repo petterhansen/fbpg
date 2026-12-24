@@ -99,6 +99,20 @@ local function power(surface, force, area)
           end
         end
       end
+      -- No free tile within reach: feed it by wire from beside the layout.
+      if not done then
+        local pos = { area[1][1] + 4, area[1][2] + 4 + 8 * #placed }
+        local e = surface.create_entity({ name = "electric-energy-interface", position = pos, force = force })
+        local w = surface.create_entity({ name = "medium-electric-pole", position = { pos[1] + 3, pos[2] }, force = force })
+        if e and w then
+          e.electric_buffer_size = 1e12
+          e.power_production = 1e11
+          e.power_usage = 0
+          local copper = defines.wire_connector_id.pole_copper
+          done = w.get_wire_connector(copper, true).connect_to(p.get_wire_connector(copper, true), false)
+          if done then placed[#placed + 1] = to_layout(e.position) end
+        end
+      end
       nets[id] = done
     end
   end

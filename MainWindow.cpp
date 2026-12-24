@@ -1138,18 +1138,14 @@ void MainWindow::onOptimize2DClicked() {
     QFormLayout* fl = new QFormLayout(&dlg);
 
     QDoubleSpinBox* timeSpin = new QDoubleSpinBox(&dlg);
-    timeSpin->setRange(1.0, 60.0);
+    timeSpin->setRange(1.0, 120.0);
     timeSpin->setDecimals(1);
-    timeSpin->setValue(std::max(15.0, m_synthTimeBudget));
+    timeSpin->setValue(std::max(20.0, m_synthTimeBudget));
     timeSpin->setSuffix(" s");
     timeSpin->setToolTip("Search effort, measured in seconds of routing on a typical PC.\n"
-                         "It counts search steps, not clock time, so the same settings always give the same layout.");
+                         "It counts search steps, not clock time, so the same settings always give the same layout.\n"
+                         "The search keeps shrinking the best layouts it has found: more effort, smaller layout.");
     fl->addRow("Search effort:", timeSpin);
-
-    QSpinBox* attSpin = new QSpinBox(&dlg);
-    attSpin->setRange(1, 30);
-    attSpin->setValue(std::max(8, m_synthMaxAttempts));
-    fl->addRow("Max attempts / retries:", attSpin);
 
     QDialogButtonBox* bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -1159,7 +1155,7 @@ void MainWindow::onOptimize2DClicked() {
     if (dlg.exec() != QDialog::Accepted) return;
     ++m_synthSeedOffset;
     m_synthTimeBudget = timeSpin->value();
-    m_synthMaxAttempts = attSpin->value();
+    m_synthMaxAttempts = 20000; // the effort is the limit
     m_synthKeepBest = true;
     generateLayout();
 }

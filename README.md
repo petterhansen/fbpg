@@ -92,7 +92,7 @@ flowchart LR
   - Negotiated-congestion A* Steiner belt routing with rip-up and retry, multi-tier underground belt weaving (capped at **Max Researched Belt**), 1x2 splitter branching, and self-loop belt sharing.
   - 4-neighbor A* fluid routing with pipe-to-ground hops, tunnel collision prevention and a reserved free tile in front of every machine fluid port.
   - **Pipeline extent**: Factorio 2.x carries no fluid in a pipe network whose bounding box is more than 320 tiles on either axis (measured; length and throughput do not matter). Networks that are too large are split with pumps (K2 steel pump above 1200/s).
-  - **Hierarchical 2D** clustering for large multi-stage chains with a skyline tower-guard penalty, negotiated inter-cluster routing (several passes with history costs and rip-up), and an interactive **Optimize 2D…** time-budgeted seed search.
+  - **Hierarchical 2D** clustering for large multi-stage chains with a skyline tower-guard penalty, negotiated inter-cluster routing (several passes with history costs and rip-up), and an interactive **Optimize 2D…** search that starts from normal layouts and keeps shrinking the best ones within a set effort.
   - **Perimeter I/O escape**: final product exits are labeled, buried raw inputs and final outputs are extended along the shortest clear ray, and landlocked cluster I/O runs a best-effort A* escape to the outer perimeter.
 - **Mode 5: Human / Tileable ([HumanLayout.cpp](HumanLayout.cpp))**:
   - Straight, readable lines on a single belt tier, with about 4% spare machine capacity.

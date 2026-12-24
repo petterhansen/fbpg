@@ -2,6 +2,8 @@
 
 #include <string>
 #include <vector>
+#include <map>
+#include <tuple>
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
@@ -334,6 +336,9 @@ struct GlobalSettings {
     int synthSeedOffset = 0; // Mode 4 re-roll seed offset
     double synthTimeBudget = 12.0; // Mode 4 search effort, in seconds of a typical PC (counted as router steps)
     int synthMaxAttempts = 3;      // Mode 4 max SA/routing attempts
+    int synthInsPerItem = 1;      // inserters a machine may use for one item (the optimize search tries 1 to 3)
+    bool synthCells = true;       // chain producers and consumers that hand items over directly
+    int synthPad = 0;             // >0: free tiles between machines, for the optimize search's loose attempts
     bool synthKeepBest = false;    // true: search up to synthMaxAttempts within budget and keep smallest area
 };
 
@@ -466,7 +471,23 @@ private:
     // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
                            const GlobalSettings& settings, bool denseClusters) const;
-    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1, long long* workUsed = nullptr, int targetBoxArea = 0) const;
+    // A routed mode 4 placement the optimize search goes on from: a later attempt
+    // moves a few of its machines and routes again in a box no larger.
+    struct SynthPlacement {
+        std::vector<std::pair<int, int>> pos; // machine corners, the first column and row at 0
+        int left = 0, top = 0, right = 0, bottom = 0; // tiles the layout takes beyond its machines
+        // Where each machine's inserters are: corner of inserter and belt tile from the machine's.
+        struct PinAt { int insX, insY, beltX, beltY; };
+        std::map<std::tuple<int, std::string, bool>, std::vector<PinAt>> pins; // machine, item, output
+        long long steps = 0;      // search steps its routing took
+        int attempt = 0;          // the attempt that chose machine counts and cells ...
+        bool optimizing = false;  // ... whether it was a tight one of the optimize search
+        int insPerItem = 1;       // ... GlobalSettings::synthInsPerItem
+        bool cells = true;        // ... and synthCells
+        double laneOver = 0.0;    // items/s dropped on belt lanes beyond what they carry
+    };
+    LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1, long long* workUsed = nullptr, int targetBoxArea = 0,
+                               const SynthPlacement* from = nullptr, SynthPlacement* placed = nullptr) const;
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;
