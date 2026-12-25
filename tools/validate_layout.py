@@ -837,25 +837,45 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
             for m in fwd.get(n, []):
                 indeg[m] -= 1
                 if indeg[m] == 0: q.append(m)
-        want = accumulate(take, nodes, back)  # first guess: all the demand downstream
+        guess = accumulate(take, nodes, back)  # first guess: all the demand downstream
+        # The passes run over numbers (places in the order) instead of tiles: they
+        # visit every tile up to 50 times.
+        at = {n: i for i, n in enumerate(order)}
+        nexts = [[at[m] for m in fwd.get(n, [])] for n in order]
+        put = [local.get(n, 0) for n in order]
+        takes = [take.get(n, 0) for n in order]
+        want = [guess[n] for n in order]
+        steps = range(len(order))
         for _ in range(50):
-            inflow = {n: local.get(n, 0) for n in nodes}
-            out, edge = {}, {}
-            for n in order:
-                f = min(inflow[n], want[n]); out[n] = f
-                rest = f - min(f, take.get(n, 0))
-                nxt = sorted(fwd.get(n, []), key=lambda m: want[m])
-                for k, m in enumerate(nxt):  # even shares; one wanting less leaves the rest to the others
-                    give = min(want[m], rest / (len(nxt) - k)); rest -= give
-                    inflow[m] += give; edge[(n, m)] = give
-            new = {}
-            for n in reversed(order):
-                new[n] = take.get(n, 0) + sum(max(0.0, new[m] - (inflow[m] - edge.get((n, m), 0)))
-                                              for m in fwd.get(n, []))
-            done = all(abs(new[n] - want[n]) <= 1e-9 * max(1.0, want[n]) for n in nodes)
+            inflow = put[:]
+            out = [0] * len(order)
+            edge = [()] * len(order)  # what goes to each of nexts
+            for i in steps:
+                f = inflow[i] if inflow[i] <= want[i] else want[i]
+                out[i] = f
+                ms = nexts[i]
+                if not ms: continue
+                rest = f - min(f, takes[i])
+                if len(ms) == 1:
+                    m = ms[0]
+                    give = min(want[m], rest)
+                    inflow[m] += give; edge[i] = (give,)
+                    continue
+                gives = [0] * len(ms)
+                nxt = sorted(range(len(ms)), key=lambda k: want[ms[k]])
+                for k, j in enumerate(nxt):  # even shares; one wanting less leaves the rest to the others
+                    give = min(want[ms[j]], rest / (len(nxt) - k)); rest -= give
+                    inflow[ms[j]] += give; gives[j] = give
+                edge[i] = gives
+            new = [0] * len(order)
+            for i in reversed(steps):
+                w = 0
+                for m, g in zip(nexts[i], edge[i]): w += max(0.0, new[m] - (inflow[m] - g))
+                new[i] = takes[i] + w
+            done = all(abs(x - y) <= 1e-9 * max(1.0, y) for x, y in zip(new, want))
             want = new
             if done: break
-        return out
+        return dict(zip(order, out))
     # Machines whose belts cannot bring what they need although the producers could
     # make it (a branch before the last producer): the most that can flow from the
     # producers, at full speed, to the machines along the belts' directions. Full
@@ -864,32 +884,45 @@ def throughput(tiles, ents, item_at, rec, step, accepts):
         left = {n: r for n, r in give.items() if n in nodes}
         used = {}  # (n, m) -> flow
         rest = {}
-        back = {}
+        fwd, back = {}, {}
         for n in nodes:
-            for m in succ.get(n, []):
-                if m in nodes: back.setdefault(m, []).append(n)
+            fwd[n] = {m for m in succ.get(n, []) if m in nodes}
+            for m in fwd[n]: back.setdefault(m, []).append(n)
+        # Belts have no limit here, so a tile with one way in and one way out where
+        # nothing is put on or taken off changes nothing: leave those out, or the search
+        # walks every tile of a large layout again and again.
+        through = {n for n in nodes if n not in give and n not in take and len(fwd[n]) == 1 and len(back.get(n, ())) == 1}
+        links, back = {}, {}
+        for n in nodes:
+            if n in through: continue
+            links[n] = set()
+            for m in fwd[n]:
+                while m in through: m, = fwd[m]
+                if m != n: links[n].add(m)
+            for m in links[n]: back.setdefault(m, []).append(n)
         for n in sorted(take):
             if n not in nodes: continue
             need = take[n]
-            while need > 1e-6:  # search upstream from the machine for spare supply
-                came, q, hit = {n: None}, deque([n]), None
-                while q and hit is None:
+            more = True
+            while need > 1e-6 and more:  # search upstream from the machine for spare supply
+                came, q, more = {n: None}, deque([n]), False
+                while q and need > 1e-6:
                     m = q.popleft()
-                    if left.get(m, 0) > 1e-9: hit = m; break
-                    for p in back.get(m, []):
+                    if left.get(m, 0) > 1e-9:
+                        path, k = [], m
+                        while came[k] is not None: path.append((k, came[k])); k = came[k]
+                        amt = min(need, left[m])
+                        for a, b in path:
+                            if b not in links[a]: amt = min(amt, used[(b, a)])
+                        if amt > 1e-9:  # else an earlier find of this search used up the way
+                            for a, b in path:
+                                if b in links[a]: used[(a, b)] = used.get((a, b), 0) + amt
+                                else: used[(b, a)] -= amt
+                            left[m] -= amt; need -= amt; more = True
+                    for p in back.get(m, ()):
                         if p not in came: came[p] = m; q.append(p)
-                    for p in succ.get(m, []):  # take back what m sent on to p
+                    for p in links[m]:  # take back what m sent on to p
                         if p not in came and used.get((m, p), 0) > 1e-9: came[p] = m; q.append(p)
-                if hit is None: break
-                path, m = [], hit
-                while came[m] is not None: path.append((m, came[m])); m = came[m]
-                amt = min(need, left[hit])
-                for a, b in path:
-                    if b not in succ.get(a, []): amt = min(amt, used[(b, a)])
-                for a, b in path:
-                    if b in succ.get(a, []): used[(a, b)] = used.get((a, b), 0) + amt
-                    else: used[(b, a)] -= amt
-                left[hit] -= amt; need -= amt
             if need > 0.05 * take[n]: rest[n] = need
         return rest
     rec["_starved"] = []
