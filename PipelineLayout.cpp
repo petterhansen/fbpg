@@ -985,7 +985,7 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 needs.push_back(r);
             }
             const double busiest = std::accumulate(needs.begin(), needs.end(), b.outputRate + b.byRate());
-            struct F { double need, per; };
+            struct F { double need, per, loader = 0.0; }; // loader: what a loader moves in place of the inserters, one a machine
             std::vector<F> left, right, left2; // left2: A and B the other way round, the rows decide
             const bool near = needs.size() < 3;
             if (b.loops()) {
@@ -1003,14 +1003,15 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                 }
             }
             if (b.solidOutput) {
-                double per = near ? (outLoader.empty() || b.hasByBelt() ? bestNormal : outLoaderRate) : bestLong;
-                right.push_back({b.outputRate + (b.mixedOut ? b.byRate() : 0.0), per});
+                right.push_back({b.outputRate + (b.mixedOut ? b.byRate() : 0.0), near ? bestNormal : bestLong,
+                                 near && !b.hasByBelt() && !outLoader.empty() ? outLoaderRate : 0.0});
             }
             if (!b.loops() && !b.byProducts.empty() && b.freeRows(1) < b.rightFeeds()) dropByProducts();
             if (b.hasByBelt() && !b.mixedOut) right.push_back({b.byRate(), b.byFar() ? bestLong : bestNormal});
             auto rows = [&](const std::vector<F>& fs, int m) {
                 int used = 0;
-                for (const auto& f : fs) used += std::max(1, static_cast<int>(std::ceil(f.need / m / f.per - 1e-9)));
+                for (const auto& f : fs)
+                    used += f.need / m <= f.loader + 1e-9 ? 1 : std::max(1, static_cast<int>(std::ceil(f.need / m / f.per - 1e-9)));
                 return used;
             };
             auto fits = [&](const std::vector<F>& fs, int slots, int m) { return rows(fs, m) <= slots; };

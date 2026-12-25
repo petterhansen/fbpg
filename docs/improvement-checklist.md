@@ -125,8 +125,8 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - The main cause was not belts but by-product fluids. A by-product was handed straight to the neighbour block, which takes less than is made; it filled up and stopped the machines. Two flare recipes also made stone that the game data left out, and clogged. Together 21 of the 302 realistic layouts were affected.
   - Now such a fluid leaves by its own pipe, and the validator fails a by-product network whose consumers take less than is made. None of the 302 fails.
   - Inserters: moving pipes or handing over by chest could take rows the inserters needed, and by-products of many machines all landed on one belt lane. Both fixed.
-  - In game, before and after: holmium ingot 0% to 100%, holmium solenoid 0% to 103%, big heat exchanger 0% to 107%, shield projector 0% to 100% (after 2 hours, 67% after 40 minutes), beryllium plate 0% to 60%, delivery cannon package iron ingot 0% to 77-83%. Pyroflux makes 99% (not measured before). Package coke made 99% all along, a false alarm of the validator.
-  - Left: items 37 and 38, and copper plate in the antimatter reactor (0.32 of 0.84/s by the validator, not measured in game).
+  - In game, before and after: holmium ingot 0% to 100%, holmium solenoid 0% to 103%, big heat exchanger 0% to 107%, shield projector 0% to 100% (after 2 hours, 67% after 40 minutes), beryllium plate 0% to 60% (99% with item 38), delivery cannon package iron ingot 0% to 77-83%. Pyroflux makes 99% (not measured before). Package coke made 99% all along, a false alarm of the validator.
+  - Left: item 37, and copper plate in the antimatter reactor (0.32 of 0.84/s by the validator, not measured in game).
 
 - [x] **35. *Optimize 2D* could be worse than the normal layout, and larger than that of a rival tool** (measured, fixed)
   - Compared with `factorio_blueprint_optimizer_v2` on eleven of its vanilla jobs. When no tight attempt could be routed the search ended with the dense layout: circuits @12 took 3024 tiles instead of 1120 and made 70% in the game.
@@ -146,8 +146,11 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Delivery cannon package iron ingot @0.1 stays at 77% even after 2.5 hours. Three glass furnaces share a belt: two are backed up, the third makes nearly all the glass. It sits before the greenhouse on the sand belt and takes its sand, so wood, coke and steel run short.
   - The plan gives each machine the same share. Fix: plan the inserters and feeds of a shared belt for the share a machine can really get, or feed the last consumer first.
 
-- [ ] **38. Beryllium plate @20 makes 60%** (measured after 40 minutes and after 2 hours, cause not known)
-  - Some molten beryllium machines get too little powder while the powder machines are half the time full. Fix: look at the powder's way between them first.
+- [x] **38. Beryllium plate @20 made 60%** (measured, fixed)
+  - An output too fast for inserters gets a loader, one a machine. The rule that adds machines until their inserters keep up counted as if several loaders fitted: 25/s a machine passed as two loaders, but one moves 15/s.
+  - It now counts one loader a machine. In game: beryllium plate 60% to 99%, delivery cannon package space elevator cable 57% to 100%.
+  - Eight of the 302 realistic mode 4 layouts change, two of them get 6% and 9% smaller, none more than 3% larger. The other modes had the same fault, except mode 5.
+  - The validator does not see this fault: the layout's own warning ("inserters for ... move ~15.0/s per machine") was the only sign.
 
 - [ ] **39. Square fold breaks some belts in mode 1**
   - Nexus @0.05 and shield projector @0.01 with the square fold: sand and iridium plate never reach some machines, says the validator. Older than item 34; the usual checks do not run with the fold.
@@ -226,5 +229,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Items 38 and 37: mode 4 lines that still make too little in the game.
+1. Item 37: a mode 4 line that still makes too little in the game.
 2. Item 20: probe researched inserters on fast belts.
