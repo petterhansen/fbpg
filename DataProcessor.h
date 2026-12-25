@@ -2,6 +2,8 @@
 
 #include <string>
 #include <vector>
+#include <atomic>
+#include <future>
 #include <map>
 #include <tuple>
 #include <array>
@@ -470,7 +472,7 @@ private:
     LayoutInfo humanLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings) const;
     // denseClusters: lay every cluster out densely (the retry when 2D clusters could not be joined).
     LayoutInfo synthLayout(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections,
-                           const GlobalSettings& settings, bool denseClusters) const;
+                           const GlobalSettings& settings, bool denseClusters, std::shared_future<LayoutInfo>* denseLine = nullptr) const; // denseLine: gets the line of dense clusters, laid out alongside
     // A routed mode 4 placement the optimize search goes on from: a later attempt
     // moves a few of its machines and routes again in a box no larger.
     struct SynthPlacement {
@@ -487,7 +489,8 @@ private:
         double laneOver = 0.0;    // items/s dropped on belt lanes beyond what they carry
     };
     LayoutInfo synthLayoutCore(const std::vector<ProductionStage>& stages, const std::unordered_map<std::string, std::string>& machineSelections, const GlobalSettings& settings, const StripIO* io, bool finish, int attempt = -1, long long* workUsed = nullptr, int targetBoxArea = 0,
-                               const SynthPlacement* from = nullptr, SynthPlacement* placed = nullptr) const;
+                               const SynthPlacement* from = nullptr, SynthPlacement* placed = nullptr,
+                               const std::atomic<int>* wonBy = nullptr) const; // wonBy: give up once an earlier attempt than this has won
     void finishLayout(LayoutInfo& info, const GlobalSettings& settings) const;
     void addTrainStations(LayoutInfo& info, const GlobalSettings& settings) const; // TrainStation.cpp
     std::vector<std::string> lineProducts(const std::vector<ProductionStage>& stages) const;

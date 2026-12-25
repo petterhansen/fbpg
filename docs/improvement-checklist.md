@@ -182,10 +182,14 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 - [x] **18. Perimeter escape search was slow** (measured, fixed)
   - 480 searches in the sample took 7.0 s, now 0.025 s, with identical blueprints. The arrays it allocated were a small part; the free-tile test went through every entity of the layout for each tile. It now looks at a grid.
 
-- [x] **19. Large mode 4 layouts are slow** (measured, partly fixed)
+- [x] **19. Large mode 4 layouts are slow** (two to four times faster)
   - The linear scan of pipe routes was not the cost: pipes take 0.2 to 0.5 s of a routing round, belts 5 to 15 s. Building the 2D blocks took 21 to 28 s.
   - The blocks are now computed side by side, with identical blueprints: productivity module 6 took 97 s in a timing build with a second run beside it, now 69 s.
-  - Left: the belt search. Packing its state closer together gained nothing; it needs fewer steps, not faster ones.
+  - Second round, again with identical blueprints on all 417 realistic targets and six Optimize 2D runs. Alone on the machine: antimatter reactor 95 s, now 24 s; efficiency module 9 25 s, now 13 s; heat shielding package 6.9 s, now 4.6 s.
+    - A route whose goal is walled in used to flood the whole board, once per routing pass (16 times 3.8M steps for one pipe). A short search back from the goal now finds that out first.
+    - The variant from dense blocks was computed after the 2D one, sometimes twice. It now runs beside the routing, once.
+    - Alike blocks are laid out once, and free cores run a block's next attempts ahead.
+  - Left: long belt searches between blocks that do have a way, and the largest single block, which decides how long the blocks take.
 
 - [ ] **20. Inserter speed model** (measured)
   - Without capacity research the model fits: 0.86/s for the basic inserter against 0.87 to 0.92 in the game, and at most 4% too high for any other. Using the lowest measured rate would change next to nothing.
