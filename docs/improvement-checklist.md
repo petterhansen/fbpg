@@ -121,10 +121,12 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - The validator now counts with each machine's real load and with what its inserters can move. It finds these cases (14 of 302 lines before, 6 now) and no longer reports the wood shortages that did not exist. `LoadAnalysis` in the app still gives every machine of a recipe the same load.
   - Checked: the same 302 realistic mode 4 lines and the quick sample in modes 3 and 4, no failures, no fallbacks, area unchanged. The full run was left out.
 
-- [ ] **34. Six of 302 mode 4 lines are still short according to the validator** (not measured in game)
-  - Cryonite ion exchange beads that go back to their machines (holmium solenoid, holmium ingot, shield projector), iron and enriched iron (delivery cannon package iron ingot), wood (package coke), copper plate (antimatter reactor).
-  - Measured: delivery cannon package iron ingot @0.1 makes nothing after 90 min (40% with *Optimize 2D*). Its molten iron machines get no fluid while other machines stand still with full outputs.
-  - Fix: measure one of each of the others in game first; the beads may be a false alarm.
+- [x] **34. Mode 4 lines that make nothing or too little** (measured in game, mostly fixed)
+  - The main cause was not belts but by-product fluids. A by-product was handed straight to the neighbour block, which takes less than is made; it filled up and stopped the machines. Two flare recipes also made stone that the game data left out, and clogged. Together 21 of the 302 realistic layouts were affected.
+  - Now such a fluid leaves by its own pipe, and the validator fails a by-product network whose consumers take less than is made. None of the 302 fails.
+  - Inserters: moving pipes or handing over by chest could take rows the inserters needed, and by-products of many machines all landed on one belt lane. Both fixed.
+  - In game, before and after: holmium ingot 0% to 100%, holmium solenoid 0% to 103%, big heat exchanger 0% to 107%, shield projector 0% to 100% (after 2 hours, 67% after 40 minutes), beryllium plate 0% to 60%, delivery cannon package iron ingot 0% to 77-83%. Pyroflux makes 99% (not measured before). Package coke made 99% all along, a false alarm of the validator.
+  - Left: items 37 and 38, and copper plate in the antimatter reactor (0.32 of 0.84/s by the validator, not measured in game).
 
 - [x] **35. *Optimize 2D* could be worse than the normal layout, and larger than that of a rival tool** (measured, fixed)
   - Compared with `factorio_blueprint_optimizer_v2` on eleven of its vanilla jobs. When no tight attempt could be routed the search ended with the dense layout: circuits @12 took 3024 tiles instead of 1120 and made 70% in the game.
@@ -136,9 +138,19 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
   - Modded lines with a search effort of 8 s: electrolysis plant @0.1 6080 to 1386 tiles, automation core @1 1638 to 476, steam engine @0.05 756 to 308. In game 104%, 114% and 130%. Lines too large for one block, laid out in clusters, gain nothing or little.
   - Checked: the normal layouts of the 302 realistic mode 4 lines of item 33 are identical to those before; quick sample in modes 3 and 4 without failures. The full run was left out.
 
-- [ ] **36. Normal mode 4 does not look at belt lanes**
-  - The lane count of item 35 only ranks the layouts of *Optimize 2D*. A normal layout with a nearly full belt can still put too much on one lane.
-  - Fix: count the lanes in the validator first, to see how many of the realistic lines it affects.
+- [x] **36. Normal mode 4 did not look at belt lanes** (counted, fixed)
+  - The attempts of a 2D block are now counted as in item 35: one with more on a lane than it carries is only taken if no other attempt does better.
+  - It changes none of the 302 realistic layouts. On vanilla circuits @12 it turned down two attempts, with the same layout in the end. Belts between blocks and dense layouts are not counted.
+
+- [ ] **37. Alike machines on one belt share the work unevenly** (measured)
+  - Delivery cannon package iron ingot @0.1 stays at 77% even after 2.5 hours. Three glass furnaces share a belt: two are backed up, the third makes nearly all the glass. It sits before the greenhouse on the sand belt and takes its sand, so wood, coke and steel run short.
+  - The plan gives each machine the same share. Fix: plan the inserters and feeds of a shared belt for the share a machine can really get, or feed the last consumer first.
+
+- [ ] **38. Beryllium plate @20 makes 60%** (measured after 40 minutes and after 2 hours, cause not known)
+  - Some molten beryllium machines get too little powder while the powder machines are half the time full. Fix: look at the powder's way between them first.
+
+- [ ] **39. Square fold breaks some belts in mode 1**
+  - Nexus @0.05 and shield projector @0.01 with the square fold: sand and iridium plate never reach some machines, says the validator. Older than item 34; the usual checks do not run with the fold.
 
 ## P2: tests and tools
 
@@ -214,5 +226,5 @@ Review of `27c86fb` (2026-12-22, items 1–7, 9, 11–13 and 25 fixed since), fo
 
 ## Suggested order
 
-1. Item 34: the lines the validator still reports as short.
+1. Items 38 and 37: mode 4 lines that still make too little in the game.
 2. Item 20: probe researched inserters on fast belts.

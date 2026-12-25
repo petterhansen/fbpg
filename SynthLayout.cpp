@@ -449,22 +449,25 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
             // The attempts count in their order: the first that works is taken (Optimize 2D: the
             // smallest). On cores that have nothing to do the next ones already run meanwhile,
             // with the same result as one by one.
-            struct Try { LayoutInfo res; long long used = 0; bool ok = false, cut = false; };
+            struct Try { LayoutInfo res; long long used = 0; bool ok = false, cut = false, lanesOk = true; };
             auto secondsLeft = [&]() { return std::max(1.0, static_cast<double>(workBudget - work) / kSearchStepsPerSecond); };
             auto run = [&](int att, double seconds, std::atomic<int>* won) {
                 Try t;
+                SynthPlacement at;
                 GlobalSettings sub = settings;
                 sub.synthTimeBudget = seconds;
-                t.res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &t.used, 0, nullptr, nullptr, won);
+                t.res = synthLayoutCore(stages, machineSelections, sub, io, finish, att, &t.used, 0, nullptr, &at, won);
+                t.lanesOk = at.laneOver <= 0.0;
                 // Every belt route must arrive, as the game pairs underground belts.
                 t.ok = t.res.error.empty() && !t.res.entities.empty() && t.res.overlaps == 0 && !t.res.layoutFallback &&
                        analyzeLoad(t.res, stages, *this).unreached.empty();
                 if (won) {
                     t.cut = won->load() < att;
-                    for (int w = won->load(); t.ok && !settings.synthKeepBest && att < w && !won->compare_exchange_weak(w, att);) {}
+                    for (int w = won->load(); t.ok && t.lanesOk && !settings.synthKeepBest && att < w && !won->compare_exchange_weak(w, att);) {}
                 }
                 return t;
             };
+            std::optional<LayoutInfo> spare;
             for (int att = 0; att < tries && work < workBudget * 9 / 10;) {
                 const int more = std::clamp(synthThreadLimit() / 2 - std::max(1, g_synthThreads.load()), 0, std::min(3, tries - att - 1));
                 std::vector<Try> batch(1 + static_cast<size_t>(more));
@@ -484,7 +487,13 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     if (k > 0 && (batch[k].cut || batch[k].used >= static_cast<long long>(left * kSearchStepsPerSecond))) batch[k] = run(att, left, nullptr);
                     work += batch[k].used;
                     if (!batch[k].ok) continue;
-                    if (!settings.synthKeepBest) return std::move(batch[k].res);
+                    if (!settings.synthKeepBest) {
+                        if (batch[k].lanesOk) return std::move(batch[k].res);
+                        // More on a lane than it carries: only if no other attempt does better.
+                        if (synthDbg) std::cerr << "SYNTH_LANE_OVER att=" << att << " " << stages.back().itemId << "\n";
+                        if (!spare) spare = std::move(batch[k].res);
+                        continue;
+                    }
                     const double area = evalArea(batch[k].res);
                     if (area < bestArea - 0.5 || (std::abs(area - bestArea) <= 0.5 && batch[k].res.entities.size() < bestEnts)) {
                         bestArea = area;
@@ -494,6 +503,7 @@ LayoutInfo DataProcessor::synthLayoutCore(const std::vector<ProductionStage>& st
                     }
                 }
             }
+            if (spare) return std::move(*spare);
             if (bestAtt >= 0) {
                 bestRes.layoutBadge = "2D Optimized (best of " + std::to_string(maxAtt) + ", #" + std::to_string(bestAtt + 1) + ")";
                 return bestRes;

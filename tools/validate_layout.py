@@ -87,10 +87,11 @@ for r in recipes.values():
 
 def fluid_plan(rec):
     """From the planned stages: fluid by-products per recipe (units/s) that must not share a
-    pipe with the fluid's own makers or its supply, or None for records without stages.
+    pipe with the fluid's own makers or its supply, and what each recipe takes of a fluid;
+    None for records without stages.
     Those the plan needs to cover the demand, and the target itself, may share."""
     if "stages" not in rec: return None
-    made, used, by, taken = {}, {}, {}, set()
+    made, used, by, taken, takes = {}, {}, {}, set(), {}
     for s in rec["stages"]:
         r = recipes.get(s["recipe"])
         if not r: continue
@@ -102,9 +103,12 @@ def fluid_plan(rec):
             if not f.startswith("fluid-"): continue
             if f == s["item"]: made[f] = made.get(f, 0) + s["rate"]
             elif net(f) > 0: by[(s["recipe"], f)] = by.get((s["recipe"], f), 0) + crafts * net(f)
-            elif net(f) < 0: used[f] = used.get(f, 0) - crafts * net(f) / (1 + max(0, s.get("productivity", 0)))
+            elif net(f) < 0:
+                need = -crafts * net(f) / (1 + max(0, s.get("productivity", 0)))
+                used[f] = used.get(f, 0) + need
+                takes[(s["recipe"], f)] = takes.get((s["recipe"], f), 0) + need
     products = {s["item"] for s in rec["stages"]} - taken
-    return {k: v for k, v in by.items() if k[1] not in products and not (k[1] in made and made[k[1]] < used.get(k[1], 0) * (1 - 1e-6))}
+    return {k: v for k, v in by.items() if k[1] not in products and not (k[1] in made and made[k[1]] < used.get(k[1], 0) * (1 - 1e-6))}, takes
 
 PTG_MAX = fports.get("pipe_to_ground_max", 10)
 PTG_MAXES = {fports.get("space_pipe_to_ground", "se-space-pipe-to-ground"): fports.get("space_pipe_to_ground_max", 6)}
@@ -477,17 +481,17 @@ def validate(line):
     piped = set(t for t, e in tiles.items() if e["_k"] in ("pipe", "ptg"))
     # A by-product needs a way out: flare stacks that burn all of it, or a labelled pipe end.
     # In a pipe that makers or a supply keep full it gets stuck, and its machines stop.
-    apart = fluid_plan(rec)
+    apart, takes = fluid_plan(rec) or ({}, {})
     if apart:
-        count, inflow, eaters, makers, burn = {}, {}, set(), set(), {}
+        count, inflow, eaters, makers, burn = {}, {}, {}, set(), {}
         for nodes, f, e in ports:
-            if f and f[0] == "out": count[(e["recipe"], "fluid-" + f[1])] = count.get((e["recipe"], "fluid-" + f[1]), 0) + 1
+            if f: count[(f[0], e["recipe"], "fluid-" + f[1])] = count.get((f[0], e["recipe"], "fluid-" + f[1]), 0) + 1
         for nodes, f, e in ports:
             if not f: continue
             key = (e["recipe"], "fluid-" + f[1])
             for root in {find(n) for n in nodes}:
-                if f[0] == "in": eaters.add(root)
-                elif key in apart: inflow.setdefault((root, key[1]), []).append(apart[key] / count[key])
+                if f[0] == "in": eaters[root] = eaters.get(root, 0) + takes.get(key, 0) / count[("in", *key)]
+                elif key in apart: inflow.setdefault((root, key[1]), []).append(apart[key] / count[("out", *key)])
                 else: makers.add(root)
         for c in fluid_conns:
             if c["external"] and c["to"] and tuple(c["from"]) in tiles: makers.add(find(("t", tuple(c["from"]))))
@@ -514,7 +518,8 @@ def validate(line):
             elif root in burn:
                 can = sum(FLARES[n].get(fl, 0) for n in burn[root])
                 if can < rate * (1 - 1e-6): problems.append(f"by-product {strip(fl)}: flare stacks burn {can:.1f}/s of {rate:.1f}/s")
-            elif root not in ends and root not in eaters: problems.append(f"by-product {strip(fl)} has no way out: its machines will stop")
+            elif root not in ends and eaters.get(root, 0) < rate * (1 - 1e-6):
+                problems.append(f"by-product {strip(fl)} has no way out for {rate - eaters.get(root, 0):.2f}/s of {rate:.2f}/s: its machines will stop")
     for nodes, f, e in ports:
         roots = [find(n) for n in nodes]
         if f is None:
