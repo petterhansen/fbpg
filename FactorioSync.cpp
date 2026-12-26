@@ -475,6 +475,16 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
         }
         return m;
     };
+    // Peak electric output of a generator or solar panel.
+    auto generatorKW = [&](const json& ent, const std::string& et) {
+        if (et == "solar-panel") return ent.contains("production") ? parseEnergyKW(ent["production"]) : 0.0;
+        if (et != "generator") return 0.0;
+        if (ent.contains("max_power_output")) return parseEnergyKW(ent["max_power_output"]);
+        if (flagOf(ent, "burns_fluid")) return 0.0; // depends on the fluid
+        const std::string fluid = stringOf(tableOf(ent, "fluid_box"), "filter", "steam");
+        const double degrees = numOf(ent, "maximum_temperature", 0.0) - numOf(tableOf(tableOf(d, "fluid"), fluid.c_str()), "default_temperature", 15.0);
+        return std::max(0.0, numOf(ent, "fluid_usage_per_tick", 0.0) * 60.0 * degrees * heatCapacityKJ(fluid.c_str()) * numOf(ent, "effectivity", 1.0));
+    };
     auto isMachineKind = [](const std::string& et) {
         for (const char* k : {"assembling-machine", "furnace", "rocket-silo", "boiler", "mining-drill", "lab", "generator",
                               "burner-generator", "reactor", "offshore-pump"})
@@ -528,6 +538,9 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
             } else if (isMachineKind(et)) {
                 itObj["machine"] = machineJson(ent, et);
             }
+            // What power plants are planned with.
+            if (const double kw = generatorKW(ent, et); kw > 0.0) itObj["powerKW"] = kw;
+            if (et == "reactor") itObj["neighbourBonus"] = numOf(ent, "neighbour_bonus", 1.0);
         }
         itemsArr.push_back(std::move(itObj));
     };

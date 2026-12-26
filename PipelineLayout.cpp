@@ -4025,6 +4025,7 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
         if (m_fluidPorts.contains("pumps") && m_fluidPorts["pumps"].is_object())
             for (const auto& [pn, _] : m_fluidPorts["pumps"].items()) electric.insert(pn);
         for (const auto& bn : placedBeaconNames) electric.insert(bn);
+        electric.insert(info.poweredEntities.begin(), info.poweredEntities.end());
         for (const auto& e : entities)
             if (e.name.find("beacon") != std::string::npos) electric.insert(e.name);
         if (poleName.empty() || electric.empty()) {

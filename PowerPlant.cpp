@@ -19,16 +19,28 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
         info.footprints.push_back({tx, ty, tw, th});
     };
 
-    auto lookupUsageMW = [&](const std::string& itemId, double fallbackMW) {
-        if (m_data.contains("items") && m_data["items"].is_array()) {
+    // A field of the item, or of its machine; the fallback is vanilla's value.
+    auto lookup = [&](const std::string& itemId, const char* field, double fallback) {
+        if (m_data.contains("items") && m_data["items"].is_array())
             for (const auto& it : m_data["items"]) {
-                if (it.value("id", "") == itemId && it.contains("machine")) {
-                    double kw = it["machine"].value("usage", 0.0);
-                    if (kw > 0.0) return kw / 1000.0;
-                }
+                if (it.value("id", "") != itemId) continue;
+                if (it.contains(field) && it[field].is_number()) return it[field].get<double>();
+                if (it.contains("machine") && it["machine"].contains(field) && it["machine"][field].is_number())
+                    return it["machine"][field].get<double>();
             }
-        }
-        return fallbackMW;
+        return fallback;
+    };
+    auto lookupUsageMW = [&](const std::string& itemId, double fallbackMW) { return lookup(itemId, "usage", fallbackMW * 1000.0) / 1000.0; };
+    auto lookupOutputMW = [&](const std::string& itemId, double fallbackMW) { return lookup(itemId, "powerKW", fallbackMW * 1000.0) / 1000.0; };
+
+    // Offshore pump and two pipes that feed the tile right of (x, y); with
+    // `mirrored` the tile left of it, from the East. The pump faces the water,
+    // its outlet is at its back.
+    auto addPump = [&](int x, int y, bool mirrored = false) {
+        const int s = mirrored ? 1 : -1;
+        addEnt("pipe", x + 0.5, y + 0.5, Direction::North, x, y, 1, 1);
+        addEnt("pipe", x + s + 0.5, y + 0.5, Direction::North, x + s, y, 1, 1);
+        addEnt("offshore-pump", x + 2 * s + 0.5, y + 0.5, mirrored ? Direction::East : Direction::West, mirrored ? x + 2 : x - 3, y, 2, 1);
     };
 
     if (type == PowerPlantType::SteamBoilers) {
@@ -43,10 +55,7 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
         for (int r = 0; r < rows; ++r) {
             int count = std::min(perRow, totalBoilers - r * perRow);
             int y0 = r * 15;
-            // Offshore pump + pipe feeding West water port of row's first boiler
-            addEnt("offshore-pump", -2.5, y0 + 1.0, Direction::East, -3, y0, 1, 2);
-            addEnt("pipe", -1.5, y0 + 0.5, Direction::North, -2, y0, 1, 1);
-            addEnt("pipe", -0.5, y0 + 0.5, Direction::North, -1, y0, 1, 1);
+            addPump(-1, y0); // into the West water port of the row's first boiler
             // Coal belt along y0 - 2
             addEnt("display-panel", -2.5, y0 - 1.5, Direction::North, -3, y0 - 2, 1, 1);
             info.entities.back().text = "Coal / Fuel";
@@ -66,66 +75,70 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
         info.estimatedPowerMW = totalBoilers * boilerMW;
         info.layoutBadge = "Steam " + std::to_string(totalBoilers) + "B/" + std::to_string(totalBoilers * 2) + "E";
     } else if (type == PowerPlantType::Nuclear2xN) {
-        // 2xN Nuclear Reactor array with neighbor bonus: total effective multiplier = (8*N - 4).
-        const double baseReactorMW = lookupUsageMW("item-nuclear-reactor", 40.0);
+        // 2xN reactors, exchangers North and South of them along a heat pipe,
+        // each with its own column of turbines.
+        const double reactorMW = lookupUsageMW("item-nuclear-reactor", 40.0);
         const double exchMW = lookupUsageMW("item-heat-exchanger", 10.0);
+        const double turbMW = lookupOutputMW("item-steam-turbine", 5.82);
+        const double bonus = lookup("item-nuclear-reactor", "neighbourBonus", 1.0);
+        const double pumpRate = lookup("item-offshore-pump", "speed", 1200.0);
+        const double exchWater = lookup("item-heat-exchanger", "speed", 10.31);
+        // Every pair of neighbours (N across, N-1 along each row) gives both its bonus.
+        auto plantMW = [&](int n) { return reactorMW * (2 * n + bonus * 2 * (3 * n - 2)); };
+        auto exchangers = [&](int n) { return std::max(2, static_cast<int>(std::ceil(plantMW(n) / exchMW - 1e-6))); };
+        // Each side has room for two pumps, one at each end of its exchangers.
+        auto watered = [&](int n) { return (exchangers(n) + 1) / 2 * exchWater <= 2.0 * pumpRate; };
         int N = 1;
-        while ((8 * N - 4) * baseReactorMW < targetMW - 1e-6 && N < 12) ++N;
-        const double totalMW = (8 * N - 4) * baseReactorMW;
-        const int numExch = std::max(2, static_cast<int>(std::ceil(totalMW / exchMW)));
-        const int numTurb = std::max(4, static_cast<int>(std::ceil(totalMW / 5.82)));
+        while (plantMW(N) < targetMW - 1e-6 && N < 12 && watered(N + 1)) ++N;
+        const double totalMW = plantMW(N);
+        const int numExch = exchangers(N);
+        const int turbPer = std::max(1, static_cast<int>(std::ceil(exchMW / turbMW - 0.02)));
 
-        // Place 2xN reactors (5x5 each) at x = 0..5*N, y = 0..10
         for (int i = 0; i < N; ++i) {
             int rx = i * 5;
             addEnt("nuclear-reactor", rx + 2.5, 2.5, Direction::North, rx, 0, 5, 5);
             addEnt("nuclear-reactor", rx + 2.5, 7.5, Direction::North, rx, 5, 5, 5);
         }
-        // Place heat-exchangers + steam-turbines symmetrically North (y < 0) and South (y >= 10)
-        const int halfExch = (numExch + 1) / 2;
-        const int perBank = std::max(N * 2, (halfExch + 1) / 2);
-        const int bankSpanW = std::max(N * 5, perBank * 3);
-        // Horizontal heat-pipe bus North (y = -1) and South (y = 10)
-        for (int x = 0; x < bankSpanW; ++x) {
-            addEnt("heat-pipe", x + 0.5, -0.5, Direction::North, x, -1, 1, 1);
-            addEnt("heat-pipe", x + 0.5, 10.5, Direction::North, x, 10, 1, 1);
-        }
-        int exPlaced = 0;
-        int tbPlaced = 0;
         for (int side = 0; side < 2; ++side) {
-            int count = (side == 0) ? halfExch : (numExch - halfExch);
+            const bool north = side == 0;
+            const int count = north ? (numExch + 1) / 2 : numExch / 2;
+            // The bank is centred on the reactors: heat has the shortest way.
+            const int x0 = static_cast<int>(std::floor((N * 5 - count * 3) / 2.0)), x1 = x0 + count * 3;
+            for (int x = std::min(0, x0); x < std::max(N * 5, x1); ++x)
+                addEnt("heat-pipe", x + 0.5, north ? -0.5 : 10.5, Direction::North, x, north ? -1 : 10, 1, 1);
+            const int dir = north ? Direction::North : Direction::South;
             for (int i = 0; i < count; ++i) {
-                int x = i * 3;
-                if (side == 0) {
-                    addEnt("heat-exchanger", x + 1.5, -2.0, Direction::North, x, -3, 3, 2);
-                    addEnt("steam-turbine", x + 1.5, -5.5, Direction::North, x, -8, 3, 5);
-                    if (tbPlaced + 1 < numTurb) {
-                        addEnt("steam-turbine", x + 1.5, -10.5, Direction::North, x, -13, 3, 5);
-                        ++tbPlaced;
+                const int x = x0 + i * 3;
+                // y counts away from the reactors, from the heat pipe on.
+                auto place = [&](const std::string& name, int y, int w, int h, int dx) {
+                    const int ty = north ? -1 - y - h : 11 + y;
+                    addEnt(name, x + dx + w / 2.0, ty + h / 2.0, dir, x + dx, ty, w, h);
+                };
+                place("heat-exchanger", 0, 3, 2, 0);
+                int y = 2;
+                for (int t = 0; t < turbPer; ++t) {
+                    if (t % 2 == 1) { // two rows for poles; every turbine is beside such a gap or the end
+                        place("pipe", y, 1, 1, 1);
+                        place("pipe", y + 1, 1, 1, 1);
+                        y += 2;
                     }
-                } else {
-                    addEnt("heat-exchanger", x + 1.5, 12.0, Direction::South, x, 11, 3, 2);
-                    addEnt("steam-turbine", x + 1.5, 15.5, Direction::South, x, 13, 3, 5);
-                    if (tbPlaced + 1 < numTurb) {
-                        addEnt("steam-turbine", x + 1.5, 20.5, Direction::South, x, 18, 3, 5);
-                        ++tbPlaced;
-                    }
+                    place("steam-turbine", y, 3, 5, 0);
+                    y += 5;
                 }
-                ++exPlaced;
             }
-            if (count > 0) {
-                int py = (side == 0) ? -2 : 11;
-                addEnt("offshore-pump", -2.5, py + 1.0, Direction::East, -3, py, 1, 2);
-                addEnt("pipe", -1.5, py + 0.5, Direction::North, -2, py, 1, 1);
-                addEnt("pipe", -0.5, py + 0.5, Direction::North, -1, py, 1, 1);
-            }
+            // The exchangers pass the water on to each other.
+            const int py = north ? -2 : 11;
+            addPump(x0 - 1, py);
+            if (count * exchWater > pumpRate) addPump(x1, py, true);
         }
+        if (totalMW < targetMW - 1e-6)
+            info.warnings.push_back("The largest plant here makes " + std::to_string(static_cast<int>(std::round(totalMW))) + " MW; build several");
         info.estimatedPowerMW = totalMW;
         info.layoutBadge = "Nuclear 2×" + std::to_string(N) + " (" + std::to_string(static_cast<int>(std::round(totalMW))) + " MW)";
     } else if (type == PowerPlantType::SolarAccum) {
         // 18x17 substation-centered block: 24 solar panels (3x3) + 20 accumulators (2x2) + 1 substation.
-        // 24 panels * 42 kW average = 1.008 MW continuous per block (ratio 20/24 = 0.833 vs ideal 0.84).
-        const double blockMW = 24.0 * 0.042;
+        // A panel makes 70% of its peak on average over a day: 24 * 42 kW = 1.008 MW per block with vanilla's 60 kW.
+        const double blockMW = 24.0 * 0.7 * lookupOutputMW("item-solar-panel", 0.06);
         const int blocksNeeded = std::max(1, static_cast<int>(std::ceil(targetMW / blockMW)));
         const int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(blocksNeeded)))));
         for (int bi = 0; bi < blocksNeeded; ++bi) {
@@ -161,7 +174,7 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
         info.layoutBadge = "Solar " + std::to_string(blocksNeeded * 24) + "S/" + std::to_string(blocksNeeded * 20) + "A";
     } else if (type == PowerPlantType::GasPower) {
         // Gas Power Station (5x5, e.g. Krastorio2 kr-gas-power-station)
-        const double gasMW = lookupUsageMW("item-kr-gas-power-station", 4.5);
+        const double gasMW = lookupOutputMW("item-kr-gas-power-station", 4.5);
         const int count = std::max(1, static_cast<int>(std::ceil(targetMW / gasMW)));
         const int cols = (count + 1) / 2;
         addEnt("display-panel", -1.5, 5.5, Direction::North, -2, 5, 1, 1);
@@ -183,7 +196,7 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
         const double refMW = lookupUsageMW("item-kr-fuel-refinery", 2.5);
         const double condMW = lookupUsageMW("item-kr-atmospheric-condenser", 2.5);
         const double ghMW = lookupUsageMW("item-kr-greenhouse", 0.35);
-        const double stationMW = lookupUsageMW("item-kr-gas-power-station", 4.5);
+        const double stationMW = lookupOutputMW("item-kr-gas-power-station", 4.5);
         // Per refinery (20 biomethanol/s): ~15 MW gross from 3.33 stations, ~9.0 MW producer draw -> ~6.0 MW net
         const double grossPerRef = (20.0 / 6.0) * stationMW;
         const double drawPerRef = refMW + (10.0 / (30.0 * 1.5 / 7.0)) * condMW + ((5.0 / 6.0 + 0.4) / (20.0 / 120.0)) * ghMW;
@@ -202,9 +215,7 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
 
         const int maxSpanX = std::max({nGh * 7, nRef * 4 + nCond * 6 + nBoil * 4 + 4, nStat * 5});
         // Row 0 (y = 0..6): Greenhouses (7x7) dropping wood onto belt at y = 8
-        addEnt("offshore-pump", -2.5, 3.0, Direction::East, -3, 2, 1, 2);
-        addEnt("pipe", -1.5, 3.5, Direction::North, -2, 3, 1, 1);
-        addEnt("pipe", -0.5, 3.5, Direction::North, -1, 3, 1, 1);
+        addPump(-1, 3);
         for (int i = 0; i < nGh; ++i) {
             int x = i * 7;
             addEnt("kr-greenhouse", x + 3.5, 3.5, Direction::North, x, 0, 7, 7);
@@ -216,9 +227,7 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
 
         // Row 1 (y = 10..15): Boilers (y=10..11), Fuel Refineries (y=10..12), Condensers (y=10..14)
         int cx = 0;
-        addEnt("offshore-pump", -2.5, 11.0, Direction::East, -3, 10, 1, 2);
-        addEnt("pipe", -1.5, 10.5, Direction::North, -2, 10, 1, 1);
-        addEnt("pipe", -0.5, 10.5, Direction::North, -1, 10, 1, 1);
+        addPump(-1, 10);
         for (int i = 0; i < nBoil; ++i) {
             addEnt(ins, cx + 1.5, 9.5, Direction::North, cx + 1, 9, 1, 1);
             addEnt("boiler", cx + 1.5, 11.0, Direction::South, cx, 10, 3, 2);
@@ -247,11 +256,15 @@ LayoutInfo DataProcessor::generatePowerPlant(PowerPlantType type, double targetM
         const double netMW = nStat * stationMW - (nRef * refMW + nCond * condMW + nGh * ghMW);
         info.estimatedPowerMW = std::max(0.0, netMW);
         info.layoutBadge = "Biomethanol +" + std::to_string(static_cast<int>(std::round(info.estimatedPowerMW))) + " MW net";
+        info.warnings.push_back("Biomethanol loop: the pipes between greenhouses, boilers, condensers, refineries and power stations are not laid; connect them by hand");
     }
 
     GlobalSettings fin = settings;
     fin.trainStations = false;
     fin.useBeacons = false;
+    // Generators need a pole too; so do the pumps where they are electric (Krastorio 2).
+    info.poweredEntities = {"steam-engine", "steam-turbine", "kr-gas-power-station"};
+    if (lookup("item-offshore-pump", "usage", 0.0) > 0.0) info.poweredEntities.push_back("offshore-pump");
     finishLayout(info, fin);
     return info;
 }

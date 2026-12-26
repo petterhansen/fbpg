@@ -72,6 +72,20 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 2 && std::string(argv[1]) == "--import") return importCheck(p, argv[2], argc > 3 ? argv[3] : "");
+    if (argc > 3 && std::string(argv[1]) == "--power") { // a power plant: type (PowerPlantType), MW (for tools/ingame_powerplant_probe.py)
+        GlobalSettings g{"transport-belt", "", "inserter", "assembling-machine-3", "substation"};
+        if (const char* pole = std::getenv("FBPG_POLE")) g.defaultPole = pole; // test only
+        const LayoutInfo info = p.generatePowerPlant(static_cast<PowerPlantType>(std::atoi(argv[2])), std::atof(argv[3]), g);
+        json out = {{"error", info.error}, {"bp", info.blueprintString}, {"mw", info.estimatedPowerMW}, {"badge", info.layoutBadge},
+                    {"warnings", info.warnings}, {"overlaps", info.overlaps}, {"entities", json::array()}};
+        for (const auto& e : info.entities) {
+            json je = {{"name", e.name}, {"x", e.x}, {"y", e.y}, {"dir", e.direction}};
+            if (!e.recipe.empty()) je["recipe"] = e.recipe;
+            out["entities"].push_back(std::move(je));
+        }
+        std::cout << out.dump() << "\n";
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "all") targets = p.getTargetItems();
     else for (int i = 1; i < argc; ++i) targets.push_back(argv[i]);
     GlobalSettings g;

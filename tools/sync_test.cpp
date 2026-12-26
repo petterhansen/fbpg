@@ -53,6 +53,9 @@ const char* kDump = R"JSON({
     "boiler": {"stack_size": 50, "place_result": "boiler"},
     "heat-exchanger": {"stack_size": 50, "place_result": "heat-exchanger"},
     "offshore-pump": {"stack_size": 50, "place_result": "offshore-pump"},
+    "steam-turbine": {"stack_size": 50, "place_result": "steam-turbine"},
+    "solar-panel": {"stack_size": 50, "place_result": "solar-panel"},
+    "nuclear-reactor": {"stack_size": 50, "place_result": "nuclear-reactor"},
     "fast-inserter": {"stack_size": 50, "place_result": "fast-inserter"},
     "cell": {"stack_size": 50, "fuel_value": "8GJ", "fuel_categories": ["antimatter"], "burnt_result": "ore"},
     "parameter-0": {"stack_size": 50, "parameter": true}
@@ -75,6 +78,9 @@ const char* kDump = R"JSON({
                "fluid_box": {"filter": "water"}, "output_fluid_box": {"filter": "steam"}}
   },
   "offshore-pump": {"offshore-pump": {"pumping_speed": 20}},
+  "generator": {"steam-turbine": {"fluid_usage_per_tick": 1, "maximum_temperature": 500, "energy_source": {"type": "electric"}, "fluid_box": {"filter": "steam"}}},
+  "solar-panel": {"solar-panel": {"production": "60kW", "energy_source": {"type": "electric"}}},
+  "reactor": {"nuclear-reactor": {"consumption": "40MW", "neighbour_bonus": 0.25, "energy_source": {"type": "burner", "fuel_categories": ["nuclear"]}}},
   "inserter": {"fast-inserter": {"rotation_speed": 0.04}},
   "electric-pole": {"small": {"supply_area_distance": 2.5}, "wire-only": {"supply_area_distance": 0}},
   "transport-belt": {"transport-belt": {"speed": 0.03125, "belt_animation_set": {"east_index": 3, "animation_set": {"filename": "belt.png", "width": 128, "height": 64}}}, "kr-fast": {"speed": 0.0625}},
@@ -149,6 +155,9 @@ void testConvert(const QString& dir) {
     same(byId(items, "item-fast-inserter")["inserter"]["speed"], 900, "inserters turn in whole ticks");
     same(byId(items, "item-offshore-pump")["machine"]["speed"], 1200, "offshore pump speed");
     same(byId(items, "item-boiler")["machine"]["speed"], 6, "1.8 MW boiler: 60 steam/s");
+    same(std::round(byId(items, "item-steam-turbine")["powerKW"].get<double>()), 5820, "turbine output from its steam");
+    same(byId(items, "item-solar-panel")["powerKW"], 60, "solar panel output");
+    same(byId(items, "item-nuclear-reactor")["neighbourBonus"], 0.25, "reactor neighbour bonus");
     same(byId(items, "item-boiler")["machine"]["type"], "burner", "boiler burns fuel");
     check(!byId(items, "item-assembler-b")["machine"].contains("fuelCategories"), "electric machines burn nothing");
     check(byId(items, "item-parameter-0").is_null(), "parameter items are left out");

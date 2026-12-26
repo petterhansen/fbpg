@@ -303,6 +303,7 @@ struct LayoutInfo {
     std::vector<StationFeed> stationFeeds;       // train stations only
     std::vector<std::string> products;           // stage items no other stage uses (what the line delivers)
     std::unordered_map<std::string, StageModules> stageModules; // recipe id -> modules & beacon (for finishLayout)
+    std::vector<std::string> poweredEntities; // entity names that need a pole besides the known consumers (power plants)
     std::string layoutBadge; // optional status badge (e.g. Mode 4 "2D Synthesized" vs "Dense fallback")
     bool layoutFallback = false;
     double estimatedPowerMW = 0.0; // estimated total electric demand (or output for power plants) in MW

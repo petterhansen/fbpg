@@ -1,0 +1,9 @@
+{
+  "name": "fbpg-test",
+  "version": "0.1.0",
+  "title": "FBPG power plant probe",
+  "author": "FBPG",
+  "factorio_version": "2.1",
+  "description": "Builds a generated power plant, fuels it and measures its output. Used by tools/ingame_powerplant_probe.py.",
+  "dependencies": ["base"]
+}
