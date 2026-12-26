@@ -18,6 +18,7 @@
 #include <QThreadPool>
 #include <QSplitter>
 #include <QSettings>
+#include <QStyledItemDelegate>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <map>
@@ -42,6 +43,29 @@ const char* reasonText(InputReason r) {
     return "";
 }
 constexpr int kMaxAlternatives = 10;
+
+// Rows as high as their text: the Windows 11 style makes them so high that
+// short lists show two or three.
+class CompactRows : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        QSize s = QStyledItemDelegate::sizeHint(option, index);
+        s.setHeight(option.fontMetrics.height() + 4);
+        return s;
+    }
+};
+
+QListWidget* compactList() {
+    auto* list = new QListWidget();
+    list->setItemDelegate(new CompactRows(list));
+    return list;
+}
+
+// Needed machines before rounding up; a tiny need must not read as none.
+QString machinesText(double exact) {
+    return exact > 0.0 && exact < 0.01 ? QString("<0.01") : QString::number(exact, 'f', 2);
+}
 
 QString settingsPath() { return QCoreApplication::applicationDirPath() + "/fbpg.ini"; }
 
@@ -191,7 +215,7 @@ void MainWindow::setupUi() {
     extraHeader->addWidget(extraLbl, 1);
     extraHeader->addWidget(clearTargetsBtn);
     extraLayout->addLayout(extraHeader);
-    m_extraTargetsList = new QListWidget();
+    m_extraTargetsList = compactList();
     m_extraTargetsList->setMaximumHeight(76);
     extraLayout->addWidget(m_extraTargetsList);
     m_extraTargetsWidget->hide();
@@ -272,7 +296,7 @@ void MainWindow::setupUi() {
     QSplitter* splitter = new QSplitter(Qt::Vertical);
     splitter->setChildrenCollapsible(false);
 
-    m_alternativesList = new QListWidget();
+    m_alternativesList = compactList();
     connect(m_alternativesList, &QListWidget::itemActivated, this, &MainWindow::onAlternativeActivated);
     splitter->addWidget(section("Alternative lines (one recipe changed, double-click to use):", m_alternativesList));
 
@@ -284,14 +308,14 @@ void MainWindow::setupUi() {
     stepsScroll->setWidget(m_stepsWidget);
     splitter->addWidget(section("Production steps (raw side first):", stepsScroll));
 
-    m_inputsList = new QListWidget();
+    m_inputsList = compactList();
     connect(m_inputsList, &QListWidget::itemChanged, this, &MainWindow::onInputItemChanged);
     splitter->addWidget(section("Inputs to the line (untick a supplied item to build it):", m_inputsList));
 
     splitter->setStretchFactor(0, 1);
-    splitter->setStretchFactor(1, 4);
+    splitter->setStretchFactor(1, 3);
     splitter->setStretchFactor(2, 1);
-    splitter->setSizes({110, 440, 110});
+    splitter->setSizes({150, 400, 150});
     plannerLayout->addWidget(splitter, 1);
 
     m_tabWidget->addTab(plannerTab, "Planner");
@@ -419,7 +443,13 @@ void MainWindow::setupUi() {
     settingsLayout->addWidget(m_dataSourceBtn);
 
     settingsLayout->addStretch();
-    m_tabWidget->addTab(settingsTab, "Settings");
+    // Scrolls, so the window also fits small screens.
+    QScrollArea* settingsScroll = new QScrollArea();
+    settingsScroll->setWidgetResizable(true);
+    settingsScroll->setFrameShape(QFrame::NoFrame);
+    settingsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    settingsScroll->setWidget(settingsTab);
+    m_tabWidget->addTab(settingsScroll, "Settings");
 
     // ---- Power Plant tab ----
     QWidget* powerTab = new QWidget();
@@ -457,7 +487,7 @@ void MainWindow::setupUi() {
     m_bomPowerLabel = new QLabel("Estimated power: —");
     m_bomPowerLabel->setWordWrap(true);
     bomLayout->addWidget(m_bomPowerLabel);
-    m_bomList = new QListWidget();
+    m_bomList = compactList();
     bomLayout->addWidget(m_bomList, 1);
 
     auto* bookHeader = new QHBoxLayout();
@@ -472,7 +502,7 @@ void MainWindow::setupUi() {
     bookHeader->addWidget(clearBookBtn);
     bomLayout->addLayout(bookHeader);
 
-    m_bookList = new QListWidget();
+    m_bookList = compactList();
     m_bookList->setMaximumHeight(110);
     bomLayout->addWidget(m_bookList);
 
@@ -482,15 +512,14 @@ void MainWindow::setupUi() {
             m_bookList->addItem(QString("%1. %2").arg(i + 1).arg(QString::fromStdString(m_bookEntries[i].first)));
     };
     connect(addBookBtn, &QPushButton::clicked, this, [this, refreshBook]() {
-        std::string bp = m_blueprintOutput ? m_blueprintOutput->text().toStdString() : "";
-        if (bp.empty() || bp[0] != '0') return;
+        if (m_blueprintString.empty()) return;
         std::string plainInfo = m_layoutInfoLabel
             ? QTextDocumentFragment::fromHtml(m_layoutInfoLabel->text()).toPlainText().simplified().toStdString()
             : "";
         std::string label = m_powerPlantShown ? "Power plant (" + plainInfo + ")"
                             : m_plan.valid    ? m_processor->getItemName(m_plan.targetItem) + " (" + plainInfo + ")"
                                               : (plainInfo.empty() ? "Blueprint" : plainInfo);
-        m_bookEntries.push_back({label, bp});
+        m_bookEntries.push_back({label, m_blueprintString});
         refreshBook();
     });
     connect(copyBookBtn, &QPushButton::clicked, this, [this, copyBookBtn]() {
@@ -843,6 +872,9 @@ void MainWindow::rebuildStepsUi() {
         bool isTarget = (itemId == m_plan.targetItem);
 
         QGroupBox* box = new QGroupBox(itemLabel(itemId) + "  —  " + formatRate(stage.targetRate) + (isTarget ? "  (target)" : ""));
+        // A quiet frame: the Windows 11 style draws a bright one.
+        box->setStyleSheet("QGroupBox { border: 1px solid rgba(128, 128, 128, 90); border-radius: 4px; margin-top: 1.2em; }"
+                           "QGroupBox::title { subcontrol-origin: margin; left: 4px; font-weight: bold; }");
         QFormLayout* f = new QFormLayout(box);
 
         QComboBox* recipeCombo = new NoWheelComboBox();
@@ -875,7 +907,7 @@ void MainWindow::rebuildStepsUi() {
             requestReplan();
         });
         int machines = static_cast<int>(std::ceil(stage.machinesExact - 1e-9));
-        QLabel* count = new QLabel(QString("× %1  (%2)").arg(machines).arg(stage.machinesExact, 0, 'f', 2));
+        QLabel* count = new QLabel(QString("× %1  (%2)").arg(machines).arg(machinesText(stage.machinesExact)));
         QHBoxLayout* machineRow = new QHBoxLayout();
         machineRow->addWidget(machineCombo, 1);
         machineRow->addWidget(count);
@@ -969,6 +1001,7 @@ void MainWindow::generateLayout() {
     if (!m_plan.valid) {
         m_layoutWanted = false;
         m_layoutTickTimer.stop(); // a layout still running must not write its progress here
+        m_blueprintString.clear();
         m_blueprintOutput->setText(QString::fromStdString(m_plan.error));
         m_copyButton->setEnabled(false);
         m_layoutInfoLabel->clear();
@@ -1016,6 +1049,7 @@ void MainWindow::generateLayout() {
     // Lay out off the UI thread (the square fold can take seconds). One
     // layout runs at a time; edits made meanwhile start a fresh one when it
     // ends, and its stale result is dropped.
+    m_blueprintString.clear(); // the one shown no longer fits the plan
     m_copyButton->setEnabled(false);
     m_layoutInfoLabel->setText("Calculating layout…");
     m_layoutWanted = true;
@@ -1044,8 +1078,13 @@ void MainWindow::generateLayout() {
 }
 
 void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
-    m_copyButton->setEnabled(info.error.empty() && !info.blueprintString.empty());
-    m_blueprintOutput->setText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
+    m_blueprintString = info.error.empty() ? info.blueprintString : std::string();
+    m_copyButton->setEnabled(!m_blueprintString.empty());
+    // Never show a cut text: copied by hand, the game would reject it.
+    const QString output = QString::fromStdString(info.error.empty() ? info.blueprintString : info.error);
+    m_blueprintOutput->setText(output.size() <= m_blueprintOutput->maxLength()
+                                   ? output
+                                   : QString("Blueprint of %1 characters, too long to show: use \"Copy blueprint\"").arg(output.size()));
     m_blueprintOutput->setCursorPosition(0);
     m_copyButton->setText("Copy blueprint");
     m_view->setGridAndEntities(info, key != m_lastLayoutKey);
@@ -1101,7 +1140,7 @@ void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
 }
 
 void MainWindow::onCopyClicked() {
-    QApplication::clipboard()->setText(m_blueprintOutput->text());
+    QApplication::clipboard()->setText(QString::fromStdString(m_blueprintString));
     m_copyButton->setText("Copied ✓");
     QTimer::singleShot(1500, m_copyButton, [b = m_copyButton] { b->setText("Copy blueprint"); });
 }

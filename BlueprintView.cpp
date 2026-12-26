@@ -398,7 +398,7 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
         grow(ent.x - 0.5, ent.y - 0.5, 1, 1);
         if (n.find("inserter") != std::string::npos) {
             if (!addEntityLayers(ent, "default", 2.0)) {
-                QColor c = n.find("long-handed") != std::string::npos ? QColor("#C8463F")
+                QColor c = n.find("long-handed") != std::string::npos ? QColor("#B565C9") // not the red of fast belts
                          : n.find("fast") != std::string::npos ? QColor("#3F8FD0")
                          : n.find("bulk") != std::string::npos || n.find("stack") != std::string::npos ? QColor("#5FAF5A")
                                                                                                       : QColor("#D9B23A");
@@ -495,10 +495,11 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
                 pVar = "m" + std::to_string(mask);
             }
             if (!addEntityLayers(ent, pVar, 1.0)) {
-                auto* pipe = addRect(ent.x - 0.3, ent.y - 0.3, 0.6, 0.6, QPen(QColor("#163B57")),
-                                     QBrush(QColor(toGround ? "#24668F" : "#3D8FD1")), 1);
-                (void)pipe;
-                if (toGround) addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#BFE3FF"));
+                // Pipes teal, apart from the blue of fast inserters; heat pipes orange.
+                const bool heat = n.find("heat-pipe") != std::string::npos;
+                addRect(ent.x - 0.3, ent.y - 0.3, 0.6, 0.6, QPen(QColor(heat ? "#5A2A12" : "#11433F")),
+                        QBrush(QColor(heat ? "#D9682F" : toGround ? "#1F7A72" : "#2FB3A6")), 1);
+                if (toGround) addDirectionArrow(ent.x, ent.y, ent.direction, tileSize, QColor("#C4F5EF"));
             }
         } else if (n.find("electric-pole") != std::string::npos || n.find("substation") != std::string::npos ||
                    n.find("pylon") != std::string::npos) {
@@ -785,7 +786,12 @@ void BlueprintView::placeOverlayWidgets() {
 
 void BlueprintView::fitToLayout() {
     if (m_layoutRect.isNull()) return;
-    fitInView(m_layoutRect.adjusted(-kTile, -kTile, kTile, kTile), Qt::KeepAspectRatio);
+    QRectF r = m_layoutRect.adjusted(-kTile, -kTile, kTile, kTile);
+    // Leave a strip at the top for the buttons, which would hide machines there.
+    const double strip = m_loadButton->height() + 12.0;
+    const double w = viewport()->width(), h = viewport()->height() - strip;
+    if (w > 0.0 && h > strip) r.setTop(r.top() - strip / std::min(w / r.width(), h / r.height()));
+    fitInView(r, Qt::KeepAspectRatio);
     resetCachedContent();
     m_autoFit = true;
 }

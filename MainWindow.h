@@ -126,7 +126,8 @@ private:
     QListWidget* m_bookList = nullptr;
     std::vector<std::pair<std::string, std::string>> m_bookEntries;
 
-    QLineEdit* m_blueprintOutput = nullptr;
+    QLineEdit* m_blueprintOutput = nullptr; // display only: a line edit cuts its text at 32767 characters
+    std::string m_blueprintString;          // the whole blueprint shown, empty without one
     QLabel* m_layoutInfoLabel = nullptr;  // size and entity count of the shown layout
     QPushButton* m_rerollButton = nullptr;
     QPushButton* m_copyButton = nullptr;
