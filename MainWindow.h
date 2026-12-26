@@ -58,6 +58,8 @@ private:
     void saveSettings() const;
     void loadSettings();
     void updateBomTab(const LayoutInfo& info);
+    void refreshExtraTargets();
+    double currentTargetRate() const; // per second, from the rate box and its unit
     void onGeneratePowerPlant();
     void onOptimize2DClicked();
     void onSyncFactorio();
@@ -84,7 +86,7 @@ private:
     QCheckBox* m_hiddenRecipesCheck = nullptr;
     QCheckBox* m_lpSolverCheck = nullptr;
     QLabel* m_summaryLabel = nullptr;
-    QLabel* m_warningsLabel = nullptr; // what the layout could not connect
+    QLabel* m_warningsLabel = nullptr; // notes from the layout
     QListWidget* m_alternativesList = nullptr;
     QWidget* m_stepsWidget = nullptr;
     QVBoxLayout* m_stepsLayout = nullptr;
@@ -133,6 +135,7 @@ private:
     int m_synthMaxAttempts = 3;
     bool m_synthKeepBest = false;
     double m_lastFactoryPowerMW = 0.0;
+    bool m_powerPlantShown = false;       // the shown layout is a power plant, not the plan's line
     QString m_lastLayoutKey;              // target + layout options: refit the view when it changes
     QTimer m_replanTimer;
     QTimer m_layoutTickTimer;
@@ -140,7 +143,13 @@ private:
 
     // Planner state
     ProductionPlan m_plan;
-    std::vector<std::pair<std::string, double>> m_extraTargets; // additional multi-target items (itemId, rate/s)
+    struct ExtraTarget {
+        std::string itemId;
+        double rate = 0.0;  // per second
+        double value = 0.0; // as entered, in `unit`
+        int unit = 0;       // index in m_targetRateUnitCombo
+    };
+    std::vector<ExtraTarget> m_extraTargets; // targets built together; the selected one counts once
     std::unordered_map<std::string, std::string> m_recipeChoices;  // item -> recipe
     std::unordered_map<std::string, std::string> m_machineChoices; // recipe -> machine
     std::unordered_set<std::string> m_suppliedItems;
@@ -151,6 +160,7 @@ private:
     int m_generation = 0;
     int m_layoutGeneration = 0; // bumped per layout request; older results are dropped
     bool m_layoutBusy = false;
+    bool m_layoutWanted = false; // lay the plan out again when the running, outdated layout ends
     std::shared_ptr<std::atomic<int>> m_latestGeneration = std::make_shared<std::atomic<int>>(0);
 
     // Never changed while in use: new data or fuel swaps in another processor, and

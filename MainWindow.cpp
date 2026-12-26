@@ -98,7 +98,10 @@ MainWindow::MainWindow(QWidget *parent)
                 if (s.recipeId == id) return itemLabel(s.itemId);
             return itemLabel(id);
         });
-        m_view->setLoadAnalyzer([this](const LayoutInfo& info) { return analyzeLoad(info, m_plan.stages, *m_processor); });
+        m_view->setLoadAnalyzer([this](const LayoutInfo& info) {
+            // A power plant is not the plan's line.
+            return analyzeLoad(info, m_powerPlantShown ? std::vector<ProductionStage>{} : m_plan.stages, *m_processor);
+        });
         populateSettings();
         populateTargets();
         loadSettings();
@@ -160,7 +163,7 @@ void MainWindow::setupUi() {
 
     m_addTargetBtn = new QPushButton("+");
     m_addTargetBtn->setFixedWidth(28);
-    m_addTargetBtn->setToolTip("Add current target & rate to the Multi-Target Factory / Mall queue.");
+    m_addTargetBtn->setToolTip("Keep this target and pick another one: all of them are built together.");
 
     auto* rateRow = new QWidget();
     auto* rateLayout = new QHBoxLayout(rateRow);
@@ -181,7 +184,7 @@ void MainWindow::setupUi() {
     extraLayout->setContentsMargins(0, 2, 0, 2);
     extraLayout->setSpacing(2);
     auto* extraHeader = new QHBoxLayout();
-    auto* extraLbl = new QLabel("Multi-target queue (double-click to remove):");
+    auto* extraLbl = new QLabel("Built together (double-click to remove):");
     extraLbl->setStyleSheet("color: #aaa; font-size: 11px;");
     auto* clearTargetsBtn = new QPushButton("Clear");
     clearTargetsBtn->setFixedHeight(20);
@@ -194,51 +197,21 @@ void MainWindow::setupUi() {
     m_extraTargetsWidget->hide();
     form->addRow(m_extraTargetsWidget);
 
-    auto refreshExtraTargets = [this]() {
-        m_extraTargetsList->clear();
-        for (const auto& kv : m_extraTargets) {
-            m_extraTargetsList->addItem(
-                QString("%1 @ %2 /s").arg(itemLabel(kv.first)).arg(formatRate(kv.second)));
-        }
-        m_extraTargetsWidget->setVisible(!m_extraTargets.empty());
-    };
-    connect(m_addTargetBtn, &QPushButton::clicked, this, [this, refreshExtraTargets]() {
+    connect(m_addTargetBtn, &QPushButton::clicked, this, [this] {
         std::string target = m_targetCombo->currentData().toString().toStdString();
         if (target.empty()) return;
-        PlannerOptions opts = currentOptions();
-        double rawVal = m_targetRateSpin->value();
-        int unit = m_targetRateUnitCombo ? m_targetRateUnitCombo->currentData().toInt() : 0;
-        double ratePerSec = rawVal;
-        if (unit == 1) ratePerSec = rawVal / 60.0;
-        else if (unit == 2) {
-            std::string beltId = m_settingsBeltCombo ? m_settingsBeltCombo->currentText().toStdString() : "transport-belt";
-            double beltSpd = m_processor->getBeltSpeed(beltId);
-            ratePerSec = rawVal * (beltSpd > 0.0 ? beltSpd : 15.0);
-        } else if (unit == 3) {
-            ProductionPlan probe = m_processor->planProduction(target, 1.0, opts);
-            if (probe.valid) {
-                for (const auto& st : probe.stages) {
-                    if (st.itemId == target && st.machinesExact > 1e-9) {
-                        ratePerSec = rawVal / st.machinesExact;
-                        break;
-                    }
-                }
-            }
-        }
-        bool merged = false;
-        for (auto& kv : m_extraTargets) {
-            if (kv.first == target) { kv.second += ratePerSec; merged = true; break; }
-        }
-        if (!merged) m_extraTargets.push_back({target, ratePerSec});
+        for (const auto& t : m_extraTargets)
+            if (t.itemId == target) return; // there already; replan() keeps its rate up to date
+        m_extraTargets.push_back({target, currentTargetRate(), m_targetRateSpin->value(), m_targetRateUnitCombo->currentIndex()});
         refreshExtraTargets();
         requestReplan();
     });
-    connect(clearTargetsBtn, &QPushButton::clicked, this, [this, refreshExtraTargets]() {
+    connect(clearTargetsBtn, &QPushButton::clicked, this, [this] {
         m_extraTargets.clear();
         refreshExtraTargets();
         requestReplan();
     });
-    connect(m_extraTargetsList, &QListWidget::itemDoubleClicked, this, [this, refreshExtraTargets](QListWidgetItem* item) {
+    connect(m_extraTargetsList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         int row = m_extraTargetsList->row(item);
         if (row >= 0 && row < static_cast<int>(m_extraTargets.size())) {
             m_extraTargets.erase(m_extraTargets.begin() + row);
@@ -261,7 +234,7 @@ void MainWindow::setupUi() {
         requestReplan();
     });
     form->addRow(m_hiddenRecipesCheck);
-    m_lpSolverCheck = new QCheckBox("LP solver (balance cycles & by-products)");
+    m_lpSolverCheck = new QCheckBox("LP solver (balance cycles && by-products)");
     m_lpSolverCheck->setToolTip("Use Two-Phase Simplex linear programming to balance multi-output recipes (e.g. oil cracking) and recipe cycles.");
     connect(m_lpSolverCheck, &QCheckBox::toggled, this, &MainWindow::requestReplan);
     form->addRow(m_lpSolverCheck);
@@ -514,8 +487,9 @@ void MainWindow::setupUi() {
         std::string plainInfo = m_layoutInfoLabel
             ? QTextDocumentFragment::fromHtml(m_layoutInfoLabel->text()).toPlainText().simplified().toStdString()
             : "";
-        std::string label = m_plan.valid ? (m_processor->getItemName(m_plan.targetItem) + " (" + plainInfo + ")")
-                                         : (plainInfo.empty() ? "Blueprint" : plainInfo);
+        std::string label = m_powerPlantShown ? "Power plant (" + plainInfo + ")"
+                            : m_plan.valid    ? m_processor->getItemName(m_plan.targetItem) + " (" + plainInfo + ")"
+                                              : (plainInfo.empty() ? "Blueprint" : plainInfo);
         m_bookEntries.push_back({label, bp});
         refreshBook();
     });
@@ -539,7 +513,7 @@ void MainWindow::setupUi() {
         }
     });
 
-    m_tabWidget->addTab(bomTab, "BOM & Power");
+    m_tabWidget->addTab(bomTab, "BOM && Power");
 
     leftDock->setWidget(m_tabWidget);
     leftDock->setMinimumWidth(420);
@@ -696,6 +670,14 @@ void MainWindow::lockCurrentChoices() {
 
 void MainWindow::onTargetChanged() {
     m_recipeChoices.clear(); // choices belong to the old tree; supplied items and machines carry over
+    // A target of the list comes back with its own rate.
+    const std::string target = m_targetCombo->currentData().toString().toStdString();
+    for (const auto& t : m_extraTargets) {
+        if (t.itemId != target) continue;
+        QSignalBlocker b1(m_targetRateSpin), b2(m_targetRateUnitCombo);
+        m_targetRateUnitCombo->setCurrentIndex(t.unit);
+        m_targetRateSpin->setValue(t.value);
+    }
     requestReplan();
 }
 
@@ -746,24 +728,19 @@ void MainWindow::onInputItemChanged(QListWidgetItem* item) {
 // Planning
 // ---------------------------------------------------------------------------
 
-void MainWindow::replan() {
-    m_replanTimer.stop();
-    std::string target = m_targetCombo->currentData().toString().toStdString();
-    if (target.empty()) return;
-    CrashHandler::setAction("replan: " + target);
-
-    PlannerOptions opts = currentOptions();
+double MainWindow::currentTargetRate() const {
+    const std::string target = m_targetCombo->currentData().toString().toStdString();
     double rawVal = m_targetRateSpin->value();
-    int unit = m_targetRateUnitCombo ? m_targetRateUnitCombo->currentData().toInt() : 0;
+    int unit = m_targetRateUnitCombo->currentData().toInt();
     double ratePerSec = rawVal;
     if (unit == 1) {
         ratePerSec = rawVal / 60.0;
     } else if (unit == 2) {
-        std::string beltId = m_settingsBeltCombo ? m_settingsBeltCombo->currentText().toStdString() : "transport-belt";
+        std::string beltId = m_settingsBeltCombo->currentText().toStdString();
         double beltSpd = m_processor->getBeltSpeed(beltId);
         ratePerSec = rawVal * (beltSpd > 0.0 ? beltSpd : 15.0);
     } else if (unit == 3) {
-        ProductionPlan probe = m_processor->planProduction(target, 1.0, opts);
+        ProductionPlan probe = m_processor->planProduction(target, 1.0, currentOptions());
         double machForOne = 0.0;
         if (probe.valid) {
             for (const auto& st : probe.stages) {
@@ -775,6 +752,32 @@ void MainWindow::replan() {
         }
         if (machForOne > 1e-9) ratePerSec = rawVal / machForOne;
     }
+    return ratePerSec;
+}
+
+// The list shows everything that is built, also a selected target that was not added.
+void MainWindow::refreshExtraTargets() {
+    m_extraTargetsList->clear();
+    const std::string target = m_targetCombo->currentData().toString().toStdString();
+    bool listed = false;
+    for (const auto& t : m_extraTargets) {
+        m_extraTargetsList->addItem(itemLabel(t.itemId) + " @ " + formatRate(t.rate));
+        listed |= t.itemId == target;
+    }
+    if (!listed && !target.empty())
+        m_extraTargetsList->addItem(itemLabel(target) + " @ " + formatRate(currentTargetRate()) + "  (selected above, + keeps it)");
+    m_extraTargetsWidget->setVisible(!m_extraTargets.empty());
+}
+
+void MainWindow::replan() {
+    m_replanTimer.stop();
+    std::string target = m_targetCombo->currentData().toString().toStdString();
+    if (target.empty()) return;
+    CrashHandler::setAction("replan: " + target);
+
+    const PlannerOptions opts = currentOptions();
+    const int unit = m_targetRateUnitCombo->currentData().toInt();
+    const double ratePerSec = currentTargetRate();
     if (m_effectiveRateLabel) {
         if (unit == 0) {
             m_effectiveRateLabel->hide();
@@ -790,13 +793,16 @@ void MainWindow::replan() {
         m_plan = m_processor->planProduction(target, ratePerSec, opts);
     } else {
         std::vector<std::pair<std::string, double>> allTargets = {{target, ratePerSec}};
-        for (const auto& kv : m_extraTargets) {
-            bool merged = false;
-            for (auto& dst : allTargets) {
-                if (dst.first == kv.first) { dst.second += kv.second; merged = true; break; }
+        for (auto& t : m_extraTargets) {
+            if (t.itemId == target) { // the boxes above edit it
+                t.rate = ratePerSec;
+                t.value = m_targetRateSpin->value();
+                t.unit = m_targetRateUnitCombo->currentIndex();
+            } else {
+                allTargets.push_back({t.itemId, t.rate});
             }
-            if (!merged) allTargets.push_back(kv);
         }
+        refreshExtraTargets();
         m_plan = m_processor->planProductionMulti(allTargets, opts);
     }
 
@@ -961,10 +967,14 @@ void MainWindow::showAlternatives(const std::vector<PlanAlternative>& alternativ
 void MainWindow::generateLayout() {
     ++m_layoutGeneration; // any layout still running is now stale
     if (!m_plan.valid) {
+        m_layoutWanted = false;
+        m_layoutTickTimer.stop(); // a layout still running must not write its progress here
         m_blueprintOutput->setText(QString::fromStdString(m_plan.error));
-        m_copyButton->setEnabled(true);
+        m_copyButton->setEnabled(false);
         m_layoutInfoLabel->clear();
+        m_powerPlantShown = false;
         m_view->setGridAndEntities(LayoutInfo{});
+        updateBomTab(LayoutInfo{});
         m_warningsLabel->hide();
         return;
     }
@@ -1008,10 +1018,11 @@ void MainWindow::generateLayout() {
     // ends, and its stale result is dropped.
     m_copyButton->setEnabled(false);
     m_layoutInfoLabel->setText("Calculating layout…");
+    m_layoutWanted = true;
+    m_layoutTickTimer.start();
     if (m_layoutBusy) return;
     m_layoutBusy = true;
     m_layoutElapsed.start();
-    m_layoutTickTimer.start();
     QApplication::setOverrideCursor(Qt::BusyCursor);
     const int gen = m_layoutGeneration;
     auto stages = m_plan.stages;
@@ -1023,16 +1034,17 @@ void MainWindow::generateLayout() {
             m_layoutTickTimer.stop();
             QApplication::restoreOverrideCursor();
             if (gen != m_layoutGeneration) {
-                if (m_plan.valid) generateLayout(); // the inputs changed meanwhile
+                if (m_layoutWanted) generateLayout(); // the inputs changed meanwhile
                 return;
             }
+            m_powerPlantShown = false;
             showLayout(info, key);
         }, Qt::QueuedConnection);
     });
 }
 
 void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
-    m_copyButton->setEnabled(true);
+    m_copyButton->setEnabled(info.error.empty() && !info.blueprintString.empty());
     m_blueprintOutput->setText(QString::fromStdString(info.error.empty() ? info.blueprintString : info.error));
     m_blueprintOutput->setCursorPosition(0);
     m_copyButton->setText("Copy blueprint");
@@ -1052,10 +1064,7 @@ void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
         QString text = QString("<b>%1 × %2</b> tiles · %3 entities").arg(x1 - x0).arg(y1 - y0).arg(info.entities.size());
         if (info.estimatedPowerMW > 0.0) {
             text += QString(" · ⚡ %1 MW").arg(info.estimatedPowerMW, 0, 'f', info.estimatedPowerMW >= 10.0 ? 1 : 2);
-            if (!info.layoutBadge.empty() && (info.layoutBadge.rfind("Steam", 0) == 0 || info.layoutBadge.rfind("Nuclear", 0) == 0 ||
-                                              info.layoutBadge.rfind("Solar", 0) == 0 || info.layoutBadge.rfind("Gas", 0) == 0)) {
-                // Power plant output: keep m_lastFactoryPowerMW as last factory demand
-            } else {
+            if (!m_powerPlantShown) { // a plant leaves the last factory's demand as it is
                 m_lastFactoryPowerMW = info.estimatedPowerMW;
                 if (m_powerMatchBtn)
                     m_powerMatchBtn->setText(QString("Match factory draw (%1 MW)").arg(m_lastFactoryPowerMW, 0, 'f', 1));
@@ -1071,7 +1080,7 @@ void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
     }
     updateBomTab(info);
 
-    // Things the layout could not connect (fluids, >3 ingredients, loops).
+    // What the player has to do or know (pipes to connect, machines added, ...).
     if (info.warnings.empty()) {
         m_warningsLabel->hide();
     } else {
@@ -1085,7 +1094,7 @@ void MainWindow::showLayout(const LayoutInfo& info, const QString& key) {
         }
         QStringList all;
         for (const auto& w : info.warnings) all << QString::fromStdString(w);
-        m_warningsLabel->setText("Not connected automatically:\n• " + lines.join("\n• "));
+        m_warningsLabel->setText("Notes on this layout:\n• " + lines.join("\n• "));
         m_warningsLabel->setToolTip(all.join("\n"));
         m_warningsLabel->show();
     }
@@ -1129,6 +1138,12 @@ void MainWindow::onGeneratePowerPlant() {
     settings.rotation = m_settingsRotationCombo ? m_settingsRotationCombo->currentData().toInt() : 0;
     auto type = static_cast<PowerPlantType>(m_powerTypeCombo->currentData().toInt());
     LayoutInfo info = m_processor->generatePowerPlant(type, m_powerTargetSpin->value(), settings);
+    // The plant replaces the line: drop a layout still running.
+    ++m_layoutGeneration;
+    m_layoutWanted = false;
+    m_layoutTickTimer.stop();
+    m_rerollButton->hide(); // it optimizes the line
+    m_powerPlantShown = true;
     showLayout(info, QString("power|%1|%2|%3").arg(static_cast<int>(type)).arg(m_powerTargetSpin->value()).arg(settings.rotation));
 }
 

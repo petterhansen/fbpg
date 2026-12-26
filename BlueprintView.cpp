@@ -546,8 +546,10 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             if (!addEntityLayers(ent, "default", 2.0)) {
                 addRect(ent.x - 0.4, ent.y - 0.4, 0.8, 0.8, QPen(QColor("#B08850")), QBrush(QColor("#6B5233")), 2);
             }
-        } else if (n.find("beacon") != std::string::npos) {
-            double bw = 3.0, bh = 3.0;
+        } else if (auto mit = machines.find(n); mit == machines.end()) {
+            // Not a production step: beacons, boilers, steam engines, reactors, solar panels, ...
+            const bool beacon = n.find("beacon") != std::string::npos;
+            double bw = beacon ? 3.0 : 1.0, bh = bw;
             if (ei < layoutInfo.footprints.size()) {
                 bw = layoutInfo.footprints[ei][2];
                 bh = layoutInfo.footprints[ei][3];
@@ -557,18 +559,16 @@ void BlueprintView::setGridAndEntities(const LayoutInfo& layoutInfo, bool fit) {
             QString tip = m_nameLookup ? m_nameLookup("item-" + n) : QString::fromStdString(n);
             for (const auto& [mn, mc] : ent.items)
                 tip += QString("\n%1 × %2").arg(mc).arg(m_nameLookup ? m_nameLookup("item-" + mn) : QString::fromStdString(mn));
-            if (!addEntityLayers(ent, "default", 1.5, tip)) {
+            if (!addEntityLayers(ent, beacon ? "default" : dName, 1.5, tip)) {
                 QPixmap pix;
                 IconCoords c;
                 if (!m_spriteSheet.isNull() && m_iconLookup && m_iconLookup("item-" + n, c)) pix = icon(c.x, c.y, 64);
                 if (pix.isNull() && ensureSpriteLoader()) pix = m_spriteLoader.iconFor("item-" + n, 64);
-                auto* item = new MachineGraphicsItem(r, QColor("#2D6B73"), pix);
+                auto* item = new MachineGraphicsItem(r, QColor(beacon ? "#2D6B73" : "#6B5A2E"), pix);
                 item->setToolTip(tip);
                 m_scene->addItem(item);
             }
         } else {
-            auto mit = machines.find(n);
-            if (mit == machines.end()) continue;
             const MachineInfo& m = *mit->second;
             QRectF r((ent.x - m.width / 2.0) * tileSize, (ent.y - m.height / 2.0) * tileSize, m.width * tileSize, m.height * tileSize);
             bounds |= r;
