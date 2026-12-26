@@ -4,6 +4,7 @@
 #include "LpSolver.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <queue>
@@ -1004,9 +1005,18 @@ ProductionPlan DataProcessor::planProductionImpl(const std::string& targetItem, 
             continue;
         }
         const json& recipe = m_recipes.at(n.recipe);
-        if (selfFed(recipe, item))
-            plan.warnings.push_back(getItemName(item) + ": the chosen recipe needs some " + getItemName(item) +
-                                    " to run; put a few in each machine by hand and loop its output back");
+        if (selfFed(recipe, item)) {
+            // The layouts loop a solid product back into the machine that made it.
+            if (item.rfind("item-", 0) == 0 && recipe["in"][item].is_number()) {
+                char amount[32];
+                snprintf(amount, sizeof(amount), "%g", recipe["in"][item].get<double>());
+                plan.warnings.push_back(getItemName(item) + ": its recipe needs " + getItemName(item) + " itself; put " + amount +
+                                        " by hand into each machine running \"" + getRecipeName(n.recipe) + "\" once to start it");
+            } else {
+                plan.warnings.push_back(getItemName(item) + ": the chosen recipe needs some " + getItemName(item) +
+                                        " to run; put a few in each machine by hand and loop its output back");
+            }
+        }
         if (m_fluidPorts.contains("recipes") && m_fluidPorts["recipes"].contains(n.recipe)) {
             const json& fr = m_fluidPorts["recipes"][n.recipe];
             const double boiled = boilerSteamTemperature();

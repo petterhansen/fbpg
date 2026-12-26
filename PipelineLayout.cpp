@@ -2977,9 +2977,6 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
             if (rec.contains("in") && rec["in"].is_object() && rec["in"].contains(b.stage->itemId) &&
                 rec["in"][b.stage->itemId].is_number())
                 selfInPerCraft = rec["in"][b.stage->itemId].get<double>();
-            if (selfInPerCraft > 0.0 && b.solidOutput)
-                warnOnce(getItemName(b.stage->itemId) + ": its recipe needs " + getItemName(b.stage->itemId) + " itself, put " +
-                         fmt(selfInPerCraft) + " into each machine once to start it");
         }
         std::vector<int> freeL, freeR; // inserter rows not taken by pipes
         for (int y = 0; y < b.bodyH(); ++y) {
@@ -3002,6 +2999,8 @@ LayoutInfo DataProcessor::generateLayout(const std::vector<ProductionStage>& sta
                                  perMachineCrafts * selfInPerCraft,
                                  b.outNear ? normalRate : longRate, pickFromOutput,
                                  getItemName(b.stage->itemId) + " (self-loop input)"});
+            } else if (selfInPerCraft > 0.0) {
+                warnOnce(getItemName(b.stage->itemId) + ": no room for the inserter that feeds it back into its machines, add it by hand");
             }
         }
         if (b.hasByBelt() && !b.mixedOut) {
