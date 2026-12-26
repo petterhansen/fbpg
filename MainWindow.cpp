@@ -455,6 +455,7 @@ void MainWindow::setupUi() {
     QWidget* powerTab = new QWidget();
     QFormLayout* powerForm = new QFormLayout(powerTab);
     m_powerTypeCombo = new NoWheelComboBox();
+    m_powerTypeCombo->addItem("Automatic (smallest for the target)", static_cast<int>(PowerPlantType::Best));
     m_powerTypeCombo->addItem("Steam (Boiler + 2× Steam Engine)", static_cast<int>(PowerPlantType::SteamBoilers));
     m_powerTypeCombo->addItem("Nuclear (2×N Reactor Array)", static_cast<int>(PowerPlantType::Nuclear2xN));
     m_powerTypeCombo->addItem("Solar + Accumulators (24:20)", static_cast<int>(PowerPlantType::SolarAccum));
@@ -469,6 +470,17 @@ void MainWindow::setupUi() {
     m_powerTargetSpin->setSuffix(" MW");
     powerForm->addRow("Target output:", m_powerTargetSpin);
 
+    m_powerModuleCombo = new NoWheelComboBox();
+    m_powerModuleCombo->addItem("No modules", 0);
+    for (int l = 1; l <= 3; ++l) m_powerModuleCombo->addItem(QString("Up to level %1").arg(l), l);
+    m_powerModuleCombo->setCurrentIndex(2);
+    m_powerModuleCombo->setToolTip("Modules the biomethanol plant may use in its machines and beacons.\nThe search picks the mix that needs the least room.");
+    powerForm->addRow("Modules:", m_powerModuleCombo);
+    m_powerBeaconCheck = new QCheckBox("Use beacons");
+    m_powerBeaconCheck->setChecked(true);
+    m_powerBeaconCheck->setToolTip("Lets the biomethanol plant use beacons, at most one per machine.");
+    powerForm->addRow(QString(), m_powerBeaconCheck);
+
     m_powerMatchBtn = new QPushButton("Match factory draw (0.0 MW)");
     connect(m_powerMatchBtn, &QPushButton::clicked, this, [this] {
         if (m_lastFactoryPowerMW > 0.1) m_powerTargetSpin->setValue(m_lastFactoryPowerMW);
@@ -479,6 +491,10 @@ void MainWindow::setupUi() {
     m_powerGenBtn = new QPushButton("Generate Power Plant Blueprint");
     connect(m_powerGenBtn, &QPushButton::clicked, this, &MainWindow::onGeneratePowerPlant);
     powerForm->addRow(m_powerGenBtn);
+    m_powerNotes = new QLabel();
+    m_powerNotes->setWordWrap(true);
+    m_powerNotes->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    powerForm->addRow(m_powerNotes);
     m_tabWidget->addTab(powerTab, "Power Plant");
 
     // ---- BOM & Power tab ----
@@ -1175,6 +1191,8 @@ void MainWindow::onGeneratePowerPlant() {
     settings.defaultPole = m_settingsPoleCombo->currentText().toStdString();
     settings.surface = static_cast<Surface>(m_settingsSurfaceCombo->currentData().toInt());
     settings.rotation = m_settingsRotationCombo ? m_settingsRotationCombo->currentData().toInt() : 0;
+    settings.plantModuleLevel = m_powerModuleCombo->currentData().toInt();
+    settings.plantBeacons = m_powerBeaconCheck->isChecked();
     auto type = static_cast<PowerPlantType>(m_powerTypeCombo->currentData().toInt());
     LayoutInfo info = m_processor->generatePowerPlant(type, m_powerTargetSpin->value(), settings);
     // The plant replaces the line: drop a layout still running.
@@ -1183,7 +1201,15 @@ void MainWindow::onGeneratePowerPlant() {
     m_layoutTickTimer.stop();
     m_rerollButton->hide(); // it optimizes the line
     m_powerPlantShown = true;
-    showLayout(info, QString("power|%1|%2|%3").arg(static_cast<int>(type)).arg(m_powerTargetSpin->value()).arg(settings.rotation));
+    showLayout(info, QString("power|%1|%2|%3|%4|%5").arg(static_cast<int>(type)).arg(m_powerTargetSpin->value()).arg(settings.rotation)
+                         .arg(settings.plantModuleLevel).arg(settings.plantBeacons));
+    QStringList notes;
+    if (!info.error.empty()) notes << QString::fromStdString(info.error);
+    else {
+        notes << QString::fromStdString(info.layoutBadge);
+        for (const auto& w : info.warnings) notes << QString::fromStdString(w);
+    }
+    m_powerNotes->setText(notes.join("\n\n"));
 }
 
 void MainWindow::onOptimize2DClicked() {
@@ -1222,6 +1248,8 @@ void MainWindow::saveSettings() const {
     if (m_maxDepthSpin) s.setValue("maxDepth", m_maxDepthSpin->value());
     if (m_hiddenRecipesCheck) s.setValue("hiddenRecipes", m_hiddenRecipesCheck->isChecked());
     if (m_lpSolverCheck) s.setValue("lpSolver", m_lpSolverCheck->isChecked());
+    if (m_powerModuleCombo) s.setValue("powerModules", m_powerModuleCombo->currentIndex());
+    if (m_powerBeaconCheck) s.setValue("powerBeacons", m_powerBeaconCheck->isChecked());
     if (m_settingsBeltCombo) s.setValue("defaultBelt", m_settingsBeltCombo->currentText());
     if (m_settingsMaxBeltCombo) s.setValue("maxBelt", m_settingsMaxBeltCombo->currentData().toString());
     if (m_settingsInserterCombo) s.setValue("defaultInserter", m_settingsInserterCombo->currentText());
@@ -1273,6 +1301,8 @@ void MainWindow::loadSettings() {
     }
     if (m_hiddenRecipesCheck) { QSignalBlocker b(m_hiddenRecipesCheck); m_hiddenRecipesCheck->setChecked(s.value("hiddenRecipes", false).toBool()); }
     if (m_lpSolverCheck) { QSignalBlocker b(m_lpSolverCheck); m_lpSolverCheck->setChecked(s.value("lpSolver", false).toBool()); }
+    m_powerModuleCombo->setCurrentIndex(std::clamp(s.value("powerModules", 2).toInt(), 0, 3));
+    m_powerBeaconCheck->setChecked(s.value("powerBeacons", true).toBool());
     setComboText(m_settingsBeltCombo, s.value("defaultBelt").toString());
     setComboData(m_settingsMaxBeltCombo, s.value("maxBelt"));
     setComboText(m_settingsInserterCombo, s.value("defaultInserter").toString());

@@ -117,6 +117,9 @@ private:
     // Power Plant tab
     QComboBox* m_powerTypeCombo = nullptr;
     QDoubleSpinBox* m_powerTargetSpin = nullptr;
+    QComboBox* m_powerModuleCombo = nullptr; // best module level a plant may plan with
+    QCheckBox* m_powerBeaconCheck = nullptr;
+    QLabel* m_powerNotes = nullptr;          // what the search found
     QPushButton* m_powerMatchBtn = nullptr;
     QPushButton* m_powerGenBtn = nullptr;
 

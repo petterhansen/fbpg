@@ -426,7 +426,7 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
         }
     };
     for (const char* k : {"assembling-machine", "furnace", "rocket-silo", "lab", "mining-drill",
-                          "boiler", "generator", "burner-generator", "solar-panel", "accumulator", "reactor", "beacon",
+                          "boiler", "generator", "burner-generator", "solar-panel", "accumulator", "reactor", "heat-pipe", "beacon",
                           "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1",
                           "inserter", "pipe", "pipe-to-ground", "pump", "offshore-pump",
                           "electric-pole", "container", "logistic-container", "storage-tank"}) {
@@ -541,6 +541,12 @@ static bool convert(const QString& rawDumpPath, const QString& referenceDir, con
             // What power plants are planned with.
             if (const double kw = generatorKW(ent, et); kw > 0.0) itObj["powerKW"] = kw;
             if (et == "reactor") itObj["neighbourBonus"] = numOf(ent, "neighbour_bonus", 1.0);
+            // Heat stores: MJ per degree, and the least temperature a machine works at.
+            const json& heat = tableOf(ent, et == "boiler" ? "energy_source" : "heat_buffer");
+            if (heat.contains("specific_heat")) {
+                itObj["heatMJ"] = parseEnergyKW(heat["specific_heat"]) / 1000.0;
+                if (heat.contains("min_working_temperature")) itObj["heatMin"] = heat["min_working_temperature"];
+            }
         }
         itemsArr.push_back(std::move(itObj));
     };

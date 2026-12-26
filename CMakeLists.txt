@@ -54,6 +54,7 @@ add_executable(FactorioBlueprintGenerator
     SynthLayout.cpp
     HumanLayout.cpp
     PowerPlant.cpp
+    PowerPlantSearch.cpp
     TrainStation.cpp
     PlannerImport.cpp
     PlannerImport.h
@@ -113,6 +114,7 @@ add_executable(layout_check EXCLUDE_FROM_ALL
     SynthLayout.cpp
     HumanLayout.cpp
     PowerPlant.cpp
+    PowerPlantSearch.cpp
     TrainStation.cpp
     PlannerImport.cpp
     LoadAnalysis.cpp
@@ -146,6 +148,7 @@ add_executable(overlay_shot EXCLUDE_FROM_ALL
     SynthLayout.cpp
     HumanLayout.cpp
     PowerPlant.cpp
+    PowerPlantSearch.cpp
     LoadAnalysis.cpp
 )
 target_include_directories(overlay_shot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

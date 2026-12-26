@@ -126,8 +126,10 @@ flowchart TD
 - **Machine Modules & Beacons**:
   - Modes: `Off`, `Auto` (fixes throughput shortfalls), `Always`, and `Smart Prod + Speed` (Productivity modules in eligible stages, Speed modules elsewhere).
   - Configurable Beacon type, Beacon modules, and Beaconed column/2D placement.
-- **Power Plant Generator ([PowerPlant.cpp](PowerPlant.cpp))**:
-  - Standalone blueprints for **Steam** (Boiler + 2x Steam Engine), **Nuclear** (2xN Reactor arrays), **Solar + Accumulators**, **Gas Power Station (K2)**, and **Biomethanol Loop** (self-sustaining Water + Air -> Biomethanol), with one-click **Match factory draw**.
+- **Power Plant Generator ([PowerPlant.cpp](PowerPlant.cpp), [PowerPlantSearch.cpp](PowerPlantSearch.cpp))**:
+  - Searches for the plant that reaches the target on the least room: **Steam**, **Nuclear**, **Solar + Accumulators**, **Gas Power Station (K2)**, **Biomethanol** (water and air to power, K2 + SE), or **Automatic**, which takes the smallest of them. One click matches the factory's draw.
+  - Nuclear: number and width of the heat pipe arms follow from the heat they lose on the way; a decider per reactor adds fuel only when the plant runs cool, so part load needs little fuel.
+  - Biomethanol: tries every mix of speed, efficiency and productivity modules up to the chosen level, with or without beacons, and counts the net output.
 - **BOM & Power Tab + Blueprint Book Export**:
   - Live Bill of Materials, estimated power draw (MW), and 0°/90°/180°/270° blueprint rotation.
   - Bundle multiple production lines, power plants, and variants into a Factorio 2.0 **Blueprint Book** string.
@@ -230,6 +232,7 @@ Test-only switches read by `layout_check` (and so by `ingame_test.py`):
 - `PipelineLayout.cpp`, `FoldLayout.cpp`, `TrainStation.cpp` — Bus/pipeline/folded layout generators and train station builders.
 - `SynthLayout.cpp`, `GridRouter.h` — Mode 4 2D Simulated Annealing + negotiated-congestion A* belt/pipe synthesizer, hierarchical cluster router, and perimeter I/O escape.
 - `HumanLayout.cpp` — Mode 5 readable, tileable layouts: rails, repeat count, and a macro grid for lines without fluids.
-- `PowerPlant.cpp` — Steam, Nuclear, Solar, Gas, and Biomethanol power plant generators.
+- `PowerPlant.cpp` — Steam, Solar and Gas power plants, and the choice between all kinds.
+- `PowerPlantSearch.cpp` — search for the smallest Nuclear and Biomethanol plants.
 - `docs/routing-plan.md` — Routing overhaul design notes, measurements, and follow-up status.
 - `tools/` — `layout_check`, `overlay_shot`, `validate_layout.py`, `run_checks.py`, `ingame_test.py`, `ingame_batch.py`, `sync_test`, `extract_sprites.py`, `extract_fluid_ports.py`, and in-game probe scripts.

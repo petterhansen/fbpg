@@ -70,6 +70,9 @@ struct BlueprintEntity {
     // Module / item requests (blueprint name -> count)
     std::vector<std::pair<std::string, int>> items;
 
+    std::string control;  // circuit settings, as the blueprint's "control_behavior" JSON
+    int stackSize = 0;    // inserters: items per swing (0 = no override)
+
     // For UI Rendering
     std::vector<std::string> beltIngredients;
     std::vector<IconCoords> beltIcons;
@@ -303,6 +306,9 @@ struct LayoutInfo {
     std::vector<StationFeed> stationFeeds;       // train stations only
     std::vector<std::string> products;           // stage items no other stage uses (what the line delivers)
     std::unordered_map<std::string, StageModules> stageModules; // recipe id -> modules & beacon (for finishLayout)
+    std::vector<std::array<int, 4>> circuitWires; // entity index, connector, entity index, connector (power plants)
+    std::set<std::pair<int, int>> waterTiles; // where offshore pumps need water: no poles there
+    int poleMargin = 0; // rows around the layout that poles may use before they go anywhere
     std::vector<std::string> poweredEntities; // entity names that need a pole besides the known consumers (power plants)
     std::string layoutBadge; // optional status badge (e.g. Mode 4 "2D Synthesized" vs "Dense fallback")
     bool layoutFallback = false;
@@ -315,6 +321,7 @@ enum class PowerPlantType {
     Nuclear2xN   = 1, // 2xN Nuclear Reactor + Heat Exchangers + Steam Turbines
     SolarAccum      = 2, // Solar Panels + Accumulators (~25:21)
     GasPower        = 3, // Krastorio2 Gas Power Stations (if available)
+    Best = 5, // whichever of the others needs the least room
     BiomethanolLoop = 4  // Self-sustaining Water + Air -> Wood/Oxygen/Steam -> Biomethanol -> Gas Power
 };
 
@@ -342,6 +349,8 @@ struct GlobalSettings {
     int synthInsPerItem = 1;      // inserters a machine may use for one item (the optimize search tries 1 to 3)
     bool synthCells = true;       // chain producers and consumers that hand items over directly
     int synthPad = 0;             // >0: free tiles between machines, for the optimize search's loose attempts
+    int plantModuleLevel = 2;      // power plants: best module level to plan with (0 = none)
+    bool plantBeacons = true;      // power plants: may use beacons
     bool synthKeepBest = false;    // true: search up to synthMaxAttempts within budget and keep smallest area
 };
 
@@ -410,6 +419,11 @@ public:
     std::vector<std::string> getAvailableModules() const { return m_availableModules; }
 
     LayoutInfo generatePowerPlant(PowerPlantType type, double targetMW, const GlobalSettings& settings) const;
+    // The smallest plant that reaches the target; false with info.error without one (PowerPlantSearch.cpp).
+    bool bestNuclear(LayoutInfo& info, double targetMW, const GlobalSettings& settings) const;
+    bool bestBiomethanol(LayoutInfo& info, double targetMW, const GlobalSettings& settings) const;
+    double itemNumber(const std::string& itemId, const char* group, const char* field, double fallback) const;
+    bool hasItem(const std::string& itemId) const;
 
     // Get producers for a given recipe
     std::vector<std::string> getProducersForRecipe(const std::string& recipeId) const;

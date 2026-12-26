@@ -4057,12 +4057,14 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
                 bx0 = std::min(bx0, r.x); by0 = std::min(by0, r.y);
                 bx1 = std::max(bx1, r.x + r.w - 1); by1 = std::max(by1, r.y + r.h - 1);
             }
+            bx0 -= info.poleMargin; by0 -= info.poleMargin;
+            bx1 += info.poleMargin; by1 += info.poleMargin;
             bool inside = true;
             auto freeAtSize = [&](int px, int py, int sz) {
                 if (inside && (px < bx0 || py < by0 || px + sz - 1 > bx1 || py + sz - 1 > by1)) return false;
                 for (int dx = 0; dx < sz; ++dx)
                     for (int dy = 0; dy < sz; ++dy)
-                        if (grid.tiles.count({px + dx, py + dy})) return false;
+                        if (grid.tiles.count({px + dx, py + dy}) || info.waterTiles.count({px + dx, py + dy})) return false;
                 return true;
             };
             std::vector<char> powered(entities.size(), 0);
@@ -4375,6 +4377,8 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             e["filters"] = json::array({{{"index", 1}, {"name", ent.itemFilter}, {"quality", "normal"}, {"comparator", "="}}});
         }
         if (!ent.station.empty()) e["station"] = ent.station;
+        if (!ent.control.empty()) e["control_behavior"] = json::parse(ent.control);
+        if (ent.stackSize > 0) e["override_stack_size"] = ent.stackSize;
         if (!ent.items.empty()) {
             // Factorio 2.0 BlueprintInsertPlan array (defines.inventory.*_modules):
             // beacon_modules = 1, mining_drill_modules = 2, lab_modules = 3, crafter_modules = 4.
@@ -4421,10 +4425,11 @@ void DataProcessor::finishLayout(LayoutInfo& info, const GlobalSettings& setting
             bp["blueprint"]["tiles"] = std::move(tiles);
         }
     }
-    if (!wires.empty()) {
+    if (!wires.empty() || !info.circuitWires.empty()) {
         // [entity, connector, entity, connector]; connector 5 = pole copper wire
         bp["blueprint"]["wires"] = json::array();
         for (const auto& [a, b] : wires) bp["blueprint"]["wires"].push_back({a, 5, b, 5});
+        for (const auto& w : info.circuitWires) bp["blueprint"]["wires"].push_back({w[0] + 1, w[1], w[2] + 1, w[3]});
     }
 
     info.entities = std::move(entities);

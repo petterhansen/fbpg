@@ -73,8 +73,10 @@ int main(int argc, char** argv) {
     }
     if (argc > 2 && std::string(argv[1]) == "--import") return importCheck(p, argv[2], argc > 3 ? argv[3] : "");
     if (argc > 3 && std::string(argv[1]) == "--power") { // a power plant: type (PowerPlantType), MW (for tools/ingame_powerplant_probe.py)
-        GlobalSettings g{"transport-belt", "", "inserter", "assembling-machine-3", "substation"};
+        GlobalSettings g{"fast-transport-belt", "", "fast-inserter", "assembling-machine-3", "substation"};
         if (const char* pole = std::getenv("FBPG_POLE")) g.defaultPole = pole; // test only
+        if (const char* level = std::getenv("FBPG_MODULES")) g.plantModuleLevel = std::atoi(level);
+        if (std::getenv("FBPG_NO_BEACONS")) g.plantBeacons = false;
         const LayoutInfo info = p.generatePowerPlant(static_cast<PowerPlantType>(std::atoi(argv[2])), std::atof(argv[3]), g);
         json out = {{"error", info.error}, {"bp", info.blueprintString}, {"mw", info.estimatedPowerMW}, {"badge", info.layoutBadge},
                     {"warnings", info.warnings}, {"overlaps", info.overlaps}, {"entities", json::array()}};
